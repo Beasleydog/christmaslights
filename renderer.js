@@ -50,8 +50,9 @@ let CONFIG = {
   BASE_WIDTH: 4,
   BASE_HEIGHT: 8,
   BASE_OFFSET: 2.5,
-  TOP_OFFSET: 10,
+  TOP_OFFSET: 0,
   LIGHT_Y_OFFSET: 10,
+  BASE_COLOR: "#000000",
 
   // Animation settings
   PULSE_SPEED_MIN: 0.5,
@@ -86,6 +87,9 @@ let CONFIG = {
   // Hang settings
   HANG_DEPTH: 40,
   HANG_WIDTH: 300,
+
+  WIRE_COLOR: "#000000",
+  WIRE_THICKNESS: 3,
 };
 
 // Update settings from control window
@@ -218,6 +222,15 @@ function setColorPreset(presetName) {
   }
 }
 
+function getColorBlend(color1, color2, factor) {
+  // Convert hex colors to HSL if needed
+  const hsl1 =
+    typeof color1 === "string" ? ColorUtils.hexToHSL(color1) : color1;
+  const hsl2 =
+    typeof color2 === "string" ? ColorUtils.hexToHSL(color2) : color2;
+  return ColorUtils.interpolateHSL(hsl1, hsl2, factor);
+}
+
 class Light {
   constructor(x, y, color, index, rotation = 0) {
     this.x = x;
@@ -346,8 +359,6 @@ class Light {
     ctx.translate(this.x, this.y);
     ctx.rotate(this.rotation);
 
-    if (!this.visible) ctx.globalAlpha = 0.3;
-
     // Draw enhanced base shadows with metallic effect
     ctx.beginPath();
     const baseGradient = ctx.createLinearGradient(
@@ -356,9 +367,30 @@ class Light {
       this.baseWidth / 2,
       0
     );
-    baseGradient.addColorStop(0, "#808080");
-    baseGradient.addColorStop(0.5, "#A0A0A0");
-    baseGradient.addColorStop(1, "#696969");
+    baseGradient.addColorStop(
+      0,
+      ColorUtils.HSLToString(
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.3).h,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.3).s,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.3).l
+      )
+    );
+    baseGradient.addColorStop(
+      0.5,
+      ColorUtils.HSLToString(
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.2).h,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.2).s,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.2).l
+      )
+    );
+    baseGradient.addColorStop(
+      1,
+      ColorUtils.HSLToString(
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.1).h,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.1).s,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.1).l
+      )
+    );
 
     // Add cylindrical gradient for 3D effect
     const cylinderGradient = ctx.createLinearGradient(
@@ -367,21 +399,48 @@ class Light {
       this.baseWidth / 2,
       0
     );
-    cylinderGradient.addColorStop(0, "#404040");
-    cylinderGradient.addColorStop(0.2, "#808080");
-    cylinderGradient.addColorStop(0.5, "#A0A0A0");
-    cylinderGradient.addColorStop(0.8, "#808080");
-    cylinderGradient.addColorStop(1, "#404040");
+    cylinderGradient.addColorStop(
+      0,
+      ColorUtils.HSLToString(
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.1).h,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.1).s,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.1).l
+      )
+    );
+    cylinderGradient.addColorStop(
+      0.2,
+      ColorUtils.HSLToString(
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.2).h,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.2).s,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.2).l
+      )
+    );
+    cylinderGradient.addColorStop(
+      0.5,
+      ColorUtils.HSLToString(
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.3).h,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.3).s,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.3).l
+      )
+    );
+    cylinderGradient.addColorStop(
+      1,
+      ColorUtils.HSLToString(
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.4).h,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.4).s,
+        getColorBlend(CONFIG.BASE_COLOR, "#ffffff", 0.4).l
+      )
+    );
 
     // Draw base with large, opaque shadows
-    ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
+    ctx.shadowColor = "rgba(0, 0, 0, 0.8)";
     ctx.shadowBlur = 20;
     ctx.shadowOffsetY = 3;
     ctx.shadowOffsetX = 0;
 
     // Draw base with combined gradients
     ctx.save();
-    ctx.fillStyle = baseGradient;
+    ctx.fillStyle = CONFIG.BASE_COLOR;
     ctx.fillRect(
       -this.baseWidth / 2,
       -this.baseHeight - this.baseOffset,
@@ -401,6 +460,7 @@ class Light {
     ctx.restore();
 
     if (!this.visible) {
+      ctx.globalAlpha = 0.3;
       // Draw dimmed bulb
       ctx.save();
       ctx.translate(0, this.baseHeight / 2);
@@ -729,8 +789,8 @@ function drawWire() {
     }
   }
 
-  ctx.strokeStyle = "#333333";
-  ctx.lineWidth = 3;
+  ctx.strokeStyle = CONFIG.WIRE_COLOR;
+  ctx.lineWidth = CONFIG.WIRE_THICKNESS;
   ctx.stroke();
 }
 
