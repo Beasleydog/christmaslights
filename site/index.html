@@ -27,23 +27,28 @@
     --cream: #fff4e2;
     --muted: #c9d1ee;
     --berry-deep: #9e1f29;
-    --glass: rgba(16, 22, 52, 0.62);
+    --glass: rgba(16, 22, 52, 0.7);
     --glass-edge: rgba(255, 255, 255, 0.14);
   }
   * { box-sizing: border-box; }
+  html { background: #0f1633; }
   html, body { margin: 0; }
   body {
+    position: relative;
     min-height: 100vh;
-    background: #0f1633;
+    /* the meadow that continues below the night scene */
+    background: linear-gradient(180deg, #0f1633 0, #0f1633 60vh, #cdd7f3 60vh, #c6d0ef 120vh, #b7c2e6 100%);
     color: var(--cream);
     font-family: "Nunito", system-ui, sans-serif;
     overflow-x: hidden;
   }
 
   /* ---------- scene ---------- */
-  .scene { position: fixed; inset: 0; z-index: 0; }
+  .scene { position: absolute; top: 0; left: 0; right: 0; height: 100vh; height: 100svh; min-height: 620px; z-index: 0; }
+  #yard { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; overflow: visible; }
   .scene svg { width: 100%; height: 100%; display: block; }
-  #snow { position: fixed; inset: 0; z-index: 1; pointer-events: none; }
+  #critters { position: fixed; top: 0; left: 0; z-index: 1; pointer-events: none; }
+  #snow { position: fixed; inset: 0; z-index: 2; pointer-events: none; }
   .star { animation: twinkle 3.6s ease-in-out infinite; }
   @keyframes twinkle { 0%, 100% { opacity: .9 } 50% { opacity: .25 } }
   .smoke circle { animation: smoke 7s ease-out infinite; transform-box: fill-box; transform-origin: center; opacity: 0; }
@@ -69,7 +74,7 @@
   #string .glow { mix-blend-mode: screen; }
 
   /* ---------- content ---------- */
-  .page { position: relative; z-index: 2; }
+  .page { position: relative; z-index: 3; }
   .hero {
     min-height: 100vh;
     min-height: 100svh;
@@ -139,8 +144,8 @@
     border: 1px solid var(--glass-edge);
     border-radius: 22px;
     padding: 24px 22px 22px;
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
   }
   .card .ico { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; background: rgba(255, 255, 255, .1); margin-bottom: 14px; }
   .card .ico svg { width: 26px; height: 26px; }
@@ -150,7 +155,7 @@
   .how {
     max-width: 760px; margin: 0 auto 40px; padding: 26px 26px 22px;
     background: var(--glass); border: 1px solid var(--glass-edge); border-radius: 22px;
-    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
   }
   .how h2 { margin: 0 0 14px; font-family: "Snowburst One", cursive; font-weight: 400; font-size: 34px; }
   .how ol { margin: 0; padding-left: 22px; line-height: 1.75; color: #dfe4f7; font-size: 16px; }
@@ -163,7 +168,6 @@
     color: #e3e8fa; font-size: 14px;
   }
   footer a { color: #fff; font-weight: 700; text-decoration-color: rgba(255,255,255,.4); text-underline-offset: 3px; }
-  .hint { display: block; margin-top: 10px; font-size: 12.5px; color: rgba(220, 226, 248, .8); }
 
   /* share-image mode (used to render og.png) */
   body.og .cards, body.og .how, body.og footer, body.og .fine, body.og .notwin { display: none !important; }
@@ -317,6 +321,8 @@
   <use href="#pine" x="1380" y="680" width="140" height="240" color="#143325"/>
 </svg>
 </div>
+<svg id="yard" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"></svg>
+<canvas id="critters" aria-hidden="true"></canvas>
 <canvas id="snow" aria-hidden="true"></canvas>
 
 <!-- ===================== content ===================== -->
@@ -375,7 +381,6 @@
 
   <footer>
     <span>Made with cocoa and too many string lights by <a href="https://samschneider.dev">Sam Schneider</a></span>
-    <small class="hint">psst: try hovering over the little black dog</small>
   </footer>
 </div>
 
@@ -418,7 +423,6 @@
         btn.textContent = "Link copied!";
       } catch (e) { /* cancelled */ }
     });
-    document.querySelector(".hint").textContent = "psst: try tapping the little black dog";
   }
 
   /* ---------- ground lines (sampled from the hill paths) ---------- */
@@ -498,41 +502,6 @@
   const stains = document.getElementById("stains");
   const world = document.getElementById("world");
 
-  /* ---------- snowmen ---------- */
-  const snowmen = [];
-  const addSnowman = (x, s, hat) => {
-    const g = el("g", {}, near);
-    const y = yNear(x) + 30;
-    g.innerHTML = `
-      <ellipse cx="0" cy="0" rx="48" ry="7" fill="#9aa7d6" opacity=".45"/>
-      <circle cx="0" cy="-36" r="38" fill="url(#snowball)"/>
-      <circle cx="0" cy="-92" r="28" fill="url(#snowball)"/>
-      <path d="M-22 -100 L-60 -126 M-48 -118 L-54 -132 M22 -100 L58 -128 M46 -119 L50 -134" stroke="#5a3a26" stroke-width="3.5" stroke-linecap="round" fill="none"/>
-      <circle cx="0" cy="-102" r="2.8" fill="#22232b"/><circle cx="0" cy="-90" r="2.8" fill="#22232b"/><circle cx="0" cy="-78" r="2.8" fill="#22232b"/>
-      <circle cx="0" cy="-136" r="21" fill="url(#snowball)"/>
-      <path d="M-21 -120 Q0 -112 21 -120 L22 -113 Q0 -104 -22 -113 Z" fill="${hat === "top" ? "#c8323a" : "#1f6a40"}"/>
-      <path d="M10 -114 L16 -90 L24 -92 L18 -115 Z" fill="${hat === "top" ? "#c8323a" : "#1f6a40"}"/>
-      <circle cx="-7" cy="-141" r="2.6" fill="#1b1b22"/><circle cx="7" cy="-141" r="2.6" fill="#1b1b22"/>
-      <path d="M1 -135 L27 -131 L1 -128 Z" fill="#f07f24"/>
-      <g fill="#1b1b22"><circle cx="-8" cy="-127" r="1.4"/><circle cx="-3" cy="-125" r="1.4"/><circle cx="3" cy="-125" r="1.4"/><circle cx="8" cy="-127" r="1.4"/></g>
-      ${hat === "top"
-        ? `<rect x="-25" y="-158" width="50" height="6" rx="3" fill="#1a1a20"/><rect x="-15" y="-188" width="30" height="32" rx="3" fill="#1a1a20"/><rect x="-15" y="-166" width="30" height="5" fill="#c8323a"/>`
-        : `<path d="M-20 -150 Q0 -178 20 -150 Z" fill="#1f6a40"/><rect x="-21" y="-153" width="42" height="7" rx="3.5" fill="#f2f2f2"/><circle cx="0" cy="-172" r="6" fill="#f2f2f2"/>`}
-      <path d="M-30 -10 Q-10 -2 30 -8" stroke="#dfe6fb" stroke-width="5" fill="none" opacity=".8"/>`;
-    const sm = { x, y, s, g, wob: 0, wv: 0 };
-    sm.draw = () => g.setAttribute("transform", `translate(${x} ${y}) rotate(${sm.wob.toFixed(2)}) scale(${s})`);
-    sm.bump = (k) => { sm.wv += k; };
-    sm.step = (dt) => {
-      sm.wv += (-60 * sm.wob - 3.2 * sm.wv) * dt;
-      sm.wob += sm.wv * dt;
-      if (Math.abs(sm.wob) > .01 || Math.abs(sm.wv) > .01) sm.draw();
-    };
-    sm.draw();
-    snowmen.push(sm);
-  };
-  addSnowman(470, .62, "top");
-  addSnowman(1240, .56, "beanie");
-
   /* ---------- reindeer ---------- */
   const deerMarkup = (scarf) => `
     <g data-p="inner">
@@ -556,68 +525,19 @@
       <g data-p="legNF"><rect x="22" y="-58" width="7.5" height="56" rx="3" fill="#7d5036"/><rect x="20.5" y="-6" width="10.5" height="6" rx="2" fill="#2b1b13"/></g>
     </g>`;
 
-  /* ---------- dogs ---------- */
-  const curls = (cx, cy, rx, ry, r, fill, n, jitter = 0) => {
-    let out = "";
-    for (let i = 0; i < n; i++) {
-      const a = i / n * 6.283 + jitter, k = .55 + ((i * 37) % 10) / 22;
-      out += `<circle cx="${(cx + Math.cos(a) * rx * k).toFixed(1)}" cy="${(cy + Math.sin(a) * ry * k).toFixed(1)}" r="${r}" fill="${fill}"/>`;
-    }
-    return out;
-  };
-  const dogSpec = (kind) => kind === "cavapoo"
-    ? { kind, fur: "#17171a", curl: "#2c2c32", shade: "#0c0c0e", ear: "#101012", earCurl: "#24242a", rx: 21, ry: 11, by: -27, hr: 10, chin: true, lw: 6 }
-    : { kind, fur: "#f7f2ea", curl: "#ebe2d4", shade: "#d6c9b6", ear: "#e2cfb3", earCurl: "#d8c2a2", rx: 27, ry: 16, by: -28, hr: 11.5, chin: false, lw: 7.5 };
-  const dogMarkup = (d) => {
-    const hipY = d.by + d.ry * .4, legH = -hipY;
-    const leg = (name, x, col) => `<g data-p="${name}"><rect x="${(x - d.lw / 2).toFixed(1)}" y="${hipY.toFixed(1)}" width="${d.lw}" height="${(legH - 1).toFixed(1)}" rx="3" fill="${col}"/><circle cx="${(x + 1).toFixed(1)}" cy="-2" r="${(d.lw * .62).toFixed(1)}" fill="${col}"/></g>`;
-    const hx = d.rx + 5, hy = d.by - d.ry * .55 - d.hr * .55, hr = d.hr;
-    return `
-    <g data-p="inner">
-      ${leg("legFB", -d.rx * .45, d.shade)}${leg("legFF", d.rx * .66, d.shade)}
-      <g data-p="tail">${curls(-d.rx - 3, d.by - d.ry * .55, 5, 6, d.kind === "cavapoo" ? 4 : 4.6, d.curl, 5)}<circle cx="${-d.rx - 3}" cy="${d.by - d.ry * .55}" r="${d.kind === "cavapoo" ? 4 : 4.6}" fill="${d.fur}"/></g>
-      <ellipse cx="0" cy="${d.by}" rx="${d.rx}" ry="${d.ry}" fill="${d.fur}"/>
-      ${curls(0, d.by, d.rx, d.ry, 5.5, d.curl, d.kind === "cavapoo" ? 14 : 16)}
-      ${curls(0, d.by - 2, d.rx * .7, d.ry * .6, d.kind === "cavapoo" ? 4.5 : 6, d.fur, 10, .3)}
-      ${leg("legNB", -d.rx * .6, d.fur)}${leg("legNF", d.rx * .52, d.fur)}
-      <g data-p="head">
-        <circle cx="${hx}" cy="${hy}" r="${hr}" fill="${d.fur}"/>
-        ${curls(hx - 1, hy - 3, hr * .85, hr * .7, d.kind === "cavapoo" ? 3.6 : 4.2, d.curl, 9)}
-        <ellipse cx="${hx + hr * .82}" cy="${hy + 3}" rx="${hr * .55}" ry="${hr * .42}" fill="${d.kind === "cavapoo" ? "#1f1f23" : "#efe6d9"}"/>
-        ${d.chin ? `<ellipse cx="${hx + hr * .5}" cy="${hy + hr * .8}" rx="${hr * .46}" ry="${hr * .32}" fill="#f4f1ec"/>` : ""}
-        <circle cx="${hx + hr * 1.32}" cy="${hy + 2}" r="${d.kind === "cavapoo" ? 2 : 2.4}" fill="#0b0b0c"/>
-        <g data-p="eye"><circle cx="${hx + hr * .35}" cy="${hy - 2}" r="${d.kind === "cavapoo" ? 1.5 : 1.8}" fill="${d.kind === "cavapoo" ? "#e8e8ea" : "#1a1410"}"/></g>
-        ${d.chin ? "" : `<path data-p="tongue" d="M${hx + hr * 1.02} ${hy + hr * .6} q2 4.5 4.5 .5" fill="#f08a96"/>`}
-        <ellipse cx="${hx - hr * .5}" cy="${hy + hr * .45}" rx="${hr * (d.chin ? .42 : .5)}" ry="${hr * (d.chin ? .9 : 1.05)}" fill="${d.ear}" transform="rotate(12 ${hx - hr * .5} ${hy + hr * .45})"/>
-        ${curls(hx - hr * .5, hy + hr * .7, hr * .32, hr * .62, d.chin ? 2.6 : 3.2, d.earCurl, 7)}
-      </g>
-    </g>
-    <g data-p="curled" style="display:none">
-      <ellipse cx="0" cy="${-d.ry * .95}" rx="${d.rx * 1.08}" ry="${d.ry * 1.0}" fill="${d.fur}"/>
-      ${curls(0, -d.ry * .95, d.rx * 1.08, d.ry, 5.5, d.curl, 16)}
-      ${curls(-d.rx * .55, -d.ry * .45, 7, 5, d.kind === "cavapoo" ? 4 : 4.6, d.curl, 6)}
-      <circle cx="${d.rx * .62}" cy="${-d.hr * .95}" r="${d.hr}" fill="${d.fur}"/>
-      ${curls(d.rx * .6, -d.hr * 1.1, d.hr * .8, d.hr * .6, 3.6, d.curl, 8)}
-      <ellipse cx="${d.rx * .62 + d.hr * .8}" cy="${-d.hr * .55}" rx="${d.hr * .5}" ry="${d.hr * .36}" fill="${d.kind === "cavapoo" ? "#1f1f23" : "#efe6d9"}"/>
-      <circle cx="${d.rx * .62 + d.hr * 1.25}" cy="${-d.hr * .62}" r="1.8" fill="#0b0b0c"/>
-      <path d="M${d.rx * .62 + d.hr * .1} ${-d.hr * 1.2} q2.5 2 5 0" stroke="${d.kind === "cavapoo" ? "#9a9aa2" : "#3b2f26"}" stroke-width="1.4" fill="none" stroke-linecap="round"/>
-      <ellipse cx="${d.rx * .62 - d.hr * .45}" cy="${-d.hr * .55}" rx="${d.hr * .45}" ry="${d.hr * .85}" fill="${d.ear}" transform="rotate(-20 ${d.rx * .62 - d.hr * .45} ${-d.hr * .55})"/>
-    </g>`;
-  };
-
   /* ---------- the creature engine ---------- */
-  const actors = [];
-  const zz = [];
   const parts = (g) => { const o = {}; g.querySelectorAll("[data-p]").forEach(n => o[n.dataset.p] = n); return o; };
+  const easeTurn = (t) => Math.sin(clamp(t, 0, 1) * Math.PI / 2);
 
   class Creature {
     constructor(opts) {
-      Object.assign(this, opts);       // kind, layer, ground, x, s, spec
+      Object.assign(this, opts);
       this.dir = Math.random() < .5 ? 1 : -1;
-      this.v = 0; this.vt = 0;         // current / target speed (world units per second)
+      this.facing = this.dir;            // eases toward dir so turns aren't instant
+      this.v = 0; this.vt = 0;
       this.phase = Math.random() * 6.283;
       this.state = "idle"; this.timer = rand(.5, 3);
-      this.headA = 0; this.headT = 0;  // head angle (deg) and target
+      this.headA = 0; this.headT = 0;
       this.pitch = 0; this.hop = 0; this.hv = 0;
       this.tailPh = Math.random() * 6.283; this.wag = 0;
       this.liftLeg = 0; this.sleep = false; this.zTimer = 0;
@@ -626,25 +546,19 @@
       this.p = parts(this.g);
       this.sleepAmt = 0;
     }
-    get y() { return this.ground(this.x); }
-    setState(name, t) { this.state = name; this.timer = t; this.enter && this.enter(name); }
-    face(tx) { const d = Math.sign(tx - this.x); if (d) this.dir = d; }
-    move(dt) {
-      this.v += (this.vt - this.v) * Math.min(1, dt * (this.accel || 3));
-      this.x += this.v * this.dir * dt;
-      // keep everyone in the meadow
-      if (this.x < this.minX) { this.x = this.minX; this.dir = 1; }
-      if (this.x > this.maxX) { this.x = this.maxX; this.dir = -1; }
-      // stride matched to speed: phase advances by distance / stride
+    setState(name, t) { this.state = name; this.timer = t; }
+    turnMul() { return .2 + .8 * Math.abs(this.facing); }
+    stepPhase(dist) {
       const ampRad = this.legAmp * Math.PI / 180;
       const stride = 2 * this.legLen * this.s * Math.sin(ampRad);
-      this.phase += (Math.abs(this.v) / Math.max(stride, 1)) * Math.PI * dt;
+      this.phase += (dist / Math.max(stride, 1)) * Math.PI;
     }
     pose() {
       const P = this.p;
-      const spd = clamp(Math.abs(this.v) / this.walkSpeed, 0, 1.6);
-      const amp = this.legAmp * Math.min(1, spd) * (this.gallop ? 1.25 : 1);
-      // diagonal gait: near-front with far-back, far-front with near-back
+      const spd = clamp(Math.abs(this.v) / (this.walkSpeed * this.speedScale()), 0, 1.6);
+      // while pivoting, shuffle the feet a little even if barely moving
+      const turning = 1 - Math.abs(this.facing);
+      const amp = this.legAmp * Math.max(Math.min(1, spd), turning * .6) * (this.gallop ? 1.25 : 1);
       const ph = this.phase;
       const offs = this.gallop ? { NF: 0, FF: .45, NB: Math.PI, FB: Math.PI + .45 } : { NF: 0, FB: 0, FF: Math.PI, NB: Math.PI };
       for (const k of ["NF", "FF", "NB", "FB"]) {
@@ -653,9 +567,10 @@
         let a = amp * Math.sin(ph + offs[k]);
         if (k === "NB" && this.liftLeg) a = lerp(a, -70, this.liftLeg);
         if (this.pitch && (k === "NF" || k === "FF")) a += this.pitch * .9;
+        if (this.crouch && (k === "NB" || k === "FB")) a += this.crouch * 30;
         n.setAttribute("transform", `rotate(${a.toFixed(1)} ${hip[0]} ${hip[1]})`);
       }
-      const bob = -Math.abs(Math.sin(ph)) * this.bobAmp * Math.min(1, spd) - this.hop;
+      const bob = -Math.abs(Math.sin(ph)) * this.bobAmp * Math.min(1, Math.max(spd, turning)) - this.hop + (this.crouch || 0) * 5;
       P.inner.setAttribute("transform", `translate(0 ${bob.toFixed(2)}) rotate(${this.pitch.toFixed(1)} ${this.pivotBody[0]} ${this.pivotBody[1]})`);
       if (P.head) P.head.setAttribute("transform", `rotate(${this.headA.toFixed(1)} ${this.neck[0]} ${this.neck[1]})`);
       if (P.tail) {
@@ -667,22 +582,30 @@
         P.curled.style.display = show ? "" : "none";
         P.inner.style.display = show ? "none" : "";
       }
-      this.g.setAttribute("transform", `translate(${this.x.toFixed(1)} ${this.y.toFixed(1)}) scale(${(this.dir * this.s).toFixed(3)} ${this.s})`);
+      // a turn squashes through edge-on with a little ease, like a paper cut-out pivoting
+      const sx = Math.sign(this.facing || 1) * Math.max(.06, easeTurn(Math.abs(this.facing))) * this.s;
+      this.g.setAttribute("transform", `translate(${this.x.toFixed(1)} ${this.footY().toFixed(1)}) scale(${sx.toFixed(3)} ${this.s.toFixed(3)})`);
     }
     common(dt) {
       this.headA += (this.headT - this.headA) * Math.min(1, dt * 4);
       this.tailPh += dt * (4 + 10 * this.wag);
-      // hops (gravity in world units)
+      const rate = dt / (this.turnTime || .38) * 2;
+      const d = this.dir - this.facing;
+      this.facing = Math.abs(d) <= rate ? this.dir : this.facing + Math.sign(d) * rate;
+      if (Math.abs(d) > 0) this.phase += dt * 6;  // little steps while turning
       if (this.hop > 0 || this.hv) { this.hv -= 900 * dt; this.hop += this.hv * dt; if (this.hop <= 0) { this.hop = 0; this.hv = 0; } }
     }
+    speedScale() { return 1; }
   }
 
+  /* ---------- reindeer: 1D along the hills of the night scene ---------- */
   class Deer extends Creature {
     constructor(o) {
-      super({ ...o, markup: deerMarkup(o.scarf), walkSpeed: 26, legAmp: 18, legLen: 56, bobAmp: 2.2,
+      super({ ...o, markup: deerMarkup(o.scarf), walkSpeed: 26, legAmp: 18, legLen: 56, bobAmp: 2.2, turnTime: .7,
         hips: { NF: [25.75, -58], FF: [32, -58], NB: [-22.25, -58], FB: [-28, -58] },
         neck: [32, -68], pivotBody: [0, -60], minX: 60, maxX: 1540 });
     }
+    footY() { return this.ground(this.x); }
     think() {
       const r = Math.random();
       if (this.state === "walk") {
@@ -703,196 +626,599 @@
         case "look": this.vt = 0; this.headT = -8; break;
         default: this.vt = 0; this.headT = 0;
       }
-      this.move(dt); this.common(dt); this.pose();
+      if (this.x < this.minX) this.dir = 1; else if (this.x > this.maxX) this.dir = -1;
+      this.v += (this.vt - this.v) * Math.min(1, dt * 3);
+      const dx = this.v * this.dir * dt * this.turnMul();
+      this.x += dx;
+      this.stepPhase(Math.abs(dx));
+      this.common(dt); this.pose();
     }
   }
 
-  const pointer = { x: -1, y: -1, wx: -1, active: false, last: -1e9 };
+  /* =====================================================================
+     The yard: a page-sized snowy ground plane. Dogs are little 3D models
+     made of shaded spheres, rotated to their real heading and projected
+     through a camera that looks down at the meadow, so they read correctly
+     from every angle. Everything here draws to one viewport-sized canvas.
+     ===================================================================== */
+  const yard = document.getElementById("yard");          // static ground decor + marks (page coords)
+  const yardDecor = el("g", {}, yard), yardStains = el("g", {}, yard);
+  const cvs = document.getElementById("critters");       // dogs + snowmen (viewport coords)
+  const c2 = cvs.getContext("2d");
+  let CW = innerWidth, CH = innerHeight, CDPR = 1;
+  let YW = innerWidth, YH = innerHeight, heroGround = new Float32Array(1).fill(innerHeight * .9), heroBottom = innerHeight;
+  const groundTopAt = (x) => heroGround[clamp(Math.round(x / 8), 0, heroGround.length - 1)];
+  const depthScale = (x, y) => clamp(.62 + (y - groundTopAt(x)) / 760 * .5, .62, 1.12);
+  const viewZone = () => [scrollY + innerHeight * .3, scrollY + innerHeight - 22];
+  const clampGround = (x, y) => { const cx = clamp(x, 34, YW - 34); return [cx, clamp(y, groundTopAt(cx) + 6, YH - 26)]; };
+  let blockers = [];
+  const measureBlockers = () => {
+    blockers = [...document.querySelectorAll(".card, .how, footer span, .fine, .download, .notwin, h1, .tagline, .pill")]
+      .map(n => n.getBoundingClientRect()).filter(r => r.width > 0)
+      .map(r => ({ l: r.left - 8, r: r.right + 8, t: r.top + scrollY - 8, b: r.bottom + scrollY + 8 }));
+  };
+  const isOpen = (x, y, s) => {
+    const l = x - 36 * s, r = x + 36 * s, t = y - 56 * s, b = y + 6;
+    return !blockers.some(k => r > k.l && l < k.r && b > k.t && t < k.b);
+  };
 
-  class Dog extends Creature {
+  /* ---------- camera ---------- */
+  const ELEV = 24 * Math.PI / 180, CE = Math.cos(ELEV), SE = Math.sin(ELEV);
+  const DEPTH_WALK = .62;   // how much page height a step toward the viewer covers
+
+  /* ---------- shaded sphere sprites (cached per colour) ---------- */
+  const spriteCache = new Map();
+  const hexRgb = (h) => { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
+  const shadeHex = (h, k) => { const [r, g, b] = hexRgb(h); const f = v => clamp(Math.round(k > 0 ? v + (255 - v) * k : v * (1 + k)), 0, 255); return `rgb(${f(r)},${f(g)},${f(b)})`; };
+  const sphere = (hex) => {
+    let c = spriteCache.get(hex);
+    if (c) return c;
+    c = document.createElement("canvas"); c.width = c.height = 64;
+    const x = c.getContext("2d");
+    const dark = hexRgb(hex).reduce((a, b) => a + b, 0) < 120;
+    const g = x.createRadialGradient(24, 21, 2, 32, 32, 32);
+    g.addColorStop(0, shadeHex(hex, dark ? .22 : .35));
+    g.addColorStop(.55, hex);
+    g.addColorStop(1, shadeHex(hex, dark ? -.35 : -.24));
+    x.fillStyle = g; x.beginPath(); x.arc(32, 32, 31.5, 0, 6.283); x.fill();
+    spriteCache.set(hex, c);
+    return c;
+  };
+
+  /* ---------- dog models (local units: x forward, y up, z to the dog's right) ---------- */
+  const DOGS = {
+    cavapoo: { fur: "#1b1b1f", curl: "#2a2a30", dark: "#101013", snout: "#232328", nose: "#060607", eye: "#4a3020", ear: "#141417", chin: "#f3f1ec",
+      L: 19, W: 8.6, H: 9.6, bodyY: 23, hipY: 17, legLen: 17, legR: 3.1, headR: 8.6, curlR: 4, size: 1 },
+    cockapoo: { fur: "#f6f1e8", curl: "#ece2d3", dark: "#d4c6b2", snout: "#efe5d7", nose: "#1b1410", eye: "#1e1712", ear: "#e3cfb2", chin: null, tongue: "#ef8b97",
+      L: 24, W: 12.5, H: 13.2, bodyY: 25, hipY: 15, legLen: 14, legR: 3.7, headR: 10, curlR: 4.8, size: 1 },
+  };
+  // fixed fluff layout, generated once per dog type
+  const buildFluff = (m) => {
+    let sd = m.L * 97 | 0; const r = () => ((sd = (sd * 16807) % 2147483647) / 2147483647);
+    const body = [], head = [], ear = [], tail = [];
+    for (let i = 0; i <= 8; i++) { const t = i / 8; const x = -m.L * .78 + t * m.L * 1.56; const k = Math.sin(Math.PI * (.1 + t * .8)); body.push({ p: [x, 0, 0], r: m.H * (.86 + .14 * k), c: m.fur, core: 1 }); }
+    for (let i = 0; i < 78; i++) {
+      const u = r() * 6.283, v = (r() * 2 - 1);
+      const sv = Math.sqrt(1 - v * v);
+      body.push({ p: [v * m.L * .9, Math.sin(u) * sv * m.H * .86, Math.cos(u) * sv * m.W * .9], r: m.curlR * (.62 + r() * .34), c: r() < .55 ? m.curl : m.fur });
+    }
+    for (let i = 0; i < 24; i++) {
+      const u = r() * 6.283, v = r() * 1.6 - .9; const sv = Math.sqrt(Math.max(0, 1 - v * v));
+      head.push({ p: [v * m.headR * .7 - m.headR * .15, Math.abs(Math.sin(u)) * sv * m.headR * .9 + m.headR * .1, Math.cos(u) * sv * m.headR * .85], r: m.curlR * .7 * (.8 + r() * .4), c: r() < .5 ? m.curl : m.fur });
+    }
+    for (let i = 0; i < 7; i++) ear.push({ t: i / 6, r: m.headR * (.42 - i * .025), c: i % 2 ? m.ear : m.curl });
+    for (let i = 0; i < 4; i++) tail.push({ t: (i + 1) / 4, r: m.curlR * (1.05 - i * .1), c: i % 2 ? m.curl : m.fur });
+    return { body, head, ear, tail };
+  };
+  for (const k in DOGS) DOGS[k].fluff = buildFluff(DOGS[k]);
+
+  // small vector helpers on [x,y,z]
+  const rotZ = (p, a, o) => { const c = Math.cos(a), s = Math.sin(a), x = p[0] - o[0], y = p[1] - o[1]; return [o[0] + x * c - y * s, o[1] + x * s + y * c, p[2]]; };
+  const rotY = (p, a, o) => { const c = Math.cos(a), s = Math.sin(a), x = p[0] - o[0], z = p[2] - o[2]; return [o[0] + x * c + z * s, p[1], o[2] - x * s + z * c]; };
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const wrapA = (a) => { while (a > Math.PI) a -= 6.283; while (a < -Math.PI) a += 6.283; return a; };
+
+  const snowmen = [];
+  const actors3d = [];
+  const pointer = { cx: -1, cy: -1, px: -1, py: -1, active: false };
+
+  class Pup {
     constructor(o) {
-      const d = dogSpec(o.kind);
-      const hipY = d.by + d.ry * .4;
-      super({ ...o, spec: d, markup: dogMarkup(d), walkSpeed: 40, legAmp: 24, legLen: -hipY, bobAmp: 1.6, accel: 5,
-        hips: { NF: [d.rx * .52, hipY], FF: [d.rx * .66, hipY], NB: [-d.rx * .6, hipY], FB: [-d.rx * .45, hipY] },
-        neck: [d.rx * .7, d.by - d.ry * .4], pivotBody: [-d.rx * .6, hipY], tailBase: [-d.rx, d.by - d.ry * .55],
-        minX: 120, maxX: 1500 });
-      this.chaseUntil = 0;
-      this.target = null;
+      Object.assign(this, o);
+      this.m = DOGS[o.kind];
+      this.theta = Math.random() * 6.283; // heading in the ground plane (0 = right, +pi/2 = toward viewer)
+      this.v = 0; this.phase = Math.random() * 6.283;
+      this.state = "idle"; this.timer = rand(.5, 3);
+      this.headA = 0; this.headT = 0; this.yaw = 0; this.yawT = 0;
+      this.hop = 0; this.hv = 0; this.tailPh = Math.random() * 6.283; this.wag = .3;
+      this.liftLeg = 0; this.crouch = 0; this.sitAmt = 0; this.bow = 0; this.sleep = false; this.sleepAmt = 0; this.zTimer = 0;
+      this.tx = this.x; this.ty = this.py; this.s = 1;
+      this.chaseUntil = 0; this.boredUntil = 0; this.offscreen = 0;
+      this.bbox = { l: 0, r: 0, t: 0, b: 0 };
+      this.balls = [];
+    }
+    footY() { return this.py; }
+    setState(n, t) { this.state = n; this.timer = t; }
+    goTo(x, y) { [this.tx, this.ty] = clampGround(x, y); }
+    arrived(r = 6) { return Math.hypot(this.tx - this.x, this.ty - this.py) < r; }
+    wanderSpot(spread, vspread = 160, far = false) {
+      const [a, b] = viewZone();
+      let best = null;
+      for (let k = 0; k < 18; k++) {
+        const sp = k < 8 ? spread : spread * 2.5, vs = k < 8 && !far ? vspread : 2000;
+        const [cx, cy] = clampGround(this.x + rand(-sp, sp), clamp(this.py + rand(-vs, vs), a, b));
+        best = [cx, cy];
+        if (isOpen(cx, cy, depthScale(cx, cy) * this.size)) break;
+      }
+      [this.tx, this.ty] = best;
     }
     nearestSnowman() {
       let best = null, bd = 1e9;
-      for (const s of snowmen) { const d = Math.abs(s.x - this.x); if (d < bd) { bd = d; best = s; } }
+      for (const s of snowmen) { const d = Math.hypot(s.x - this.x, (s.y - this.py) * 2); if (d < bd) { bd = d; best = s; } }
       return best;
     }
     think() {
       if (this.sleep) { this.sleep = false; this.setState("stretch", 1.4); return; }
-      const other = actors.find(a => a instanceof Dog && a !== this);
-      const r = Math.random();
+      const other = actors3d.find(a => a !== this);
       const opts = [
-        ["wander", 30], ["trot", 12], ["sit", 14], ["sniff", 14], ["sleep", 7],
-        ["snowman", 12], ["pee", 6], ["zoomies", 5], ["play", other && !other.sleep ? 8 : 0],
+        ["walk", 30], ["trot", 10], ["sit", 14], ["sniff", 14], ["sleep", 7], ["snowman", 12],
+        ["pee", this.potty ? 14 : 0], ["poop", this.potty ? 9 : 0], ["zoomies", 5],
+        ["play", other && !other.sleep && other.state !== "cursor" ? 8 : 0],
       ];
-      let tot = opts.reduce((a, o) => a + o[1], 0), pickv = r * tot, choice = "wander";
-      for (const [n, w] of opts) { if ((pickv -= w) <= 0) { choice = n; break; } }
+      let pv = Math.random() * opts.reduce((a, o) => a + o[1], 0), choice = "walk";
+      for (const [n, w] of opts) { if ((pv -= w) <= 0) { choice = n; break; } }
       switch (choice) {
-        case "wander": if (Math.random() < .5) this.dir *= -1; this.setState("walk", rand(3, 8)); break;
-        case "trot": if (Math.random() < .5) this.dir *= -1; this.setState("trot", rand(2, 4)); break;
-        case "sit": this.setState("sit", rand(2, 5)); break;
+        case "walk": this.wanderSpot(260); this.setState("walk", rand(4, 9)); break;
+        case "trot": this.wanderSpot(420, 220); this.setState("trot", rand(2, 4)); break;
+        case "sit": this.setState("sit", rand(2.5, 6)); break;
         case "sniff": this.setState("sniff", rand(1.5, 3.5)); break;
         case "sleep": this.sleep = true; this.setState("sleep", rand(10, 22)); break;
-        case "snowman": { const sm = this.nearestSnowman(); this.target = sm; this.goalX = sm.x + (Math.random() < .5 ? -1 : 1) * 52 * sm.s; this.setState("goto", 12); break; }
+        case "snowman": {
+          const sm = this.nearestSnowman();
+          if (!sm) { this.setState("sit", 2); break; }
+          this.target = sm; const side = Math.random() < .5 ? -1 : 1;
+          this.goTo(sm.x + side * 44 * sm.s, sm.y + rand(-4, 10));
+          this.setState("goto", 14); break;
+        }
         case "pee": this.setState("pee", 3.2); break;
-        case "zoomies": this.setState("zoomies", rand(3, 6)); break;
-        case "play": this.setState("bow", 1.1); other.sleep = false; other.target = this; other.setState("chaseDog", rand(4, 7)); break;
+        case "poop": this.setState("poop", 3.6); break;
+        case "zoomies": this.setState("zoomies", rand(3, 6)); this.zoomPick = 0; break;
+        case "play": this.setState("bow", 1.2); other.sleep = false; other.target = this; other.setState("chaseDog", rand(4, 7)); break;
       }
     }
     update(dt, now) {
-      // cursor chase overrides everything (black dog only)
+      const m = this.m;
+      this.s = depthScale(this.x, this.py) * this.size;
       if (this.chases && pointer.active && now < this.chaseUntil) {
-        if (this.state !== "cursor") { this.sleep = false; this.sleepAmt = 0; this.setState("cursor", 99); }
-      } else if (this.state === "cursor") {
-        this.setState("sit", rand(1.5, 3));
+        if (this.state !== "cursor") { this.sleep = false; this.setState("cursor", 99); }
+      } else if (this.state === "cursor") this.setState("sit", rand(1.5, 3));
+      // follow the visitor down (or up) the page
+      const away = this.py < scrollY + innerHeight * .12 || this.py > scrollY + innerHeight + 30;
+      this.offscreen = away ? this.offscreen + dt : 0;
+      if (away && this.state !== "cursor" && this.state !== "follow" && (!this.sleep || this.offscreen > 2.5)) {
+        this.sleep = false; this.wanderSpot(300, 0, true); this.setState("follow", 20);
       }
       this.timer -= dt;
       if (this.timer <= 0 && this.state !== "cursor") this.think();
-      this.gallop = false; this.wag = .2; this.liftLeg = Math.max(0, this.liftLeg - dt * 2);
-      this.pitch *= Math.max(0, 1 - dt * 6);
-      this.sleepAmt += ((this.state === "sleep" ? 1 : 0) - this.sleepAmt) * Math.min(1, dt * 3);
+
+      let speed = 0, turnRate = 4.2, sit = 0, crouch = 0, bow = 0, lift = 0;
+      this.wag = .25; this.gallop = false; this.yawT = 0;
+      const S = this.s, base = 36 * S;
+      // which way is the camera, in the dog's own frame? (for looking at you)
+      const lookAtYou = clamp(wrapA(Math.PI / 2 - this.theta), -1.1, 1.1);
       switch (this.state) {
-        case "walk": this.vt = this.walkSpeed; this.headT = 0; break;
-        case "trot": this.vt = this.walkSpeed * 2; this.headT = -4; this.wag = .5; break;
-        case "sit": this.vt = 0; this.headT = Math.sin(now / 900) * 6; this.wag = .4; break;
-        case "sniff": this.vt = this.timer % 1.2 < .5 ? 12 : 0; this.headT = 34; this.wag = .6; break;
-        case "sleep": this.vt = 0; this.headT = 0; this.wag = 0;
-          if ((this.zTimer -= dt) <= 0) { this.zTimer = 1.6; spawnZ(this); }
+        case "walk": speed = base; this.headT = 0; if (this.arrived()) this.setState("sit", rand(1.5, 3.5)); break;
+        case "trot": speed = base * 2; this.headT = -4; this.wag = .5; turnRate = 5; if (this.arrived()) this.setState("sniff", rand(1, 2)); break;
+        case "follow": speed = base * 3.4; this.gallop = true; this.wag = .8; turnRate = 6; this.headT = -6; if (this.arrived(10)) this.setState("sit", rand(1.5, 3)); break;
+        case "sit": sit = 1; this.headT = -6 + Math.sin(now / 1100) * 5; this.yawT = lookAtYou; this.wag = .45; break;
+        case "sniff":
+          if (this.arrived() && Math.random() < dt) { const a = this.theta + rand(-.8, .8); this.goTo(this.x + Math.cos(a) * 16, this.py + Math.sin(a) * 10); }
+          speed = 10 * S; this.headT = 40; this.wag = .6; break;
+        case "sleep":
+          this.headT = 0; this.wag = 0;
+          if ((this.zTimer -= dt) <= 0) { this.zTimer = 1.7; spawnZ(this); }
           break;
-        case "stretch": this.vt = 0; this.pitch = 10; this.headT = -10; break;
-        case "goto": {
-          this.face(this.goalX);
-          const d = Math.abs(this.goalX - this.x);
-          this.vt = d > 6 ? Math.min(this.walkSpeed * 1.6, d * 2) : 0; this.wag = .5;
-          if (d < 6) {
-            this.dir = Math.sign(this.target.x - this.x) || 1;
+        case "stretch": bow = 1; this.headT = -12; break;
+        case "goto":
+          speed = base * 1.6; this.wag = .5; turnRate = 5;
+          if (this.arrived(8)) {
             const r = Math.random();
+            this.faceTo = Math.atan2(this.target.y - this.py, this.target.x - this.x);
             if (r < .35) this.setState("sniffSnowman", rand(2, 3.5));
-            else if (r < .6) this.setState("pee", 3.2);
+            else if (r < .6 && this.potty) this.setState("pee", 3.2);
             else this.setState("bounceSnowman", rand(2.5, 4));
           }
           break;
-        }
-        case "sniffSnowman": this.vt = 0; this.headT = 26; this.wag = .9; break;
-        case "bounceSnowman": {
-          this.vt = 0; this.wag = 1; this.headT = -12;
-          if (this.hop === 0 && Math.random() < dt * 2.2) { this.hv = 230; this.hop = .01; if (this.target) this.target.bump(this.dir * (Math.abs(this.target.x - this.x) < 70 ? 18 : 6)); }
+        case "sniffSnowman": this.headT = 30; this.wag = .9; this.turnTo(this.faceTo, dt); break;
+        case "bounceSnowman":
+          this.wag = 1; this.headT = -14; this.turnTo(this.faceTo, dt);
+          if (this.hop === 0 && Math.random() < dt * 2.2) {
+            this.hv = 230; this.hop = .01;
+            if (this.target && Math.hypot(this.target.x - this.x, this.target.y - this.py) < 90) this.target.bump((Math.cos(this.theta) >= 0 ? 1 : -1) * 14);
+          }
           break;
-        }
         case "pee": {
-          this.vt = 0; this.headT = -4; this.wag = .1;
-          const t = 3.2 - this.timer;
-          if (t > .4 && t < 2.6) this.liftLeg = Math.min(1, this.liftLeg + dt * 6);
+          this.headT = -4; this.wag = .1; const t = 3.2 - this.timer;
+          if (t > .4 && t < 2.6) lift = 1;
           if (t > .9 && !this.peed) { this.peed = true; spawnPee(this); }
           if (this.timer < .1) this.peed = false;
           break;
         }
-        case "zoomies": {
-          this.vt = this.walkSpeed * 4.2; this.gallop = true; this.wag = 1; this.headT = -6;
-          if (Math.random() < dt * .9) this.dir *= -1;
-          if (this.hop === 0 && Math.random() < dt * .8) { this.hv = 180; this.hop = .01; }
+        case "poop": {
+          this.headT = -8; this.wag = 0; const t = 3.6 - this.timer;
+          if (t > .3 && t < 3) crouch = 1;
+          if (t > 1.6 && !this.pooped) { this.pooped = true; spawnPoop(this); }
+          if (this.timer < .1) this.pooped = false;
           break;
         }
-        case "bow": this.vt = 0; this.pitch = 16; this.headT = 6; this.wag = 1;
-          if (this.timer < .05) { this.setState("zoomies", rand(4, 6)); }
+        case "zoomies":
+          speed = base * 4.4; this.gallop = true; this.wag = 1; turnRate = 7; this.headT = -6;
+          if (this.arrived(14) || (this.zoomPick -= dt) <= 0) { this.zoomPick = rand(.6, 1.4); this.wanderSpot(320, 160); }
+          if (this.hop === 0 && Math.random() < dt * .8) { this.hv = 180; this.hop = .01; }
+          break;
+        case "bow": bow = 1; this.headT = 6; this.wag = 1; this.yawT = lookAtYou * .5;
+          if (this.timer < .05) { this.setState("zoomies", rand(4, 6)); this.zoomPick = 0; }
           break;
         case "chaseDog": {
-          const t = this.target;
-          if (!t) { this.setState("sit", 2); break; }
-          this.face(t.x); const d = Math.abs(t.x - this.x);
-          this.vt = d > 30 ? this.walkSpeed * 3.8 : this.walkSpeed * 1.2; this.gallop = d > 30; this.wag = 1;
-          if (d < 34 && this.hop === 0 && Math.random() < dt * 1.5) { this.hv = 200; this.hop = .01; }
+          const o = this.target; if (!o) { this.setState("sit", 2); break; }
+          this.goTo(o.x - Math.cos(o.theta) * 26 * S, o.py - Math.sin(o.theta) * 16 * S);
+          const d = Math.hypot(o.x - this.x, o.py - this.py);
+          speed = d > 40 ? base * 4 : base * 1.3; this.gallop = d > 40; this.wag = 1; turnRate = 7;
+          if (d < 44 && this.hop === 0 && Math.random() < dt * 1.5) { this.hv = 200; this.hop = .01; }
           break;
         }
         case "cursor": {
-          const tx = clamp(pointer.wx, this.minX, this.maxX);
-          const d = tx - this.x;
-          // lose interest when the cursor wanders too far away (sideways or way up the page)
-          const far = Math.abs(pointer.wx - this.x) > 420 || pointer.wy < this.y - 330;
+          this.goTo(pointer.px, pointer.py + 16);
+          const d = Math.hypot(this.tx - this.x, this.ty - this.py);
+          const far = Math.hypot(pointer.px - this.x, pointer.py - this.py) > 520;
           this.farTime = far ? (this.farTime || 0) + dt : 0;
-          if (this.farTime > 1.2) {
-            this.farTime = 0; this.chaseUntil = 0; this.boredUntil = now + 6000;
-            this.setState("sit", rand(1.5, 3)); break;
-          }
-          if (Math.abs(d) > 8) this.dir = Math.sign(d);
-          this.vt = clamp(Math.abs(d) * 3, 0, this.walkSpeed * 5);
-          this.gallop = Math.abs(d) > 40; this.wag = 1; this.headT = -14;
-          if (Math.abs(d) < 26 && this.hop === 0 && Math.random() < dt * 2.5) { this.hv = 260; this.hop = .01; }
+          if (this.farTime > 1.2) { this.farTime = 0; this.chaseUntil = 0; this.boredUntil = now + 6000; this.setState("sit", rand(1.5, 3)); break; }
+          speed = clamp(d * 3, 0, base * 5); this.gallop = d > 40; this.wag = 1; turnRate = 8; this.headT = -14;
+          if (d < 20) { this.yawT = lookAtYou; }
+          if (d < 26 && this.hop === 0 && Math.random() < dt * 2.5) { this.hv = 260; this.hop = .01; }
           break;
         }
       }
-      if (this.state !== "goto" && this.state !== "chaseDog" && this.state !== "cursor") {
-        // turn around at the meadow edges instead of bunching up
-        if (this.x < this.minX + 10) this.dir = 1; else if (this.x > this.maxX - 10) this.dir = -1;
+      // steer along the heading like a real animal: turn first, then go
+      const dx = this.tx - this.x, dy = (this.ty - this.py) / DEPTH_WALK, dist = Math.hypot(dx, dy);
+      let turning = 0;
+      if (dist > 3 && speed > 0) {
+        const want = Math.atan2(dy, dx);
+        const diff = wrapA(want - this.theta);
+        const step = clamp(diff, -turnRate * dt, turnRate * dt);
+        this.theta = wrapA(this.theta + step);
+        turning = Math.abs(diff);
+        speed *= clamp(Math.cos(diff), .12, 1);
+        if (dist < 40) speed = Math.min(speed, dist * 3);
+      } else speed = 0;
+      this.v += (speed - this.v) * Math.min(1, dt * 5);
+      if (this.v > .1) {
+        const stepLen = this.v * dt;
+        this.x += Math.cos(this.theta) * stepLen;
+        this.py += Math.sin(this.theta) * stepLen * DEPTH_WALK;
+        const stride = 2 * m.legLen * this.s * Math.sin(26 * Math.PI / 180);
+        this.phase += stepLen / Math.max(stride, 1) * Math.PI;
       }
-      this.move(dt); this.common(dt); this.pose();
+      if (turning > .3 && this.v < base * .5) this.phase += dt * 7;   // little steps while turning on the spot
+      [this.x, this.py] = clampGround(this.x, this.py);
+
+      // ease the poses
+      const ease = (cur, tgt, r) => cur + (tgt - cur) * Math.min(1, dt * r);
+      this.sitAmt = ease(this.sitAmt, sit, 6);
+      this.crouch = ease(this.crouch, crouch, 6);
+      this.bow = ease(this.bow, bow, 7);
+      this.liftLeg = ease(this.liftLeg, lift, 7);
+      this.sleepAmt = ease(this.sleepAmt, this.state === "sleep" ? 1 : 0, 2.5);
+      this.headA = ease(this.headA, this.headT, 4);
+      this.yaw = ease(this.yaw, this.yawT, 3);
+      this.tailPh += dt * (4 + 12 * this.wag);
+      if (this.hop > 0 || this.hv) { this.hv -= 900 * dt; this.hop += this.hv * dt; if (this.hop <= 0) { this.hop = 0; this.hv = 0; } }
+      this.build();
+    }
+    turnTo(a, dt) { if (a == null) return; const d = wrapA(a - this.theta); this.theta = wrapA(this.theta + clamp(d, -3 * dt, 3 * dt)); if (Math.abs(d) > .2) this.phase += dt * 6; }
+
+    /** Pose the model in 3D and project it to a list of screen-space balls. */
+    build() {
+      const m = this.m, f = m.fluff, s = this.s;
+      const out = this.balls; out.length = 0;
+      const sl = this.sleepAmt, sit = this.sitAmt * (1 - sl), cr = this.crouch, bw = this.bow;
+      const spd = clamp(this.v / (36 * s), 0, 1.5);
+      const amp = (this.gallop ? 34 : 26) * Math.PI / 180 * Math.min(1, Math.max(spd, .0001)) * (1 - sl);
+      const ph = this.phase;
+      const bob = Math.abs(Math.sin(ph)) * 1.4 * Math.min(1, spd);
+      // body pitch (nose up positive) around the hips
+      const pitch = (sit * 22 + cr * 14 - bw * 16) * Math.PI / 180;
+      const rearDrop = sit * m.legLen * .62 + cr * m.legLen * .45;
+      const frontDrop = bw * m.legLen * .5;
+      const lower = sl * (m.hipY - m.H * .55);
+      const lift = this.hop + bob * (1 - sl);
+      const bodyC = [0, m.bodyY - lower + lift, 0];
+      // place a body-local point: pitch + per-end drops
+      const bodyPt = (p) => {
+        const tt = clamp((p[0] / m.L + 1) / 2, 0, 1); // 0 rear .. 1 front
+        const drop = rearDrop * (1 - tt) + frontDrop * tt;
+        const q = rotZ([p[0], p[1], p[2]], pitch, [-m.L * .7, 0, 0]);
+        return [q[0], q[1] + bodyC[1] - drop, q[2]];
+      };
+      const push = (p, r, c) => out.push({ p, r, c });
+      // legs
+      const legs = [
+        { x: m.L * .62, z: -m.W * .55, off: 0, front: true },
+        { x: m.L * .62, z: m.W * .55, off: Math.PI, front: true },
+        { x: -m.L * .62, z: -m.W * .55, off: Math.PI, front: false },
+        { x: -m.L * .62, z: m.W * .55, off: 0, front: false },
+      ];
+      if (this.gallop) { legs[1].off = .5; legs[2].off = Math.PI; legs[3].off = Math.PI + .5; }
+      for (const lg of legs) {
+        const hip = bodyPt([lg.x, -(m.bodyY - m.hipY), lg.z]);
+        let a = amp * Math.sin(ph + lg.off), len = m.legLen, side = 0;
+        if (!lg.front) { a += (sit * 1.25 + cr * .7); len *= 1 - sit * .45 - cr * .25; }
+        if (lg.front) { a -= bw * .7; a -= sit * .12; }
+        if (!lg.front && lg.z > 0 && this.liftLeg > .01) { side = this.liftLeg * 1.25; a -= this.liftLeg * .4; }
+        // asleep: legs tucked under
+        a = a * (1 - sl) + sl * (lg.front ? 1.45 : 1.3);
+        len *= 1 - sl * .35;
+        const dir = [Math.sin(a) * Math.cos(side), -Math.cos(a) * Math.cos(side), Math.sin(side) * Math.sign(lg.z)];
+        const col = lg.z < 0 ? m.dark : m.fur;
+        const foot = [hip[0] + dir[0] * len, hip[1] + dir[1] * len, hip[2] + dir[2] * len];
+        out.push({ cap: true, p: [(hip[0] + foot[0]) / 2, (hip[1] + foot[1]) / 2, (hip[2] + foot[2]) / 2], a: hip, b: foot, r: m.legR, c: col });
+        push(foot, m.legR * 1.22, lg.z < 0 ? m.dark : m.curl);
+      }
+      // body + fluff
+      for (const b of f.body) push(bodyPt(b.p), b.r, b.c);
+      // tail: a little curl that wags side to side
+      const tb = bodyPt([-m.L * .95, m.H * .55, 0]);
+      const wagA = Math.sin(this.tailPh) * (.35 + .9 * this.wag) * (1 - sl);
+      for (const tbl of f.tail) {
+        let p = [-tbl.t * m.curlR * 1.6, tbl.t * m.curlR * 2.2 * (1 - sl * .8), 0];
+        p = rotY(p, wagA + sl * 1.3, [0, 0, 0]);
+        push(add(tb, p), tbl.r, tbl.c);
+      }
+      // head
+      const neck = bodyPt([m.L * .78, m.H * .45, 0]);
+      const hp = this.headA * Math.PI / 180 * (1 - sl) + sl * .6;
+      const hy = this.yaw * (1 - sl) + sl * .5;
+      const headPt = (p) => {
+        let q = rotZ(p, -hp, [0, 0, 0]);
+        q = rotY(q, hy, [0, 0, 0]);
+        return add(neck, q);
+      };
+      const hr = m.headR, hc = [hr * .55, hr * .75 - sl * hr * .9, 0];
+      push(headPt(hc), hr, m.fur);
+      for (const b of f.head) push(headPt(add(hc, b.p)), b.r, b.c);
+      push(headPt(add(hc, [hr * .95, -hr * .35, 0])), hr * .58, m.snout);
+      if (m.chin) push(headPt(add(hc, [hr * .72, -hr * .82, 0])), hr * .42, m.chin);
+      push(headPt(add(hc, [hr * 1.5, -hr * .22, 0])), hr * .22, m.nose);
+      if (m.tongue && this.wag > .4 && sl < .5) push(headPt(add(hc, [hr * 1.15, -hr * .78, 0])), hr * .2, m.tongue);
+      if (sl < .5) for (const z of [-1, 1]) push(headPt(add(hc, [hr * .78, hr * .2, z * hr * .45])), hr * .17, m.eye);
+      for (const z of [-1, 1]) {
+        for (const e of f.ear) {
+          const swing = Math.sin(this.phase) * .08 * spd;
+          push(headPt(add(hc, [-hr * .05 + e.t * hr * .15, hr * .35 - e.t * hr * 1.15, z * (hr * .78 + e.t * hr * .12 + swing * hr)])), e.r, e.c);
+        }
+      }
+      // rotate to heading and project through the camera
+      const c = Math.cos(this.theta), sn = Math.sin(this.theta);
+      let l = 1e9, r = -1e9, t = 1e9, b = -1e9;
+      for (const o of out) {
+        const [lx, ly, lz] = o.p;
+        const gx = lx * c - lz * sn, gd = lx * sn + lz * c;   // ground: right, toward viewer
+        o.sx = this.x + gx * s;
+        o.sy = this.py + (gd * SE - ly * CE) * s;
+        o.d = gd * CE + ly * SE;
+        o.sr = o.r * s;
+        if (o.cap) {
+          for (const k of ["a", "b"]) {
+            const q = o[k], qx = q[0] * c - q[2] * sn, qd = q[0] * sn + q[2] * c;
+            o[k + "x"] = this.x + qx * s; o[k + "y"] = this.py + (qd * SE - q[1] * CE) * s;
+          }
+        }
+        l = Math.min(l, o.sx - o.sr); r = Math.max(r, o.sx + o.sr); t = Math.min(t, o.sy - o.sr); b = Math.max(b, o.sy + o.sr);
+      }
+      out.sort((a, b2) => a.d - b2.d);
+      this.bbox = { l, r, t, b };
+      this.shadow = { rx: (m.L * .95 * Math.abs(c) + m.W * 1.15 * Math.abs(sn) + 3) * s, ry: (m.L * .95 * Math.abs(sn) + m.W * 1.15 * Math.abs(c) + 3) * s * SE };
+    }
+    draw(ctx, oy) {
+      if (this.bbox.b - oy < -40 || this.bbox.t - oy > CH + 40) return;
+      ctx.globalAlpha = .22; ctx.fillStyle = "#6f7db8";
+      ctx.beginPath(); ctx.ellipse(this.x, this.py - oy + 1, this.shadow.rx, Math.max(2, this.shadow.ry), 0, 0, 6.283); ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.lineCap = "round";
+      for (const o of this.balls) {
+        if (o.cap) {
+          // a shaded limb: dark rim, body colour, soft highlight
+          ctx.strokeStyle = shadeHex(o.c, -.3); ctx.lineWidth = o.sr * 2;
+          ctx.beginPath(); ctx.moveTo(o.ax, o.ay - oy); ctx.lineTo(o.bx, o.by - oy); ctx.stroke();
+          ctx.strokeStyle = o.c; ctx.lineWidth = o.sr * 1.55;
+          ctx.beginPath(); ctx.moveTo(o.ax - o.sr * .12, o.ay - oy); ctx.lineTo(o.bx - o.sr * .12, o.by - oy); ctx.stroke();
+          ctx.strokeStyle = shadeHex(o.c, .22); ctx.lineWidth = o.sr * .5;
+          ctx.beginPath(); ctx.moveTo(o.ax - o.sr * .45, o.ay - oy); ctx.lineTo(o.bx - o.sr * .45, o.by - oy); ctx.stroke();
+          continue;
+        }
+        ctx.drawImage(sphere(o.c), o.sx - o.sr, o.sy - oy - o.sr, o.sr * 2, o.sr * 2);
+      }
     }
   }
 
-  const spawnZ = (dog) => {
-    const t = el("text", { x: 0, y: 0, fill: "#ffffff", "font-family": "Nunito, sans-serif", "font-weight": 800, "font-size": 13 }, near);
-    t.textContent = "z";
-    zz.push({ t, x: dog.x + dog.dir * dog.spec.rx * dog.s * .6, y: dog.y - 26 * dog.s, life: 0 });
+  /* ---------- snowmen (pre-rendered once, drawn into the same canvas for depth) ---------- */
+  const snowmanImg = (hat) => {
+    const svgTxt = `<svg xmlns="http://www.w3.org/2000/svg" width="280" height="420" viewBox="-70 -200 140 210">
+      <defs><radialGradient id="sb" cx=".38" cy=".32" r=".75"><stop offset="0" stop-color="#ffffff"/><stop offset=".6" stop-color="#eef2fd"/><stop offset="1" stop-color="#b9c5ea"/></radialGradient></defs>
+      <circle cx="0" cy="-36" r="38" fill="url(#sb)"/><circle cx="0" cy="-92" r="28" fill="url(#sb)"/>
+      <path d="M-22 -100 L-60 -126 M-48 -118 L-54 -132 M22 -100 L58 -128 M46 -119 L50 -134" stroke="#5a3a26" stroke-width="3.5" stroke-linecap="round" fill="none"/>
+      <circle cx="0" cy="-102" r="2.8" fill="#22232b"/><circle cx="0" cy="-90" r="2.8" fill="#22232b"/><circle cx="0" cy="-78" r="2.8" fill="#22232b"/>
+      <circle cx="0" cy="-136" r="21" fill="url(#sb)"/>
+      <path d="M-21 -120 Q0 -112 21 -120 L22 -113 Q0 -104 -22 -113 Z" fill="${hat === "beanie" ? "#1f6a40" : "#c8323a"}"/>
+      <path d="M10 -114 L16 -90 L24 -92 L18 -115 Z" fill="${hat === "beanie" ? "#1f6a40" : "#c8323a"}"/>
+      <circle cx="-7" cy="-141" r="2.6" fill="#1b1b22"/><circle cx="7" cy="-141" r="2.6" fill="#1b1b22"/>
+      <path d="M1 -135 L27 -131 L1 -128 Z" fill="#f07f24"/>
+      <g fill="#1b1b22"><circle cx="-8" cy="-127" r="1.4"/><circle cx="-3" cy="-125" r="1.4"/><circle cx="3" cy="-125" r="1.4"/><circle cx="8" cy="-127" r="1.4"/></g>
+      ${hat === "top" ? `<rect x="-25" y="-158" width="50" height="6" rx="3" fill="#1a1a20"/><rect x="-15" y="-188" width="30" height="32" rx="3" fill="#1a1a20"/><rect x="-15" y="-166" width="30" height="5" fill="#c8323a"/>`
+        : hat === "beanie" ? `<path d="M-20 -150 Q0 -178 20 -150 Z" fill="#1f6a40"/><rect x="-21" y="-153" width="42" height="7" rx="3.5" fill="#f2f2f2"/><circle cx="0" cy="-172" r="6" fill="#f2f2f2"/>`
+        : `<path d="M-23 -146 Q0 -170 23 -146 Q0 -152 -23 -146 Z" fill="#c8323a"/><path d="M-26 -147 Q0 -141 26 -147" stroke="#7a1d22" stroke-width="3" fill="none"/>`}
+      <path d="M-30 -10 Q-10 -2 30 -8" stroke="#dfe6fb" stroke-width="5" fill="none" opacity=".8"/></svg>`;
+    const img = new Image();
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgTxt);
+    return img;
   };
+  class Snowman {
+    constructor(fx, fy, hat) { this.fx = fx; this.fy = fy; this.img = snowmanImg(hat); this.wob = 0; this.wv = 0; this.place(); }
+    place() {
+      this.x = this.fx * YW;
+      this.y = this.fy < 0 ? groundTopAt(this.x) + 34 : heroBottom + this.fy * Math.max(200, YH - heroBottom - 80);
+      this.s = depthScale(this.x, this.y) * .78;
+    }
+    footY() { return this.y; }
+    bump(k) { this.wv += k; }
+    step(dt) { this.wv += (-60 * this.wob - 3.2 * this.wv) * dt; this.wob += this.wv * dt; }
+    draw(ctx, oy) {
+      const y = this.y - oy;
+      if (y < -20 || y - 200 * this.s > CH) return;
+      ctx.save();
+      ctx.translate(this.x, y);
+      ctx.globalAlpha = .45; ctx.fillStyle = "#9aa7d6";
+      ctx.beginPath(); ctx.ellipse(0, 0, 48 * this.s, 7 * this.s, 0, 0, 6.283); ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.rotate(this.wob * Math.PI / 180);
+      if (this.img.complete) ctx.drawImage(this.img, -70 * this.s, -200 * this.s, 140 * this.s, 210 * this.s);
+      ctx.restore();
+    }
+  }
+
+  /* ---------- z's, pee and poop ---------- */
+  const zz = [];
+  const spawnZ = (dog) => {
+    const hx = dog.balls.length ? dog.balls[dog.balls.length - 1] : { sx: dog.x, sy: dog.py - 30 };
+    zz.push({ x: dog.x + Math.cos(dog.theta) * dog.m.L * .8 * dog.s, y: dog.py - dog.m.bodyY * 1.3 * dog.s, life: 0, s: dog.s });
+  };
+  const marks = [], growing = [];
+  const MAX_MARKS = 160;
+  const addMark = (node, grow) => { marks.push(node); if (marks.length > MAX_MARKS) marks.shift().remove(); if (grow) growing.push(grow); };
+  const behind = (dog, k) => [dog.x - Math.cos(dog.theta) * dog.m.L * k * dog.s, dog.py - Math.sin(dog.theta) * dog.m.L * k * dog.s * SE];
   const spawnPee = (dog) => {
-    const x = dog.x - dog.dir * dog.spec.rx * .6 * dog.s, y = dog.y + 1;
-    const e = el("ellipse", { cx: x, cy: y, rx: 0, ry: 0, fill: "#f1d34a", opacity: .85 }, stains);
-    const born = performance.now();
-    const grow = () => {
-      const age = (performance.now() - born) / 1000;
-      const k = Math.min(1, age / 1.6);
-      e.setAttribute("rx", (11 * dog.s * k).toFixed(1));
-      e.setAttribute("ry", (3.6 * dog.s * k).toFixed(1));
-      e.setAttribute("opacity", age < 40 ? .85 : Math.max(0, .85 - (age - 40) / 25).toFixed(3));
-      if (age < 65) requestAnimationFrame(grow); else e.remove();
-    };
-    grow();
+    const [x, y] = behind(dog, .55);
+    const e = el("ellipse", { cx: x.toFixed(1), cy: (y + 1).toFixed(1), rx: 0, ry: 0, fill: "#efcf45", opacity: .85 }, yardStains);
+    addMark(e, { e, t: 0, rx: (10 + Math.random() * 4) * dog.s, ry: (3.4 + Math.random() * 1.4) * dog.s });
+  };
+  const spawnPoop = (dog) => {
+    const [x, y] = behind(dog, 1.05);
+    const g = el("g", { transform: `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${(dog.s * .9).toFixed(2)})` }, yardStains);
+    g.innerHTML = '<ellipse cx="0" cy="0" rx="6" ry="1.6" fill="#8d98c6" opacity=".5"/><ellipse cx="0" cy="-2" rx="5.2" ry="2.6" fill="#6b4426"/><ellipse cx=".4" cy="-4.6" rx="3.8" ry="2.1" fill="#7a4f2d"/><ellipse cx=".8" cy="-6.8" rx="2.3" ry="1.6" fill="#8a5c36"/><circle cx="-1.2" cy="-5.2" r=".7" fill="#a9784d"/>';
+    addMark(g, null);
+  };
+  const stepMarks = (dt) => {
+    for (let i = growing.length - 1; i >= 0; i--) {
+      const mk = growing[i]; mk.t += dt;
+      const k = Math.min(1, mk.t / 1.6);
+      mk.e.setAttribute("rx", (mk.rx * k).toFixed(1));
+      mk.e.setAttribute("ry", (mk.ry * k).toFixed(1));
+      if (k >= 1) growing.splice(i, 1);
+    }
   };
 
-  // the herd
+  /* ---------- layout ---------- */
+  const decorate = () => {
+    yardDecor.innerHTML = "";
+    let sd = 11; const r2 = () => ((sd = (sd * 16807) % 2147483647) / 2147483647);
+    for (let y = heroBottom + 30; y < YH - 20; y += 80 + r2() * 90) {
+      const x = r2() * YW;
+      el("ellipse", { cx: x, cy: y, rx: 90 + r2() * 170, ry: 9 + r2() * 12, fill: "#f2f5ff", opacity: .75 }, yardDecor);
+      el("ellipse", { cx: x + 24, cy: y + 9, rx: 70 + r2() * 130, ry: 4 + r2() * 5, fill: "#a9b5e0", opacity: .3 }, yardDecor);
+    }
+    for (let y = heroBottom + 90; y < YH - 30; y += 110 + r2() * 130) {
+      for (const side of [0, 1]) {
+        if (r2() < .3) continue;
+        const h = (80 + r2() * 70) * depthScale(side ? YW - 40 : 40, y);
+        const x = side ? YW - 14 - r2() * 50 : 14 + r2() * 50;
+        el("use", { href: "#pine", x: x - h * .3, y: y - h, width: h * .6, height: h, color: r2() < .5 ? "#173a2c" : "#1d4634" }, yardDecor);
+      }
+    }
+  };
+  const sizeCanvas = () => {
+    CDPR = Math.min(window.devicePixelRatio || 1, 1.5);
+    CW = innerWidth; CH = innerHeight;
+    cvs.width = Math.round(CW * CDPR); cvs.height = Math.round(CH * CDPR);
+    cvs.style.width = CW + "px"; cvs.style.height = CH + "px";
+  };
+  const layoutYard = () => {
+    YW = document.documentElement.clientWidth;
+    YH = Math.max(document.documentElement.scrollHeight, innerHeight);
+    yard.setAttribute("viewBox", `0 0 ${YW} ${YH}`);
+    yard.style.width = YW + "px"; yard.style.height = YH + "px";
+    const mtx = world.getScreenCTM();
+    if (mtx) {
+      const inv = mtx.inverse(), n = Math.ceil(YW / 8) + 1;
+      heroGround = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const wx = new DOMPoint(i * 8, 0).matrixTransform(inv).x;
+        heroGround[i] = new DOMPoint(wx, yNear(wx) + 14).matrixTransform(mtx).y + scrollY;
+      }
+    }
+    heroBottom = document.querySelector(".scene").getBoundingClientRect().bottom + scrollY;
+    decorate(); measureBlockers(); sizeCanvas();
+    snowmen.forEach(s => s.place());
+    actors3d.forEach(a => { [a.x, a.py] = clampGround(a.x, a.py); });
+  };
+  layoutYard();
+  snowmen.push(new Snowman(.3, -1, "top"), new Snowman(.78, -1, "beanie"), new Snowman(.1, .42, "beret"), new Snowman(.9, .78, "top"));
+
+  // the herd (in the night scene)
   const deer = [
     new Deer({ layer: near, ground: x => yNear(x) + 40, x: 300, s: .62, scarf: "#d23a3f", pace: 1 }),
     new Deer({ layer: near, ground: x => yNear(x) + 34, x: 1050, s: .55, pace: .85 }),
     new Deer({ layer: mid, ground: x => yMid(x) + 22, x: 560, s: .38, pace: .9 }),
     new Deer({ layer: mid, ground: x => yMid(x) + 24, x: 1330, s: .36, scarf: "#2e7d4f", pace: 1.1 }),
   ];
-  const blackDog = new Dog({ layer: near, ground: x => yNear(x) + 46, x: 820, s: .82, kind: "cavapoo", chases: true });
-  const whiteDog = new Dog({ layer: near, ground: x => yNear(x) + 50, x: 640, s: .82, kind: "cockapoo" });
-  actors.push(...deer, blackDog, whiteDog);
-  // stagger starting moods so nobody moves in lockstep
-  actors.forEach(a => { a.timer = rand(.2, 4); a.state = pick(["idle", "walk", "graze", "sit"]); });
-  if (!OG && Math.random() < .5) { whiteDog.sleep = true; whiteDog.setState("sleep", rand(6, 14)); }
-  if (params.has("debug")) window.__scene = { actors, deer, blackDog, whiteDog, snowmen };
+  deer.forEach(a => { a.timer = rand(.2, 4); a.state = pick(["idle", "walk", "graze"]); });
+  // the dogs
+  const blackDog = new Pup({ x: YW * .56, py: groundTopAt(YW * .56) + 46, size: 1.35, kind: "cavapoo", chases: true });
+  const whiteDog = new Pup({ x: YW * .4, py: groundTopAt(YW * .4) + 64, size: 1.35, kind: "cockapoo", potty: true });
+  actors3d.push(blackDog, whiteDog);
+  actors3d.forEach(a => { a.tx = a.x; a.ty = a.py; a.timer = rand(.2, 3); a.build(); });
+  if (!OG && Math.random() < .5) { whiteDog.sleep = true; whiteDog.setState("sleep", rand(6, 14)); whiteDog.sleepAmt = 1; }
+  if (params.has("debug")) window.__scene = { deer, blackDog, whiteDog, snowmen, layoutYard };
+  addEventListener("resize", layoutYard);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(layoutYard);
+  addEventListener("load", layoutYard);
 
-  /* ---------- pointer: hover the black dog to start a chase ---------- */
-  const toWorld = (cx, cy) => {
-    const m = world.getScreenCTM();
-    if (!m) return { x: -1, y: -1 };
-    const p = new DOMPoint(cx, cy).matrixTransform(m.inverse());
-    return { x: p.x, y: p.y };
+  const drawCritters = (dt) => {
+    c2.setTransform(CDPR, 0, 0, CDPR, 0, 0);
+    c2.clearRect(0, 0, CW, CH);
+    const oy = scrollY;
+    const items = [...snowmen, ...actors3d].sort((a, b) => a.footY() - b.footY());
+    for (const it of items) it.draw(c2, oy);
+    // sleepy z's
+    c2.font = "800 14px Nunito, sans-serif"; c2.fillStyle = "#fff"; c2.strokeStyle = "#7f8cc2"; c2.lineWidth = 2;
+    for (let i = zz.length - 1; i >= 0; i--) {
+      const z = zz[i]; z.life += dt;
+      const a = Math.max(0, 1 - z.life / 2.6);
+      if (a <= 0) { zz.splice(i, 1); continue; }
+      c2.globalAlpha = a;
+      const fs = (10 + z.life * 5) * z.s;
+      c2.font = `800 ${fs.toFixed(1)}px Nunito, sans-serif`;
+      const x = z.x + Math.sin(z.life * 2.2) * 6, y = z.y - z.life * 16 - oy;
+      c2.strokeText("z", x, y); c2.fillText("z", x, y);
+    }
+    c2.globalAlpha = 1;
   };
+
+  /* ---------- pointer: hover (or tap) the black dog to start a chase ---------- */
   const overDog = (cx, cy) => {
-    const r = blackDog.g.getBoundingClientRect();
-    return cx > r.left - 14 && cx < r.right + 14 && cy > r.top - 14 && cy < r.bottom + 14;
+    const b = blackDog.bbox, oy = scrollY;
+    return cx > b.l - 14 && cx < b.r + 14 && cy > b.t - oy - 14 && cy < b.b - oy + 14;
   };
   const onPointer = (e) => {
     pointer.active = true;
-    const w = toWorld(e.clientX, e.clientY);
-    pointer.wx = w.x; pointer.wy = w.y;
+    pointer.cx = e.clientX; pointer.cy = e.clientY;
+    pointer.px = e.clientX; pointer.py = e.clientY + scrollY;
     const now = performance.now();
-    if (overDog(e.clientX, e.clientY) && now > (blackDog.boredUntil || 0)) blackDog.chaseUntil = now + 4000;
+    if (overDog(e.clientX, e.clientY) && now > blackDog.boredUntil) blackDog.chaseUntil = now + 4000;
     else if (blackDog.state === "cursor") blackDog.chaseUntil = now + 3500;
   };
   addEventListener("pointermove", onPointer, { passive: true });
   addEventListener("pointerdown", onPointer, { passive: true });
+  addEventListener("scroll", () => { if (pointer.active) pointer.py = pointer.cy + scrollY; }, { passive: true });
   document.addEventListener("pointerleave", () => { pointer.active = false; });
 
   /* ---------- snowfall ---------- */
@@ -900,7 +1226,7 @@
   const ctx = cv.getContext("2d");
   let W = 0, H = 0, flakes = [];
   const resize = () => {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     W = innerWidth; H = innerHeight;
     cv.width = W * dpr; cv.height = H * dpr;
     cv.style.width = W + "px"; cv.style.height = H + "px";
@@ -1077,22 +1403,19 @@
     const t = now / 1000;
     if (!reduce) {
       drawSnow(now, dt);
-      for (const a of actors) a.update(dt, now);
-      for (const s of snowmen) s.step(dt);
-      for (let i = zz.length - 1; i >= 0; i--) {
-        const z = zz[i]; z.life += dt;
-        z.t.setAttribute("x", (z.x + Math.sin(z.life * 2.2) * 6).toFixed(1));
-        z.t.setAttribute("y", (z.y - z.life * 14).toFixed(1));
-        z.t.setAttribute("font-size", (9 + z.life * 4).toFixed(1));
-        z.t.setAttribute("opacity", Math.max(0, 1 - z.life / 2.6).toFixed(2));
-        if (z.life > 2.6) { z.t.remove(); zz.splice(i, 1); }
-      }
+      // reindeer live in the night scene: skip them once it has scrolled away
+      if (scrollY < heroBottom) for (const d of deer) d.update(dt, now);
+      for (const a of actors3d) a.update(dt, now);
+      for (const sm of snowmen) sm.step(dt);
+      stepMarks(dt);
+      drawCritters(dt);
     }
-    stepString(t, dt);
+    if (scrollY < 200) stepString(t, dt);
     requestAnimationFrame(frame);
   };
-  if (reduce) { drawSnow(performance.now(), 0); actors.forEach(a => a.pose()); }
-  requestAnimationFrame(frame);
+  if (reduce) { drawSnow(performance.now(), 0); deer.forEach(d => d.pose()); drawCritters(0); stepString(0, 0); }
+  else requestAnimationFrame(frame);
+  if (reduce) addEventListener("scroll", () => drawCritters(0), { passive: true });
 })();
 </script>
 </body>
