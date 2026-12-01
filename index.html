@@ -595,7 +595,7 @@
       this.bbox = { l: 0, r: 0, t: 0, b: 0 };
       this.balls = [];
     }
-    footY() { return this.py; }
+    footY() { return this.dead && this.poolAt ? this.poolAt[1] : this.py; }
     setState(n, t) { this.state = n; this.timer = t; }
     goTo(x, y) { [this.tx, this.ty] = clampGround(x, y); }
     arrived(r = 6) { return Math.hypot(this.tx - this.x, this.ty - this.py) < r; }
@@ -617,7 +617,7 @@
     }
     think() {
       if (this.sleep) { this.sleep = false; this.setState("stretch", 1.4); return; }
-      const other = actors3d.find(a => a !== this && !a.m.deer);
+      const other = actors3d.find(a => a !== this && !a.m.deer && !a.dead);
       const opts = [
         ["walk", 30], ["trot", 10], ["sit", 14], ["sniff", 14], ["sleep", 7], ["snowman", 12],
         ["pee", this.potty ? 30 : 0], ["poop", this.potty ? 20 : 0], ["zoomies", 5],
@@ -644,9 +644,25 @@
         case "play": this.setState("bow", 1.2); other.sleep = false; other.target = this; other.setState("chaseDog", rand(4, 7)); break;
       }
     }
+    die(by) {
+      this.dead = true; this.deadT = 0; this.v = 0; this.state = "dead"; this.chaseUntil = 0; this.sleep = false;
+      const toBy = Math.atan2((by.py - this.py) / DEPTH_WALK, by.x - this.x);
+      this.side = Math.sin(wrapA(toBy - this.theta)) > 0 ? -1 : 1;
+    }
     update(dt, now) {
       const m = this.m;
       this.s = depthScale(this.x, this.py) * this.size;
+      if (this.dead) {
+        this.deadT += dt;
+        const t = Math.min(1, this.deadT / .5);
+        const bounce = t < 1 ? 0 : Math.max(0, Math.sin((this.deadT - .5) * 15) * Math.exp(-(this.deadT - .5) * 7)) * .12;
+        this.roll = (Math.PI / 2) * (t * t * (3 - 2 * t)) - bounce;
+        this.headA += (20 - this.headA) * Math.min(1, dt * 3); this.yaw *= .9; this.wag = 0; this.v = 0;
+        this.sitAmt *= .9; this.crouch *= .9; this.bow *= .9; this.liftLeg *= .9; this.sleepAmt *= .9;
+        if (!this.bled && this.deadT > .6) { this.bled = true; spawnPool(this); }
+        this.build();
+        return;
+      }
       if (this.chases && pointer.active && now < this.chaseUntil) {
         if (this.state !== "cursor") { this.sleep = false; this.setState("cursor", 99); }
       } else if (this.state === "cursor") this.setState("sit", rand(1.5, 3));
@@ -757,7 +773,8 @@
               if (!(d instanceof Reindeer) || d.dead) continue;
               const reach = Math.hypot(d.x - this.x, (d.py - this.py) / DEPTH_WALK);
               const onIt = Math.hypot(pointer.px - d.x, pointer.py - (d.py - d.m.bodyY * d.s * .6)) < 110;
-              if (d.fleeT > 2 && d.cornered() && reach < 60 * S && onIt) {
+              // cornered and caught up, or simply right on top of it
+              if (d.fleeT > 1.5 && onIt && ((d.cornered() && reach < 60 * S) || reach < 30 * S)) {
                 this.prey = d; this.chaseMode = "bored"; this.chaseUntil = 0;
                 this.setState("kill", 2.8);
                 break;
@@ -887,7 +904,7 @@
       if (m.chin) push(headPt(add(hc, [hr * .72, -hr * .8, 0])), hr * .42, "body", { chin: true });
       push(headPt(add(hc, [hr * 1.5, -hr * .22, 0])), hr * .22, "face", { kind: "nose" });
       if (m.tongue && this.wag > .4 && sl < .5) push(headPt(add(hc, [hr * 1.15, -hr * .78, 0])), hr * .2, "face", { kind: "tongue" });
-      for (const z of [-1, 1]) push(headPt(add(hc, [hr * .8, hr * .2, z * hr * .46])), hr * .16, "face", { kind: sl > .5 ? "eyeShut" : "eye" });
+      for (const z of [-1, 1]) push(headPt(add(hc, [hr * .8, hr * .2, z * hr * .46])), hr * .16, "face", { kind: this.dead ? "eyeX" : sl > .5 ? "eyeShut" : "eye" });
       for (const z of [-1, 1]) {
         for (const e of f.ear) {
           const swing = Math.sin(this.phase) * .08 * spd;
@@ -900,10 +917,13 @@
         const ring = (x, rad) => { const pts = []; for (let i = 0; i < 18; i++) { const a = i / 18 * 6.283; pts.push(headPt(add(hc, [x, Math.sin(a) * rad, Math.cos(a) * rad]))); } return pts; };
         this.cone = { a: ring(-hr * .35, hr * .78), b: ring(hr * 1.15, hr * 1.85) };
       }
-      // rotate to heading and project
+      // rotate to heading and project (a fallen dog is rolled onto its side first)
       const c = Math.cos(this.theta), sn = Math.sin(this.theta);
       let l = 1e9, r = -1e9, t = 1e9, b = -1e9;
-      const proj = (q) => { const gx = q[0] * c - q[2] * sn, gd = q[0] * sn + q[2] * c; return [this.x + gx * s, this.py + (gd * SE - q[1] * CE) * s, gd * CE + q[1] * SE]; };
+      const proj0 = (q) => { const gx = q[0] * c - q[2] * sn, gd = q[0] * sn + q[2] * c; return [this.x + gx * s, this.py + (gd * SE - q[1] * CE) * s, gd * CE + q[1] * SE]; };
+      const rl = (this.roll || 0) * (this.side || 1), rlift = Math.abs(Math.sin(this.roll || 0)) * m.W * .9;
+      const proj = this.roll ? (q) => { const w = rotX(q, rl); w[1] += rlift; return proj0(w); } : proj0;
+      if (this.dead) this.poolAt = proj0([0, 0, (this.side || 1) * m.bodyY * .8]);
       for (const o of out) {
         [o.sx, o.sy, o.d] = proj(o.p);
         o.sr = o.r * s;
@@ -1056,6 +1076,8 @@
         this.py < groundTopAt(this.x) + 6 + m * .4 || this.py > YH - 26 - m * .4;
     }
     kill(dog) {
+      if (!revengeStarted) setTimeout(summonHerd, 2600);
+      revengeStarted = true;
       this.dead = true; this.deadT = 0; this.v = 0; this.state = "dead";
       // tip over away from the dog
       const toDog = Math.atan2((dog.py - this.py) / DEPTH_WALK, dog.x - this.x);
@@ -1092,17 +1114,30 @@
       // keep an eye out for dogs
       let nearDog = null, nd = 1e9;
       for (const d of actors3d) {
-        if (!(d instanceof Pup) || d instanceof Reindeer) continue;   // only dogs are scary
+        if (!(d instanceof Pup) || d instanceof Reindeer || d.dead) continue;   // only (living) dogs are scary
         const dist = Math.hypot(d.x - this.x, (d.py - this.py) / DEPTH_WALK);
         if (dist < nd) { nd = dist; nearDog = d; }
       }
       const scare = 190 * this.s;
-      if (nearDog && nd < scare && this.state !== "flee") {
-        const ax = this.x - nearDog.x, ay = (this.py - nearDog.py) / DEPTH_WALK, al = Math.hypot(ax, ay) || 1;
-        const run = rand(420, 620) * this.s, jitter = rand(-.5, .5);
-        const c = Math.cos(jitter), sn = Math.sin(jitter);
-        const ux = (ax * c - ay * sn) / al, uy = (ax * sn + ay * c) / al;
-        this.goTo(this.x + ux * run, this.py + uy * run * DEPTH_WALK);
+      const angry = this.state === "revenge" || this.state === "gore" || this.state === "gloat";
+      if (!angry && nearDog && nd < scare && this.state !== "flee") {
+        // pick an escape route: away from the dog, preferring open snow down the page,
+        // and steering clear of the tree-lined edges and the content panels
+        const away = Math.atan2(this.py - nearDog.py, (this.x - nearDog.x) * DEPTH_WALK);
+        let best = null, bestScore = -1e9;
+        for (let k = 0; k < 18; k++) {
+          const ang = Math.atan2((this.py - nearDog.py) / DEPTH_WALK, this.x - nearDog.x) + rand(-1.7, 1.7);
+          const run = rand(380, 620) * this.s;
+          const [tx, ty] = clampGround(this.x + Math.cos(ang) * run, this.py + Math.sin(ang) * run * DEPTH_WALK);
+          let score = Math.hypot(tx - nearDog.x, (ty - nearDog.py) / DEPTH_WALK) + (ty - this.py) * .7;
+          const edge = Math.min(tx, YW - tx);
+          if (edge < 170) score -= (170 - edge) * 3;
+          for (const pr of props) if (tx > pr.x - 10 && tx < pr.x + pr.w + 10 && ty < pr.foot + 12 && ty > pr.y + pr.h * .35) score -= 500;
+          if (!isOpen(tx, ty, this.s)) score -= 160;
+          if (score > bestScore) { bestScore = score; best = [tx, ty]; }
+        }
+        [this.tx, this.ty] = best;
+        void away;
         this.fearOf = nearDog;
         this.setState("flee", 4);
       }
@@ -1119,6 +1154,27 @@
           speed = base * 10; this.gallop = true; turnRate = 6.5; this.headT = -10; this.wag = 1;
           if (this.arrived(14)) { this.setState("alert", rand(2, 4)); }
           break;
+        case "revenge": {
+          // charge the black dog; ram him when we get there
+          const v = blackDog;
+          if (v.dead) { this.setState("look", rand(1, 3)); break; }
+          this.goTo(v.x, v.py);
+          speed = base * 7.6; this.gallop = true; turnRate = 6; this.headT = 22; this.wag = 1;
+          if (Math.hypot(v.x - this.x, (v.py - this.py) / DEPTH_WALK) < 46 * this.s) {
+            this.setState("gore", 2.4); revengeHerd.forEach(d => d !== this && !d.dead && d.state === "revenge" && d.setState("gloat", rand(3, 5)));
+          }
+          break;
+        }
+        case "gore": {
+          const v = blackDog, t = 2.4 - this.timer;
+          this.tx = this.x; this.ty = this.py;
+          this.turnTo(Math.atan2((v.py - this.py) / DEPTH_WALK, v.x - this.x), dt);
+          this.headT = 60 + Math.sin(now / 55) * 30; this.phase += dt * 6;
+          if (t > .35 && !v.dead) { v.die(this); this.hv = 160; this.hop = .01; }
+          if (this.timer < .05) this.setState("look", rand(2, 4));
+          break;
+        }
+        case "gloat": this.headT = -10; this.yawT = clamp(wrapA(Math.PI / 2 - this.theta), -1, 1) * .6; break;
         case "alert": {
           this.headT = -14;
           if (this.fearOf) this.yawT = clamp(wrapA(Math.atan2((this.fearOf.py - this.py) / DEPTH_WALK, this.fearOf.x - this.x) - this.theta), -1.2, 1.2);
@@ -1137,6 +1193,7 @@
       const amp = (this.gallop ? 34 : 20) * Math.PI / 180 * Math.min(1, Math.max(spd, .0001));
       const ph = this.phase;
       const bob = Math.abs(Math.sin(ph)) * (this.gallop ? 3.4 : 1.2) * Math.min(1, spd);
+      if (this.hop > 0 || this.hv) { this.hv -= 900 / 60; this.hop = Math.max(0, this.hop + this.hv / 60); if (this.hop <= 0) this.hv = 0; }
       const bodyY = m.bodyY + bob + this.hop;
       const gp = this.gallop ? Math.sin(ph) * .08 : 0;   // rocking-horse pitch while galloping
       const bodyPt = (p) => { const q = rotZ(p, gp, [0, 0, 0]); return [q[0], q[1] + bodyY, q[2]]; };
@@ -1221,6 +1278,25 @@
       this.shadow = { rx: (m.L * 1.1 * Math.abs(c) + m.W * 1.3 * Math.abs(sn) + 3) * s, ry: (m.L * 1.1 * Math.abs(sn) + m.W * 1.3 * Math.abs(c) + 3) * s * SE };
     }
   }
+
+  let revengeStarted = false;
+  const revengeHerd = [];
+  const summonHerd = () => {
+    if (blackDog.dead) return;
+    const [a, b] = viewZone();
+    const n = 9;
+    for (let i = 0; i < n; i++) {
+      const left = i % 2 === 0;
+      const y = clamp(rand(a, b), groundTopAt(YW / 2) + 10, YH - 40);
+      const d = new Reindeer({ x: left ? 36 : YW - 36, py: y, size: rand(.9, 1.1), pace: 1, scarf: Math.random() < .3 ? pick(["#d23a3f", "#2e7d4f", "#2f5fb3"]) : null });
+      d.theta = left ? 0 : Math.PI;
+      d.setState("revenge", 999);
+      revengeHerd.push(d);
+      actors3d.push(d);
+    }
+    // the reindeer already in the meadow join in too
+    for (const d of actors3d) if (d instanceof Reindeer && !d.dead && d.state !== "revenge") { d.setState("revenge", 999); revengeHerd.push(d); }
+  };
 
   /* ---------- snowmen (pre-rendered once, drawn into the same canvas for depth) ---------- */
   const snowmanImg = (hat) => {
@@ -1352,7 +1428,7 @@
   const spawnPool = (deer) => {
     const [x, y] = deer.poolAt, s = deer.s;
     const g = el("g", {}, yardStains);
-    const lobes = [[0, 0, 34, "#6d0b10"], [-14, 3, 20, "#6d0b10"], [16, -2, 22, "#6d0b10"], [4, 4, 15, "#8e1118"], [-6, -2, 9, "#a8161e"]];
+    const lobes = [[0, 0, 72, "#6d0b10"], [-34, 6, 44, "#6d0b10"], [36, -4, 48, "#6d0b10"], [-10, -10, 36, "#6d0b10"], [8, 8, 32, "#8e1118"], [-12, -3, 18, "#a8161e"]];
     for (const [ox, oy, r, col] of lobes) {
       const e = el("ellipse", { cx: (x + ox * s).toFixed(1), cy: (y + oy * s * .42).toFixed(1), rx: 0, ry: 0, fill: col, opacity: .93 }, g);
       growing.push({ e, t: -Math.random() * .8, rx: r * s * (.9 + Math.random() * .25), ry: r * s * .42, dur: 6 + Math.random() * 3, ease: true });
@@ -1475,9 +1551,9 @@
     // he chases your mouse from the start until he catches it; then he's bored until
     // the mouse wanders off and you hover him again
     const bd = blackDog, away = Math.hypot(pointer.px - bd.x, pointer.py - bd.py) > 170;
+    if (bd.dead) return;
     if (!bd.chaseMode) bd.chaseMode = "chasing";
-    if (bd.chaseMode === "bored" && away) bd.chaseMode = "armed";
-    if (bd.chaseMode === "armed" && overDog(e.clientX, e.clientY)) bd.chaseMode = "chasing";
+    if (bd.chaseMode === "bored" && away) bd.chaseMode = "chasing";
     if (bd.chaseMode === "chasing") bd.chaseUntil = Infinity;
   };
   addEventListener("pointermove", onPointer, { passive: true });
