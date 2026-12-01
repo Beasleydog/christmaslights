@@ -537,7 +537,7 @@ impl SettingsApp {
                             ui.label(RichText::new("Quick picks").size(12.5).color(MUTED));
                             for (name, rate, size, dur, spread, tint) in [
                                 ("Subtle", 2.0, 0.8, 0.6, 0.3, 0.2),
-                                ("Classic", 4.0, 1.0, 0.7, 0.45, 0.3),
+                                ("Classic", 8.0, 1.2, 0.8, 0.5, 0.3),
                                 ("Frosty", 10.0, 0.8, 0.5, 0.8, 0.0),
                                 ("Dazzling", 20.0, 1.3, 0.6, 0.5, 0.4),
                             ] {

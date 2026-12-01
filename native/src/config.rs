@@ -322,7 +322,7 @@ pub struct Sparkles {
 
 impl Default for Sparkles {
     fn default() -> Self {
-        Sparkles { enabled: false, rate: 4.0, size: 1.0, spread: 0.45, tint: 0.3, duration: 0.7 }
+        Sparkles { enabled: true, rate: 8.0, size: 1.2, spread: 0.5, tint: 0.3, duration: 0.8 }
     }
 }
 
