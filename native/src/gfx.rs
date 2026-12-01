@@ -22,6 +22,9 @@ pub struct Gpu {
     pub dcomp: IDCompositionDevice,
     pub brush: ID2D1SolidColorBrush,
     pub round: ID2D1StrokeStyle,
+    /// Sprite batches (Windows 10 1703+): many bitmaps in one draw call. None on older systems.
+    pub dc3: Option<ID2D1DeviceContext3>,
+    batch: Option<ID2D1SpriteBatch>,
 }
 
 impl Gpu {
@@ -76,7 +79,10 @@ impl Gpu {
                 None,
             )?
             .cast()?;
-            Ok(Gpu { d3d, factory, dc, dxgi_factory, dcomp, brush, round })
+            let dc3: Option<ID2D1DeviceContext3> = if std::env::var_os("HL_NO_BATCH").is_some() { None } else { dc.cast().ok() };
+            let batch = dc3.as_ref().and_then(|d| d.CreateSpriteBatch().ok());
+            let dc3 = if batch.is_some() { dc3 } else { None };
+            Ok(Gpu { d3d, factory, dc, dxgi_factory, dcomp, brush, round, dc3, batch })
         }
     }
 
@@ -115,8 +121,7 @@ impl Gpu {
             glow: self.upload(&s.glow)?,
             body: self.upload(&s.body)?,
             core: self.upload(&s.core)?,
-            shade: self.upload(&s.shade)?,
-            socket: self.upload(&s.socket)?,
+            top: self.upload(&s.top)?,
         })
     }
 
@@ -154,6 +159,28 @@ impl Gpu {
             };
             let bitmap = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             Ok(Surface { swap, _target: target, _visual: visual, bitmap })
+        }
+    }
+
+    /// An offscreen premultiplied bitmap that can be drawn into and then drawn from.
+    pub fn target_bitmap(&self, w: u32, h: u32) -> Result<ID2D1Bitmap1> {
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            self.dc.CreateBitmap(
+                D2D_SIZE_U { width: w.max(1), height: h.max(1) },
+                None,
+                0,
+                &props,
+            )
         }
     }
 
@@ -203,8 +230,8 @@ pub struct GpuSprites {
     pub glow: GpuImg,
     pub body: GpuImg,
     pub core: GpuImg,
-    pub shade: GpuImg,
-    pub socket: GpuImg,
+    /// shading + socket, pre-composited
+    pub top: GpuImg,
 }
 
 pub struct Surface {
@@ -225,4 +252,89 @@ pub fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 
 pub fn identity() -> Matrix3x2 {
     Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }
+}
+
+impl Gpu {
+    /// Closed, filled polygon.
+    pub fn polygon(&self, pts: &[(f32, f32)]) -> Result<ID2D1PathGeometry> {
+        unsafe {
+            let geo = self.factory.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+            if let Some(&(x, y)) = pts.first() {
+                sink.BeginFigure(D2D_POINT_2F { x, y }, D2D1_FIGURE_BEGIN_FILLED);
+                let rest: Vec<D2D_POINT_2F> = pts[1..].iter().map(|&(x, y)| D2D_POINT_2F { x, y }).collect();
+                sink.AddLines(&rest);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            sink.Close()?;
+            Ok(geo.cast()?)
+        }
+    }
+}
+
+/// Sprites queued for one sprite-batch draw: where each goes (in its own local frame),
+/// a colour to multiply it by, and the transform that places it.
+#[derive(Default)]
+pub struct SpriteList {
+    dst: Vec<D2D_RECT_F>,
+    col: Vec<D2D1_COLOR_F>,
+    xf: Vec<Matrix3x2>,
+}
+
+impl SpriteList {
+    pub fn clear(&mut self) {
+        self.dst.clear();
+        self.col.clear();
+        self.xf.clear();
+    }
+    pub fn len(&self) -> usize {
+        self.dst.len()
+    }
+    pub fn push(&mut self, dst: D2D_RECT_F, col: D2D1_COLOR_F, xf: Matrix3x2) {
+        self.dst.push(dst);
+        self.col.push(col);
+        self.xf.push(xf);
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&D2D_RECT_F, &D2D1_COLOR_F, &Matrix3x2)> {
+        self.dst.iter().zip(&self.col).zip(&self.xf).map(|((d, c), x)| (d, c, x))
+    }
+}
+
+impl Gpu {
+    pub fn can_batch(&self) -> bool {
+        self.dc3.is_some()
+    }
+
+    /// Draw every sprite in `list` from `bmp` in one call. The caller must have begun drawing
+    /// on `dc`; the current primitive blend applies. Leaves the transform at identity.
+    pub fn draw_batch(&self, bmp: &ID2D1Bitmap, list: &SpriteList) -> Result<()> {
+        let (Some(dc3), Some(batch)) = (self.dc3.as_ref(), self.batch.as_ref()) else {
+            return Err(windows::core::Error::empty());
+        };
+        let n = list.len() as u32;
+        if n == 0 {
+            return Ok(());
+        }
+        unsafe {
+            batch.Clear();
+            batch.AddSprites(
+                n,
+                list.dst.as_ptr(),
+                None,
+                Some(list.col.as_ptr()),
+                Some(list.xf.as_ptr()),
+                std::mem::size_of::<D2D_RECT_F>() as u32,
+                0,
+                std::mem::size_of::<D2D1_COLOR_F>() as u32,
+                std::mem::size_of::<Matrix3x2>() as u32,
+            )?;
+            // sprite batches need aliased mode; the bitmaps carry their own soft edges
+            let aa = self.dc.GetAntialiasMode();
+            self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            self.dc.SetTransform(&identity());
+            dc3.DrawSpriteBatch(batch, 0, n, bmp, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_SPRITE_OPTIONS_NONE);
+            self.dc.SetAntialiasMode(aa);
+        }
+        Ok(())
+    }
 }

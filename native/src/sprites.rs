@@ -57,6 +57,8 @@ pub struct SpriteSet {
     pub shade: Img,
     /// Plastic socket in the wire colour.
     pub socket: Img,
+    /// Shading with the socket on top, pre-composited: both always draw at full opacity.
+    pub top: Img,
     /// Furthest extent of the art (incl. glow) along +y, in px.
     pub reach: f32,
     /// Half-width of the glow, used for strip sizing.
@@ -311,9 +313,35 @@ pub fn build(style: BulbStyle, u: f32, wire: [f32; 3]) -> SpriteSet {
         glow,
         body,
         core,
+        top: over(&shade, &socket),
         shade,
         socket,
     }
+}
+
+/// `b` composited over `a` (premultiplied), on the union of their frames.
+fn over(a: &Img, b: &Img) -> Img {
+    let x0 = a.ox.min(b.ox);
+    let y0 = a.oy.min(b.oy);
+    let x1 = (a.ox + a.w as f32).max(b.ox + b.w as f32);
+    let y1 = (a.oy + a.h as f32).max(b.oy + b.h as f32);
+    let (w, h) = ((x1 - x0).round() as u32, (y1 - y0).round() as u32);
+    let mut out = Img { w, h, ox: x0, oy: y0, px: vec![0; (w * h * 4) as usize] };
+    for src in [a, b] {
+        let (dx, dy) = ((src.ox - x0).round() as u32, (src.oy - y0).round() as u32);
+        for y in 0..src.h {
+            for x in 0..src.w {
+                let si = ((y * src.w + x) * 4) as usize;
+                let di = (((y + dy) * w + x + dx) * 4) as usize;
+                let sa = src.px[si + 3] as u32;
+                for k in 0..4 {
+                    let d = out.px[di + k] as u32;
+                    out.px[di + k] = (src.px[si + k] as u32 + (d * (255 - sa) + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Small RGBA (straight alpha) render of a lit bulb, used for window icons.

@@ -1,11 +1,13 @@
 //! The settings window. Runs as a short-lived second process (`--settings`) so
 //! the always-on lights process never carries a UI toolkit in memory.
 //!
-//! Layout: presets with little live previews up front, placement as picture
-//! buttons, and every fiddly knob tucked away under "Customize".
+//! Layout: a sidebar with the three areas (Lights, Snow, General) and a
+//! scrolling page of cards on the right, each page topped by a live preview.
+//! The window resizes and maximizes freely; content reflows to fit.
 
-use crate::anim::{self, Quirks};
-use crate::config::{self, BulbStyle, PaletteId, Pattern, Placement, Settings, WireColor};
+use crate::anim::{self, hash, Quirks};
+use crate::config::{self, BulbStyle, PaletteId, Pattern, Placement, Settings, Snow, SnowTint, WireColor, SNOW_PRESETS};
+use crate::flakes::{self, Seg};
 use crate::platform;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
@@ -14,25 +16,28 @@ use eframe::egui::{
 use std::time::{Duration, Instant};
 
 // ---- palette -------------------------------------------------------------------
-const BG: Color32 = Color32::from_rgb(244, 243, 240);
+const BG: Color32 = Color32::from_rgb(246, 245, 242);
+const SIDEBAR: Color32 = Color32::from_rgb(237, 235, 230);
 const SURFACE: Color32 = Color32::from_rgb(255, 255, 255);
-const SURFACE2: Color32 = Color32::from_rgb(238, 236, 232);
-const HOVER: Color32 = Color32::from_rgb(248, 247, 245);
-const BORDER: Color32 = Color32::from_rgb(224, 221, 215);
+const SURFACE2: Color32 = Color32::from_rgb(240, 238, 234);
+const HOVER: Color32 = Color32::from_rgb(248, 247, 244);
+const BORDER: Color32 = Color32::from_rgb(226, 223, 217);
 const ACCENT: Color32 = Color32::from_rgb(28, 92, 58); // pine green
-const ACCENT_SOFT: Color32 = Color32::from_rgb(230, 240, 233);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(228, 239, 231);
 const BERRY: Color32 = Color32::from_rgb(176, 36, 44); // holly red
 const ACCENT_INK: Color32 = Color32::from_rgb(255, 255, 255);
 const TEXT: Color32 = Color32::from_rgb(30, 34, 31);
-const MUTED: Color32 = Color32::from_rgb(108, 112, 107);
-const FAINT: Color32 = Color32::from_rgb(158, 160, 155);
-const NIGHT: Color32 = Color32::from_rgb(24, 27, 34);
+const MUTED: Color32 = Color32::from_rgb(106, 110, 105);
+const FAINT: Color32 = Color32::from_rgb(156, 158, 153);
+const NIGHT: Color32 = Color32::from_rgb(22, 26, 36);
+
+const CONTENT_MAX: f32 = 780.0;
 
 fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
 }
 
-// ---- presets ---------------------------------------------------------------------
+// ---- light presets ---------------------------------------------------------------
 
 struct Preset {
     name: &'static str,
@@ -114,11 +119,11 @@ pub fn run() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(platform::SETTINGS_TITLE)
-            .with_inner_size([452.0, 720.0])
-            .with_min_inner_size([452.0, 420.0])
-            .with_max_inner_size([452.0, 2000.0])
+            .with_inner_size([940.0, 740.0])
+            .with_min_inner_size([660.0, 480.0])
             .with_resizable(true)
-            .with_maximize_button(false)
+            .with_maximize_button(true)
+            .with_minimize_button(true)
             .with_icon(icon),
         centered: true,
         wgpu_options: wgpu_options(),
@@ -162,6 +167,13 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(create), ..Default::default() }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Lights,
+    Snow,
+    General,
+}
+
 struct SettingsApp {
     s: Settings,
     sent: Settings,
@@ -171,8 +183,10 @@ struct SettingsApp {
     last_spawn: Option<Instant>,
     start: Instant,
     quirks: Vec<Quirks>,
-    show_custom: bool,
-    show_general: bool,
+    designs: Vec<Vec<Seg>>,
+    page: Page,
+    twinkle_advanced: bool,
+    snow_advanced: bool,
     titlebar_done: bool,
 }
 
@@ -252,9 +266,11 @@ impl SettingsApp {
             last_probe: Instant::now(),
             last_spawn: None,
             start: Instant::now(),
-            quirks: (0..64).map(Quirks::new).collect(),
-            show_custom: false,
-            show_general: false,
+            quirks: (0..96).map(Quirks::new).collect(),
+            designs: (0..24).map(|i| flakes::crystal(i * 31 + 7)).collect(),
+            page: Page::Lights,
+            twinkle_advanced: false,
+            snow_advanced: false,
             titlebar_done: false,
         }
     }
@@ -270,7 +286,7 @@ impl SettingsApp {
         }
         self.sent = self.s.clone();
         self.save_at = Some(Instant::now() + Duration::from_millis(350));
-        if !delivered && self.s.enabled {
+        if !delivered && self.s.anything_on() {
             // lights process isn't running: save now and start it
             config::save(&self.s);
             self.save_at = None;
@@ -286,81 +302,297 @@ impl SettingsApp {
         PRESETS.iter().find(|p| p.matches(&self.s))
     }
 
-    // ---- sections ----------------------------------------------------------------
+    fn t(&self) -> f32 {
+        self.start.elapsed().as_secs_f32()
+    }
 
-    fn header(&mut self, ui: &mut Ui) {
+    // ---- sidebar -------------------------------------------------------------------
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            // little lit bulb badge
-            let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+            let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
             let p = ui.painter();
-            p.rect_filled(r, CornerRadius::same(12), NIGHT);
-            let c = if self.s.enabled { [1.0, 0.70, 0.32] } else { [0.45, 0.40, 0.36] };
-            if self.s.enabled {
-                radial(p, r.center() + vec2(0.0, 3.0), 18.0, rgb(c), 0.35);
+            p.rect_filled(r, CornerRadius::same(10), NIGHT);
+            let on = self.s.enabled;
+            let c = if on { [1.0, 0.70, 0.32] } else { [0.45, 0.40, 0.36] };
+            if on {
+                radial(p, r.center() + vec2(0.0, 3.0), 16.0, rgb(c), 0.35);
             }
-            draw_bulb(p, r.center() + vec2(0.0, -9.0), vec2(0.0, 1.0), BulbStyle::Classic, 0.95, c, if self.s.enabled { 1.0 } else { 0.0 }, WireColor::Green);
-
-            ui.add_space(6.0);
+            draw_bulb(p, r.center() + vec2(0.0, -8.0), vec2(0.0, 1.0), BulbStyle::Classic, 0.85, c, if on { 1.0 } else { 0.0 }, WireColor::Green);
+            ui.add_space(2.0);
             ui.vertical(|ui| {
-                ui.add_space(1.0);
-                ui.label(RichText::new("Holiday Lights").font(semibold(19.0)));
-                let sub = if !self.s.enabled {
-                    "Off".to_string()
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new("Holiday Lights").font(semibold(16.0)));
+                let status = if !self.s.anything_on() {
+                    "Everything is off"
                 } else if !self.running {
-                    "Starting...".to_string()
+                    "Starting..."
                 } else {
-                    match self.current_preset() {
-                        Some(p) => format!("On  ·  {}", p.name),
-                        None => "On  ·  Your own mix".to_string(),
-                    }
+                    "Running"
                 };
-                ui.label(RichText::new(sub).color(MUTED).size(12.5));
+                ui.label(RichText::new(status).size(12.0).color(MUTED));
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                toggle(ui, &mut self.s.enabled, 1.15);
+        });
+        ui.add_space(18.0);
+
+        let lights_sub = if self.s.enabled { "On" } else { "Off" };
+        let snow_sub = if self.s.snow.enabled { "On" } else { "Off" };
+        for (page, label, sub, icon) in [
+            (Page::Lights, "Lights", Some(lights_sub), Icon::Bulb),
+            (Page::Snow, "Snow", Some(snow_sub), Icon::Flake),
+            (Page::General, "General", None, Icon::Gear),
+        ] {
+            if nav_item(ui, label, sub, icon, self.page == page) {
+                self.page = page;
+            }
+            ui.add_space(2.0);
+        }
+
+        // quick switches pinned to the bottom
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(11.0).color(FAINT));
+            ui.add_space(6.0);
+            quick_switch(ui, "Snow", &mut self.s.snow.enabled);
+            quick_switch(ui, "Lights", &mut self.s.enabled);
+            ui.add_space(2.0);
+            ui.label(RichText::new("QUICK SWITCHES").size(10.5).color(FAINT));
+        });
+    }
+
+    // ---- pages -------------------------------------------------------------------------
+
+    fn page_header(&mut self, ui: &mut Ui, title: &str, sub: &str, toggle: Option<bool>) -> Option<bool> {
+        let mut out = None;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(title).font(semibold(24.0)));
+                ui.label(RichText::new(sub).size(13.0).color(MUTED));
             });
+            if let Some(mut on) = toggle {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, &mut on, 1.15).changed() {
+                        out = Some(on);
+                    }
+                    ui.label(RichText::new(if on { "On" } else { "Off" }).size(13.0).color(if on { ACCENT } else { MUTED }));
+                });
+            }
+        });
+        ui.add_space(14.0);
+        out
+    }
+
+    fn preview(&self, ui: &mut Ui, snow_first: bool) {
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 190.0), Sense::hover());
+        let p = ui.painter_at(rect);
+        let t = self.t();
+        draw_backdrop(&p, rect);
+        let bar = draw_taskbar(&p, rect);
+        if self.s.snow.enabled || snow_first {
+            let sn = if self.s.snow.enabled { self.s.snow.clone() } else { Snow { opacity: self.s.snow.opacity * 0.35, ..self.s.snow.clone() } };
+            draw_snow(&p, rect, &sn, t, &self.designs, &bar);
+        }
+        if self.s.enabled || !snow_first {
+            let mut ls = self.s.clone();
+            if !self.s.enabled {
+                ls.brightness *= 0.25;
+            }
+            draw_lights(&p, rect, &ls, t, &self.quirks, 1.0);
+        }
+        p.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        // caption chip
+        let what = match (self.s.enabled, self.s.snow.enabled) {
+            (true, true) => "Live preview  ·  lights + snow",
+            (true, false) => "Live preview  ·  lights",
+            (false, true) => "Live preview  ·  snow",
+            (false, false) => "Preview  ·  everything is off",
+        };
+        let font = FontId::proportional(11.5);
+        let tw = ui.fonts(|f| f.layout_no_wrap(what.to_string(), font.clone(), TEXT).size().x);
+        let chip = Rect::from_min_size(pos2(rect.right() - tw - 26.0, rect.bottom() - 52.0), vec2(tw + 16.0, 20.0));
+        p.rect_filled(chip, CornerRadius::same(10), Color32::from_black_alpha(110));
+        p.text(chip.center(), Align2::CENTER_CENTER, what, font, Color32::from_white_alpha(210));
+    }
+
+    fn lights_page(&mut self, ui: &mut Ui) {
+        let sub = match self.current_preset() {
+            Some(p) => format!("String lights along the edges of your screen  ·  {}", p.name),
+            None => "String lights along the edges of your screen  ·  your own mix".to_string(),
+        };
+        if let Some(on) = self.page_header(ui, "Lights", &sub, Some(self.s.enabled)) {
+            self.s.enabled = on;
+        }
+        self.preview(ui, false);
+
+        section(ui, "Style", "Start from a look, then fine-tune anything below");
+        self.presets(ui);
+
+        section(ui, "Placement", "Where the string hangs");
+        self.placement(ui);
+
+        section(ui, "Colors", "");
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for id in PaletteId::ALL {
+                    let cols = id.colors(&self.s.custom_colors);
+                    if palette_pill(ui, id.label(), &cols, self.s.palette == id) {
+                        self.s.palette = id;
+                    }
+                }
+            });
+            if self.s.palette == PaletteId::Custom {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Your colors").size(13.0).color(MUTED));
+                    let mut remove = None;
+                    let n = self.s.custom_colors.len();
+                    for (i, c) in self.s.custom_colors.iter_mut().enumerate() {
+                        let r = ui.color_edit_button_srgb(c);
+                        if n > 1 && r.secondary_clicked() {
+                            remove = Some(i);
+                        }
+                        r.on_hover_text("Click to change, right-click to remove");
+                    }
+                    if let Some(i) = remove {
+                        self.s.custom_colors.remove(i);
+                    }
+                    if self.s.custom_colors.len() < 8 && ui.button("+").on_hover_text("Add a color").clicked() {
+                        self.s.custom_colors.push([255, 220, 150]);
+                    }
+                });
+            }
+            divider(ui);
+            setting_row(ui, "Mix up the order", "Shuffle colors instead of repeating them in sequence", &mut self.s.shuffle);
+            setting_row(ui, "Drifting colors", "Colors slowly travel along the string", &mut self.s.color_flow);
+        });
+
+        section(ui, "Animation", "");
+        card(ui, |ui| {
+            field_label(ui, "Pattern");
+            let opts: Vec<(Pattern, &str)> = Pattern::ALL.iter().map(|p| (*p, p.label())).collect();
+            let cols = if ui.available_width() > 560.0 { 8 } else { 4 };
+            chip_grid(ui, &mut self.s.pattern, &opts, cols);
+            ui.add_space(2.0);
+            slider(ui, "Speed", &mut self.s.speed, 0.1..=4.0, false, |v| format!("{:.1}x", v));
+            divider(ui);
+            setting_row(ui, "Random twinkle", "Bulbs flicker now and then on their own, on top of any pattern", &mut self.s.twinkle.enabled);
+            if self.s.twinkle.enabled {
+                if advanced_toggle(ui, "Twinkle settings", &mut self.twinkle_advanced) {
+                    let tw = &mut self.s.twinkle;
+                    sub_panel(ui, |ui| {
+                        slider(ui, "How often", &mut tw.rate, 0.2..=60.0, true, |v| format!("{:.1} / min", v));
+                        hint(ui, "Average twinkles per bulb, per minute");
+                        slider(ui, "Twinkle length", &mut tw.duration, 0.1..=4.0, true, |v| format!("{:.2} s", v));
+                        hint(ui, "Short is a quick flicker, long is a slow fade out and back");
+                        slider(ui, "Dim to", &mut tw.depth, 0.0..=1.0, false, |v| format!("{:.0}%", (1.0 - v) * 100.0));
+                        hint(ui, "How dark a bulb gets at the bottom of a twinkle");
+                        slider(ui, "Sparkles", &mut tw.sparkle, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+                        hint(ui, "Share of twinkles that flash brighter instead of dimming");
+                        slider(ui, "Shimmer", &mut tw.shimmer, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+                        hint(ui, "A constant, faint candle-like flicker on every bulb");
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Quick picks").size(12.5).color(MUTED));
+                            for (name, rate, dur, depth, spark, shim) in [
+                                ("Subtle", 2.0, 1.2, 0.4, 0.1, 0.05),
+                                ("Classic", 4.0, 0.9, 0.65, 0.15, 0.10),
+                                ("Lively", 14.0, 0.45, 0.8, 0.3, 0.15),
+                                ("Candlelight", 6.0, 0.25, 0.35, 0.0, 0.6),
+                            ] {
+                                if small_button(ui, name) {
+                                    tw.rate = rate;
+                                    tw.duration = dur;
+                                    tw.depth = depth;
+                                    tw.sparkle = spark;
+                                    tw.shimmer = shim;
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+        });
+
+        section(ui, "Bulbs", "");
+        card(ui, |ui| {
+            field_label(ui, "Shape");
+            chip_grid(ui, &mut self.s.bulb_style, &[(BulbStyle::Classic, "Classic"), (BulbStyle::Mini, "Mini"), (BulbStyle::Globe, "Globe")], 3);
+            ui.add_space(2.0);
+            slider(ui, "Size", &mut self.s.bulb_size, 0.5..=2.0, false, |v| format!("{:.0}%", v * 100.0));
+            slider(ui, "Spacing", &mut self.s.spacing, 20.0..=120.0, false, |v| format!("{:.0} px", v));
+            slider(ui, "Glow", &mut self.s.brightness, 0.1..=1.6, false, |v| format!("{:.0}%", v * 100.0));
+        });
+
+        section(ui, "Mouse", "");
+        card(ui, |ui| {
+            setting_row(ui, "Swing on touch", "Swipe through the string to make it sway and bounce", &mut self.s.physics);
+            setting_row(ui, "Get out of the way", "Lights near your cursor fade out so you can see what's behind them", &mut self.s.fade_near_cursor);
+        });
+
+        section(ui, "Wire", "");
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(vec2(124.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(124.0);
+                    ui.label(RichText::new("Color").size(13.0).color(MUTED));
+                });
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for wc in WireColor::ALL {
+                    let c = wc.rgb();
+                    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                    let sel = self.s.wire_color == wc;
+                    let p = ui.painter();
+                    if sel {
+                        p.circle_stroke(rect.center(), 12.0, Stroke::new(2.0_f32, ACCENT));
+                    } else if resp.hovered() {
+                        p.circle_stroke(rect.center(), 12.0, Stroke::new(1.0_f32, MUTED));
+                    }
+                    p.circle_filled(rect.center(), 8.5, rgb(c));
+                    p.circle_stroke(rect.center(), 8.5, Stroke::new(1.0_f32, Color32::from_black_alpha(30)));
+                    if resp.on_hover_text(wc.label()).clicked() {
+                        self.s.wire_color = wc;
+                    }
+                }
+            });
+            slider(ui, "Droop", &mut self.s.sag, 0.0..=120.0, false, |v| format!("{:.0} px", v));
+            slider(ui, "Loop width", &mut self.s.swag_width, 80.0..=900.0, false, |v| format!("{:.0} px", v));
         });
     }
 
     fn presets(&mut self, ui: &mut Ui) {
-        section_label(ui, "Style");
-        let t = self.start.elapsed().as_secs_f32();
+        let t = self.t();
         let gap = 10.0;
-        let w = ((ui.available_width() - gap) / 2.0).floor();
+        let avail = ui.available_width();
+        let cols = (((avail + gap) / (200.0 + gap)).floor() as usize).clamp(2, 4);
+        let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
         let mut clicked = None;
-        let mut animate = false;
-        for row in PRESETS.chunks(2) {
+        for row in PRESETS.chunks(cols) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for p in row {
                     let selected = p.matches(&self.s);
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 118.0), Sense::click());
                     let hovered = resp.hovered();
+                    if hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     let painter = ui.painter();
                     let fill = if selected { ACCENT_SOFT } else if hovered { HOVER } else { SURFACE };
                     painter.rect_filled(rect, CornerRadius::same(12), fill);
                     let stroke = if selected { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) };
                     painter.rect_stroke(rect, CornerRadius::same(12), stroke, StrokeKind::Inside);
-                    // preview window
                     let thumb = Rect::from_min_size(rect.min + vec2(7.0, 7.0), vec2(rect.width() - 14.0, 62.0));
                     let live = selected || hovered;
-                    animate |= live;
                     let ps = p.settings(&self.s);
-                    draw_scene(&ui.painter_at(thumb), thumb, &ps, if live { t } else { 1.7 }, &self.quirks, 0.62);
-                    painter.text(
-                        pos2(rect.left() + 12.0, rect.top() + 84.0),
-                        Align2::LEFT_CENTER,
-                        p.name,
-                        semibold(13.5),
-                        if selected { ACCENT } else { TEXT },
-                    );
-                    painter.text(
-                        pos2(rect.left() + 12.0, rect.top() + 102.0),
-                        Align2::LEFT_CENTER,
-                        p.blurb,
-                        FontId::proportional(11.5),
-                        MUTED,
-                    );
+                    let tp = ui.painter_at(thumb);
+                    tp.rect_filled(thumb, CornerRadius::same(8), NIGHT);
+                    draw_lights(&tp, thumb, &ps, if live { t } else { 1.7 }, &self.quirks, 0.62);
+                    painter.text(pos2(rect.left() + 12.0, rect.top() + 84.0), Align2::LEFT_CENTER, p.name, semibold(13.5), if selected { ACCENT } else { TEXT });
+                    painter.text(pos2(rect.left() + 12.0, rect.top() + 102.0), Align2::LEFT_CENTER, p.blurb, FontId::proportional(11.5), MUTED);
                     if resp.clicked() {
                         clicked = Some(p);
                     }
@@ -371,36 +603,24 @@ impl SettingsApp {
         if let Some(p) = clicked {
             p.apply(&mut self.s);
         }
-        let _ = animate;
     }
 
     fn placement(&mut self, ui: &mut Ui) {
-        section_label(ui, "Where");
         let gap = 10.0;
         let w = ((ui.available_width() - gap * 2.0) / 3.0).floor();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (pl, label) in [(Placement::Top, "Top"), (Placement::Sides, "Sides"), (Placement::Frame, "All around")] {
                 let sel = self.s.placement == pl;
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 84.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 90.0), Sense::click());
                 let p = ui.painter();
                 let fill = if sel { ACCENT_SOFT } else if resp.hovered() { HOVER } else { SURFACE };
                 p.rect_filled(rect, CornerRadius::same(12), fill);
-                p.rect_stroke(
-                    rect,
-                    CornerRadius::same(12),
-                    if sel { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) },
-                    StrokeKind::Inside,
-                );
-                // mini monitor
-                let mon = Rect::from_center_size(pos2(rect.center().x, rect.top() + 32.0), vec2(58.0, 36.0));
+                p.rect_stroke(rect, CornerRadius::same(12), if sel { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) }, StrokeKind::Inside);
+                let mon = Rect::from_center_size(pos2(rect.center().x, rect.top() + 34.0), vec2(62.0, 38.0));
                 p.rect_filled(mon, CornerRadius::same(4), NIGHT);
                 p.rect_stroke(mon, CornerRadius::same(4), Stroke::new(1.5_f32, Color32::from_rgb(70, 74, 80)), StrokeKind::Outside);
-                p.rect_filled(
-                    Rect::from_center_size(pos2(mon.center().x, mon.bottom() + 5.0), vec2(14.0, 3.0)),
-                    CornerRadius::same(1),
-                    Color32::from_rgb(150, 150, 146),
-                );
+                p.rect_filled(Rect::from_center_size(pos2(mon.center().x, mon.bottom() + 5.0), vec2(14.0, 3.0)), CornerRadius::same(1), Color32::from_rgb(150, 150, 146));
                 let cols = [[1.0, 0.3, 0.25], [0.3, 0.9, 0.4], [1.0, 0.75, 0.2], [0.35, 0.55, 1.0]];
                 let dot = |p: &egui::Painter, at: Pos2, i: usize| {
                     let c = cols[i % 4];
@@ -424,13 +644,7 @@ impl SettingsApp {
                         dot(p, pos2(mon.right() - 5.0, y), i + 2);
                     }
                 }
-                p.text(
-                    pos2(rect.center().x, rect.bottom() - 14.0),
-                    Align2::CENTER_CENTER,
-                    label,
-                    FontId::proportional(12.5),
-                    if sel { ACCENT } else { TEXT },
-                );
+                p.text(pos2(rect.center().x, rect.bottom() - 15.0), Align2::CENTER_CENTER, label, FontId::proportional(13.0), if sel { ACCENT } else { TEXT });
                 if resp.clicked() {
                     self.s.placement = pl;
                 }
@@ -438,131 +652,225 @@ impl SettingsApp {
         });
     }
 
-    fn customize(&mut self, ui: &mut Ui) {
-        if disclosure(ui, "Customize", "Colors, motion, bulbs and wire", &mut self.show_custom) {
-            ui.add_space(4.0);
-            panel(ui, |ui| {
-                field_label(ui, "Colors");
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    for id in PaletteId::ALL {
-                        let cols = id.colors(&self.s.custom_colors);
-                        if palette_pill(ui, id.label(), &cols, self.s.palette == id) {
-                            self.s.palette = id;
-                        }
+    fn snow_page(&mut self, ui: &mut Ui) {
+        let preset = SNOW_PRESETS.iter().find(|p| p.matches(&self.s.snow));
+        let sub = match preset {
+            Some(p) => format!("Snowfall across your whole screen  ·  {}", p.name),
+            None => "Snowfall across your whole screen  ·  your own mix".to_string(),
+        };
+        if let Some(on) = self.page_header(ui, "Snow", &sub, Some(self.s.snow.enabled)) {
+            self.s.snow.enabled = on;
+        }
+        self.preview(ui, true);
+        if !self.s.snow.enabled {
+            ui.add_space(8.0);
+            note(ui, "Snow is off. Turn it on above. It works with or without the lights.");
+        }
+
+        section(ui, "Snowfall", "Ready-made weather; everything stays adjustable below");
+        self.snow_presets(ui);
+
+        let sn = &mut self.s.snow;
+        section(ui, "Flakes", "");
+        card(ui, |ui| {
+            slider(ui, "Amount", &mut sn.amount, 2.0..=600.0, true, |v| format!("{:.0}", v));
+            hint(ui, "Flakes on screen at once, per million pixels");
+            slider(ui, "Size", &mut sn.size, 0.3..=3.0, false, |v| format!("{:.0}%", v * 100.0));
+            slider(ui, "Fall speed", &mut sn.speed, 0.1..=4.0, false, |v| format!("{:.1}x", v));
+            divider(ui);
+            slider(ui, "Crystals", &mut sn.crystals, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+            hint(ui, "Share of flakes drawn as six-sided snowflakes instead of soft particles");
+            slider(ui, "Crystal size", &mut sn.crystal_size, 0.5..=3.0, false, |v| format!("{:.0}%", v * 100.0));
+            divider(ui);
+            field_label(ui, "Color");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for tnt in SnowTint::ALL {
+                    let c = tnt.rgb8(sn.custom_tint);
+                    if palette_pill(ui, tnt.label(), &[c], sn.tint == tnt) {
+                        sn.tint = tnt;
                     }
-                });
-                if self.s.palette == PaletteId::Custom {
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let mut remove = None;
-                        let n = self.s.custom_colors.len();
-                        for (i, c) in self.s.custom_colors.iter_mut().enumerate() {
-                            let r = ui.color_edit_button_srgb(c);
-                            if n > 1 && r.secondary_clicked() {
-                                remove = Some(i);
-                            }
-                            r.on_hover_text("Click to change, right-click to remove");
-                        }
-                        if let Some(i) = remove {
-                            self.s.custom_colors.remove(i);
-                        }
-                        if self.s.custom_colors.len() < 8 && ui.button("+").on_hover_text("Add a color").clicked() {
-                            self.s.custom_colors.push([255, 220, 150]);
-                        }
-                    });
                 }
-                small_toggle(ui, "Mix up the order", &mut self.s.shuffle);
-                small_toggle(ui, "Let colors drift along the string", &mut self.s.color_flow);
-
-                divider(ui);
-                field_label(ui, "Motion");
-                let opts: Vec<(Pattern, &str)> = Pattern::ALL.iter().map(|p| (*p, p.label())).collect();
-                chip_grid(ui, &mut self.s.pattern, &opts, 4);
-                slider(ui, "Speed", &mut self.s.speed, 0.1..=4.0, |v| format!("{:.1}x", v));
-
-                divider(ui);
-                field_label(ui, "Bulbs");
-                chip_grid(
-                    ui,
-                    &mut self.s.bulb_style,
-                    &[(BulbStyle::Classic, "Classic"), (BulbStyle::Mini, "Mini"), (BulbStyle::Globe, "Globe")],
-                    3,
-                );
-                slider(ui, "Size", &mut self.s.bulb_size, 0.5..=2.0, |v| format!("{:.0}%", v * 100.0));
-                slider(ui, "Spacing", &mut self.s.spacing, 20.0..=120.0, |v| format!("{:.0}", v));
-                slider(ui, "Glow", &mut self.s.brightness, 0.1..=1.6, |v| format!("{:.0}%", v * 100.0));
-
-                divider(ui);
-                field_label(ui, "Wire");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    for wc in WireColor::ALL {
-                        let c = wc.rgb();
-                        let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                        let sel = self.s.wire_color == wc;
-                        let p = ui.painter();
-                        if sel {
-                            p.circle_stroke(rect.center(), 11.5, Stroke::new(2.0_f32, ACCENT));
-                        } else if resp.hovered() {
-                            p.circle_stroke(rect.center(), 11.5, Stroke::new(1.0_f32, MUTED));
-                        }
-                        p.circle_filled(rect.center(), 8.0, rgb(c));
-                        p.circle_stroke(rect.center(), 8.0, Stroke::new(1.0_f32, Color32::from_white_alpha(30)));
-                        let resp = resp.on_hover_text(wc.label());
-                        if resp.clicked() {
-                            self.s.wire_color = wc;
-                        }
-                    }
-                });
-                slider(ui, "Droop", &mut self.s.sag, 0.0..=120.0, |v| format!("{:.0}", v));
-                slider(ui, "Loop width", &mut self.s.swag_width, 80.0..=900.0, |v| format!("{:.0}", v));
-            });
-        }
-    }
-
-    fn general(&mut self, ui: &mut Ui) {
-        if disclosure(ui, "Settings", "Physics, mouse, monitors, startup, updates", &mut self.show_general) {
-            ui.add_space(4.0);
-            panel(ui, |ui| {
-                setting_row(ui, "Physics", "Swipe through the string to make it swing", &mut self.s.physics);
-                setting_row(ui, "Get out of the way", "Lights near your cursor fade out so you can see what's behind", &mut self.s.fade_near_cursor);
-                setting_row(ui, "Every monitor", "Hang lights on each display", &mut self.s.all_monitors);
-                setting_row(ui, "Hide for fullscreen", "Step aside for games, movies and slideshows", &mut self.s.hide_fullscreen);
-                setting_row(ui, "Extra smooth", "60 fps instead of 30, uses a little more power", &mut self.s.smooth);
-                setting_row(ui, "Start with Windows", "Lights come on when you sign in", &mut self.s.start_with_windows);
-                setting_row(ui, "Update automatically", "Quietly installs new versions when they're released", &mut self.s.auto_update);
-            });
-        }
-    }
-
-    fn footer(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if link_button(ui, "Reset everything").clicked() {
-                let keep = self.s.start_with_windows;
-                self.s = Settings { start_with_windows: keep, ..Settings::default() };
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if link_button_col(ui, "Quit Holiday Lights", BERRY).on_hover_text("Turns the lights off and removes the tray icon").clicked() {
-                    config::save(&self.s);
-                    platform::send_copydata(platform::COPY_QUIT, &[]);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if sn.tint == SnowTint::Custom {
+                    ui.color_edit_button_srgb(&mut sn.custom_tint);
                 }
             });
         });
-        ui.add_space(2.0);
+
+        section(ui, "Wind", "");
+        card(ui, |ui| {
+            slider_wide(ui, "Direction", &mut sn.wind, -1.0..=1.0, |v| {
+                if v.abs() < 0.03 {
+                    "Calm".to_string()
+                } else if v < 0.0 {
+                    format!("← {:.0}%", -v * 100.0)
+                } else {
+                    format!("{:.0}% →", v * 100.0)
+                }
+            });
+            slider(ui, "Gusts", &mut sn.gusts, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+            hint(ui, "How much the wind swirls and changes over time");
+            slider(ui, "Flutter", &mut sn.sway, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+            hint(ui, "Each flake's own side-to-side drift as it falls");
+        });
+
+        section(ui, "Build-up", "");
+        card(ui, |ui| {
+            setting_row(ui, "Snow piles up", "Flakes collect into drifts along the bottom of the screen", &mut sn.pile);
+            if sn.pile {
+                sub_panel(ui, |ui| {
+                    slider(ui, "Max depth", &mut sn.pile_depth, 4.0..=160.0, true, |v| format!("{:.0} px", v));
+                    slider(ui, "Build-up speed", &mut sn.pile_rate, 0.1..=10.0, true, |v| format!("{:.1}x", v));
+                    slider(ui, "Melting", &mut sn.melt, 0.0..=4.0, false, |v| if v < 0.01 { "Never".to_string() } else { format!("{:.1}x", v) });
+                    ui.add_space(4.0);
+                    setting_row(
+                        ui,
+                        "Keep taskbar icons clear",
+                        "Snow stays off your app buttons, search, tray icons and clock (their exact positions come from Windows accessibility, so it follows your real taskbar)",
+                        &mut sn.cutouts,
+                    );
+                });
+            }
+            divider(ui);
+            setting_row(ui, "Settle on windows", "Flakes land on the top edges of open windows and melt after a while", &mut sn.settle_on_windows);
+            if sn.settle_on_windows {
+                sub_panel(ui, |ui| {
+                    slider(ui, "Melts after", &mut sn.settle_time, 1.0..=60.0, true, |v| format!("{:.0} s", v));
+                });
+            }
+        });
+
+        section(ui, "Mouse", "");
+        card(ui, |ui| {
+            setting_row(ui, "Blow flakes away", "Flakes swirl out of your cursor's way", &mut sn.cursor_push);
+            setting_row(ui, "Sweep the snow", "Drag through the pile to scatter it", &mut sn.cursor_sweep);
+        });
+
+        section(ui, "Advanced", "");
+        card(ui, |ui| {
+            if advanced_toggle(ui, "Fine-tune the look", &mut self.snow_advanced) {
+                ui.add_space(2.0);
+                let mut variety = sn.variety as f32;
+                slider(ui, "Crystal designs", &mut variety, 1.0..=24.0, false, |v| format!("{:.0}", v));
+                sn.variety = variety.round() as u32;
+                hint(ui, "How many different snowflake patterns fall (each one is generated, no two alike)");
+                slider(ui, "Depth", &mut sn.depth, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+                hint(ui, "Far flakes smaller, slower and fainter for a sense of distance");
+                slider(ui, "Opacity", &mut sn.opacity, 0.1..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+                setting_row(ui, "Tumbling crystals", "Snowflakes slowly spin as they fall", &mut sn.spin);
+                setting_row(ui, "Glints", "Crystals catch the light now and then", &mut sn.glint);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if small_button(ui, "Restore snow defaults") {
+                        let on = sn.enabled;
+                        *sn = Snow { enabled: on, ..Snow::default() };
+                    }
+                });
+            }
+        });
+    }
+
+    fn snow_presets(&mut self, ui: &mut Ui) {
+        let t = self.t();
+        let gap = 10.0;
+        let avail = ui.available_width();
+        let cols = (((avail + gap) / (170.0 + gap)).floor() as usize).clamp(2, 3);
+        let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let mut clicked = None;
+        for row in SNOW_PRESETS.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for p in row {
+                    let selected = p.matches(&self.s.snow);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 112.0), Sense::click());
+                    let hovered = resp.hovered();
+                    if hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let painter = ui.painter();
+                    let fill = if selected { ACCENT_SOFT } else if hovered { HOVER } else { SURFACE };
+                    painter.rect_filled(rect, CornerRadius::same(12), fill);
+                    painter.rect_stroke(rect, CornerRadius::same(12), if selected { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) }, StrokeKind::Inside);
+                    let thumb = Rect::from_min_size(rect.min + vec2(7.0, 7.0), vec2(rect.width() - 14.0, 58.0));
+                    let tp = ui.painter_at(thumb);
+                    tp.rect_filled(thumb, CornerRadius::same(8), NIGHT);
+                    let mut ps = self.s.snow.clone();
+                    p.apply(&mut ps);
+                    ps.pile = false;
+                    let live = selected || hovered;
+                    draw_snow(&tp, thumb, &ps, if live { t } else { 4.0 }, &self.designs, &None);
+                    painter.text(pos2(rect.left() + 12.0, rect.top() + 80.0), Align2::LEFT_CENTER, p.name, semibold(13.5), if selected { ACCENT } else { TEXT });
+                    painter.text(pos2(rect.left() + 12.0, rect.top() + 97.0), Align2::LEFT_CENTER, p.blurb, FontId::proportional(11.5), MUTED);
+                    if resp.clicked() {
+                        clicked = Some(p);
+                    }
+                }
+            });
+            ui.add_space(gap - 6.0);
+        }
+        if let Some(p) = clicked {
+            p.apply(&mut self.s.snow);
+        }
+    }
+
+    fn general_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        self.page_header(ui, "General", "How Holiday Lights behaves on your PC", None);
+
+        section(ui, "Display", "Applies to both lights and snow");
+        card(ui, |ui| {
+            setting_row(ui, "Every monitor", "Lights and snow on each display, not just the main one", &mut self.s.all_monitors);
+            setting_row(ui, "Hide for fullscreen", "Step aside for games, movies and slideshows", &mut self.s.hide_fullscreen);
+            setting_row(ui, "Extra smooth", "60 fps instead of 30; uses a little more power", &mut self.s.smooth);
+        });
+
+        section(ui, "System", "");
+        card(ui, |ui| {
+            setting_row(ui, "Start with Windows", "Come on automatically when you sign in", &mut self.s.start_with_windows);
+            setting_row(ui, "Update automatically", "Quietly install new versions when they're released", &mut self.s.auto_update);
+        });
+
+        section(ui, "Reset", "");
+        card(ui, |ui| {
+            if action_row(ui, "Reset lights", "Back to Cozy Classic with the default twinkle", "Reset") {
+                let d = Settings::default();
+                let keep = self.s.clone();
+                self.s = Settings { snow: keep.snow, start_with_windows: keep.start_with_windows, auto_update: keep.auto_update, all_monitors: keep.all_monitors, hide_fullscreen: keep.hide_fullscreen, smooth: keep.smooth, ..d };
+            }
+            if action_row(ui, "Reset snow", "Gentle snowfall with build-up and taskbar cut-outs", "Reset") {
+                let on = self.s.snow.enabled;
+                self.s.snow = Snow { enabled: on, ..Snow::default() };
+            }
+            if action_row(ui, "Reset everything", "Every setting back to how it started", "Reset all") {
+                let keep = self.s.start_with_windows;
+                self.s = Settings { start_with_windows: keep, ..Settings::default() };
+            }
+        });
+
+        section(ui, "", "");
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new("Quit Holiday Lights").size(13.5));
+                    ui.label(RichText::new("Turns off the lights and snow and removes the tray icon until you start it again").size(11.5).color(MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, "Quit", BERRY, true) {
+                        config::save(&self.s);
+                        platform::send_copydata(platform::COPY_QUIT, &[]);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
         ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new(format!("v{}  ·  closing this window keeps your lights on", env!("CARGO_PKG_VERSION")))
-                    .size(11.0)
-                    .color(FAINT),
-            );
+            ui.label(RichText::new(format!("Holiday Lights {}  ·  closing this window keeps everything running", env!("CARGO_PKG_VERSION"))).size(11.0).color(FAINT));
         });
     }
 }
 
-// ---- drawing helpers ------------------------------------------------------------------
+// ---- preview drawing ---------------------------------------------------------------------
 
 fn rgb(c: [f32; 3]) -> Color32 {
     Color32::from_rgb((c[0].clamp(0.0, 1.0) * 255.0) as u8, (c[1].clamp(0.0, 1.0) * 255.0) as u8, (c[2].clamp(0.0, 1.0) * 255.0) as u8)
@@ -603,7 +911,6 @@ fn draw_bulb(p: &egui::Painter, at: Pos2, dir: Vec2, style: BulbStyle, k: f32, c
     };
     let (sock_len, sock_w, r) = (sock_len * k, sock_w * k, r * k);
     let center = at + dir * (sock_len + r * 0.75);
-    // glass outline
     let mut poly = Vec::with_capacity(40);
     let steps = 16;
     for s in 0..=steps {
@@ -616,14 +923,13 @@ fn draw_bulb(p: &egui::Painter, at: Pos2, dir: Vec2, style: BulbStyle, k: f32, c
         let across = a.cos() * r * if tip > 1.2 { (1.0 - (s as f32 / steps as f32 - 0.5).abs()).max(0.6) } else { 1.0 };
         poly.push(center - perp * across + dir * along);
     }
+    let v = v.min(1.2);
     let lit = |x: f32| x * 0.26 + 0.035 + (x * 1.02 - (x * 0.26 + 0.035)) * v;
     p.add(Shape::convex_polygon(poly, rgb([lit(c[0]), lit(c[1]), lit(c[2])]), Stroke::NONE));
     if v > 0.05 {
-        radial(p, center + dir * (r * 0.25), r * 1.0, Color32::from_rgb(255, 248, 230), 0.5 * v);
+        radial(p, center + dir * (r * 0.25), r * 1.0, Color32::from_rgb(255, 248, 230), (0.5 * v).min(0.7));
     }
-    // specular
     p.circle_filled(center - perp * (r * 0.42) - dir * (r * 0.30), r * 0.20, Color32::from_white_alpha(140));
-    // socket
     let wc = wire.rgb();
     let a = at - perp * (sock_w * 0.42);
     let b = at + perp * (sock_w * 0.42);
@@ -634,44 +940,82 @@ fn draw_bulb(p: &egui::Painter, at: Pos2, dir: Vec2, style: BulbStyle, k: f32, c
     p.line_segment([a + dir * 1.0 + perp * (sock_w * 0.12), d + perp * (sock_w * 0.14)], Stroke::new(1.0_f32, sc(1.9)));
 }
 
-/// A tiny night-time window with a string of lights, used for preset previews.
-fn draw_scene(p: &egui::Painter, rect: Rect, s: &Settings, t: f32, quirks: &[Quirks], k: f32) {
-    p.rect_filled(rect, CornerRadius::same(8), NIGHT);
-    // faint wall texture / vignette so the glow has something to land on
-    radial(p, pos2(rect.center().x, rect.top()), rect.width() * 0.7, Color32::from_rgb(70, 76, 96), 0.22);
+/// Night-time backdrop for the big previews.
+fn draw_backdrop(p: &egui::Painter, rect: Rect) {
+    p.rect_filled(rect, CornerRadius::same(12), NIGHT);
+    radial(p, pos2(rect.center().x, rect.top()), rect.width() * 0.6, Color32::from_rgb(70, 80, 110), 0.25);
+    // a soft "window" on the desktop so settling snow has something to land on
+    let wr = Rect::from_min_size(pos2(rect.left() + rect.width() * 0.56, rect.top() + 70.0), vec2(rect.width() * 0.3, 72.0));
+    p.rect_filled(wr, CornerRadius::same(6), Color32::from_rgb(44, 50, 64));
+    p.rect_filled(Rect::from_min_size(wr.min, vec2(wr.width(), 12.0)), CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, Color32::from_rgb(58, 64, 80));
+}
+
+/// A miniature taskbar along the bottom; returns its rect and item rects for the snow preview.
+fn draw_taskbar(p: &egui::Painter, rect: Rect) -> Option<(Rect, Vec<Rect>)> {
+    let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 26.0), rect.max);
+    p.rect_filled(bar, CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 }, Color32::from_rgb(34, 38, 50));
+    let mut items = Vec::new();
+    let n = 6;
+    let iw = 18.0;
+    let gap = 6.0;
+    let total = n as f32 * iw + (n - 1) as f32 * gap;
+    let x0 = bar.center().x - total * 0.5;
+    let cols = [
+        Color32::from_rgb(90, 150, 255),
+        Color32::from_rgb(220, 220, 225),
+        Color32::from_rgb(255, 190, 70),
+        Color32::from_rgb(90, 200, 120),
+        Color32::from_rgb(230, 90, 90),
+        Color32::from_rgb(170, 130, 255),
+    ];
+    for i in 0..n {
+        let r = Rect::from_min_size(pos2(x0 + i as f32 * (iw + gap), bar.top() + 4.0), vec2(iw, iw));
+        p.rect_filled(r.shrink(2.0), CornerRadius::same(4), cols[i]);
+        items.push(r);
+    }
+    // clock
+    let clock = Rect::from_min_size(pos2(bar.right() - 52.0, bar.top() + 4.0), vec2(40.0, 18.0));
+    p.text(clock.center(), Align2::CENTER_CENTER, "12:24", FontId::proportional(10.5), Color32::from_white_alpha(200));
+    items.push(clock);
+    Some((bar, items))
+}
+
+/// String of lights across the top of `rect`.
+fn draw_lights(p: &egui::Painter, rect: Rect, s: &Settings, t: f32, quirks: &[Quirks], k: f32) {
+    radial(p, pos2(rect.center().x, rect.top()), rect.width() * 0.5, Color32::from_rgb(70, 76, 96), 0.12);
     let palette = s.palette.colors(&s.custom_colors);
     let wire = rgb(s.wire_color.rgb());
     let wire = if s.wire_color == WireColor::Black { Color32::from_rgb(40, 40, 42) } else { wire };
     let left = rect.left() - 4.0;
     let right = rect.right() + 4.0;
     let y0 = rect.top() + 4.0;
-    let sag = 4.0 + s.sag * 0.16;
-    let swags = ((right - left) / (s.swag_width * 0.35).max(40.0)).round().max(1.0);
+    let sag = (4.0 + s.sag * 0.16) * (k / 0.62).min(1.4);
+    let swags = ((right - left) / (s.swag_width * 0.35 * k / 0.62).max(40.0)).round().max(1.0);
     let wy = |x: f32| {
         let t = ((x - left) / (right - left) * swags).fract();
         y0 + sag * 4.0 * t * (1.0 - t)
     };
-    let pts: Vec<Pos2> = (0..=80).map(|i| {
-        let x = left + (right - left) * i as f32 / 80.0;
+    let pts: Vec<Pos2> = (0..=120).map(|i| {
+        let x = left + (right - left) * i as f32 / 120.0;
         pos2(x, wy(x))
     }).collect();
-    p.add(Shape::line(pts, Stroke::new(1.2_f32, wire)));
+    p.add(Shape::line(pts, Stroke::new(1.2_f32 * (k / 0.62).min(1.3), wire)));
     let spacing = (s.spacing * 0.42 * k / 0.62).max(10.0);
-    let n = ((rect.width() / spacing) as usize).max(3);
+    let n = ((rect.width() / spacing) as usize).clamp(3, quirks.len());
     let size = k * s.bulb_size.clamp(0.6, 1.5) * 1.15;
     let mut bulbs = Vec::new();
     for i in 0..n {
         let x = rect.left() + (i as f32 + 0.5) * rect.width() / n as f32;
         let q = &quirks[i % quirks.len()];
         let c = anim::color(s, &palette, t, i as u32, q);
-        let v = anim::intensity(s.pattern, s.speed, t, i as u32, q);
+        let v = anim::level(s, t, i as u32, q);
         let dir = vec2(-(q.tilt * 0.8).sin(), (q.tilt * 0.8).cos());
         bulbs.push((pos2(x, wy(x)), dir, c, v));
     }
     for (at, dir, c, v) in &bulbs {
         let glow = v * v * s.brightness;
         if glow > 0.02 {
-            radial(p, *at + *dir * (8.5 * size), 11.0 * size, rgb(*c), (0.30 * glow).min(0.5));
+            radial(p, *at + *dir * (8.5 * size), 11.0 * size, rgb(*c), (0.30 * glow).min(0.6));
         }
     }
     for (at, dir, c, v) in &bulbs {
@@ -679,69 +1023,281 @@ fn draw_scene(p: &egui::Painter, rect: Rect, s: &Settings, t: f32, quirks: &[Qui
     }
 }
 
+/// Stateless snowfall for previews: every flake's position is a function of time.
+fn draw_snow(p: &egui::Painter, rect: Rect, s: &Snow, t: f32, designs: &[Vec<Seg>], bar: &Option<(Rect, Vec<Rect>)>) {
+    let tint = rgb(s.tint.rgb(s.custom_tint));
+    let (w, h) = (rect.width(), rect.height());
+    let n = ((s.amount * w * h / 1_000_000.0 * 3.2) as usize).clamp(3, 420);
+    let wind_px = s.wind * 70.0 * (0.6 + 0.4 * s.speed);
+    for i in 0..n as u32 {
+        let z = hash(i, 1);
+        let dz = 1.0 + (0.35 + z - 1.0) * s.depth;
+        let crystal = hash(i, 2) < s.crystals;
+        let r = if crystal {
+            s.size * s.crystal_size * (2.6 + 2.8 * hash(i, 3)) * dz
+        } else {
+            s.size * (0.7 + 1.2 * hash(i, 3)) * dz
+        };
+        let vy = s.speed * (if crystal { 14.0 } else { 18.0 } + 18.0 * dz) * (0.85 + 0.3 * hash(i, 4));
+        let span = h + r * 4.0;
+        let y = (hash(i, 5) * span + t * vy).rem_euclid(span) - r * 2.0;
+        let gust = s.gusts * 18.0 * (t * 0.5 + hash(i, 6) * 6.0).sin();
+        let sway = s.sway * 8.0 * dz * (t * (0.6 + hash(i, 7)) + hash(i, 8) * 6.28).sin();
+        let x = (hash(i, 9) * (w + 40.0) + (wind_px * (0.55 + 0.45 * dz)) * t + gust + sway).rem_euclid(w + 40.0) - 20.0;
+        let a = s.opacity * (1.0 + (0.35 + 0.65 * z - 1.0) * s.depth) * (0.75 + 0.25 * hash(i, 10));
+        let col = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (a.clamp(0.0, 1.0) * 255.0) as u8);
+        let at = pos2(rect.left() + x, rect.top() + y);
+        if crystal {
+            let d = &designs[(hash(i, 11) * s.variety as f32) as usize % designs.len()];
+            let rot = if s.spin { t * (hash(i, 12) - 0.5) * 1.2 } else { 0.0 } + hash(i, 13) * 6.28;
+            let (sn, cs) = rot.sin_cos();
+            let tf = |(x, y): (f32, f32)| at + vec2((x * cs - y * sn) * r, (x * sn + y * cs) * r);
+            for sg in d {
+                p.line_segment([tf(sg.a), tf(sg.b)], Stroke::new((sg.w * r).max(0.7), col));
+            }
+            if s.glint {
+                let g = (t * 0.8 + hash(i, 14) * 18.0).sin().max(0.0).powi(24);
+                if g > 0.05 {
+                    radial(p, at, r * 1.4, Color32::WHITE, g * 0.8);
+                }
+            }
+        } else {
+            p.circle_filled(at, r.max(0.6), col);
+            if r > 1.6 {
+                p.circle_filled(at, r * 1.6, Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (a * 40.0) as u8));
+            }
+        }
+    }
+
+    // a settled drift along the bottom, kept off the taskbar items
+    if s.pile {
+        let ground = rect.bottom();
+        let depth = (s.pile_depth * 0.55).clamp(3.0, 30.0);
+        let fill = rgb([s.tint.rgb(s.custom_tint)[0] * 0.92 + 0.02, s.tint.rgb(s.custom_tint)[1] * 0.94 + 0.02, s.tint.rgb(s.custom_tint)[2] * 0.97 + 0.02]);
+        let items: Vec<Rect> = if s.cutouts { bar.as_ref().map(|(_, v)| v.clone()).unwrap_or_default() } else { vec![] };
+        let blocked = |x: f32| items.iter().find(|r| x >= r.left() - 2.0 && x <= r.right() + 2.0);
+        let hx = |x: f32| depth * (0.72 + 0.16 * (x * 0.045).sin() + 0.1 * (x * 0.13 + 1.0).sin());
+        let step = 3.0;
+        let mut x = rect.left();
+        let mut run: Vec<Pos2> = Vec::new();
+        let flush = |run: &mut Vec<Pos2>| {
+            if run.len() >= 2 {
+                let mut poly = run.clone();
+                poly.push(pos2(run[run.len() - 1].x, ground));
+                poly.push(pos2(run[0].x, ground));
+                // drift body as a strip of quads (polygon may be concave)
+                for k in 0..run.len() - 1 {
+                    let (a, b) = (run[k], run[k + 1]);
+                    p.add(Shape::convex_polygon(vec![a, b, pos2(b.x, ground), pos2(a.x, ground)], fill, Stroke::NONE));
+                }
+                p.add(Shape::line(run.clone(), Stroke::new(1.6_f32, Color32::WHITE)));
+            }
+            run.clear();
+        };
+        while x <= rect.right() {
+            if let Some(it) = blocked(x) {
+                flush(&mut run);
+                // little cap of snow on top of the icon
+                let cap = (depth * 0.25).min(3.5);
+                let y = it.top() + 1.0;
+                p.add(Shape::convex_polygon(
+                    vec![pos2(it.left() + 2.0, y), pos2(it.left() + 5.0, y - cap), pos2(it.right() - 5.0, y - cap), pos2(it.right() - 2.0, y)],
+                    fill,
+                    Stroke::NONE,
+                ));
+                x = it.right() + 2.5;
+                continue;
+            }
+            run.push(pos2(x, ground - hx(x)));
+            x += step;
+        }
+        flush(&mut run);
+    }
+}
+
 // ---- widgets -------------------------------------------------------------------------
 
-fn section_label(ui: &mut Ui, text: &str) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(text).font(semibold(13.0)).color(ACCENT));
-    ui.add_space(2.0);
+#[derive(Clone, Copy)]
+enum Icon {
+    Bulb,
+    Flake,
+    Gear,
+}
+
+fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, col: Color32) {
+    let st = Stroke::new(1.6_f32, col);
+    match icon {
+        Icon::Bulb => {
+            p.circle_stroke(c + vec2(0.0, -1.5), 5.0, st);
+            p.line_segment([c + vec2(-2.5, 4.5), c + vec2(2.5, 4.5)], st);
+            p.line_segment([c + vec2(-2.0, 7.0), c + vec2(2.0, 7.0)], st);
+        }
+        Icon::Flake => {
+            for k in 0..3 {
+                let a = k as f32 * std::f32::consts::PI / 3.0 + std::f32::consts::FRAC_PI_2;
+                let d = vec2(a.cos(), a.sin()) * 7.0;
+                p.line_segment([c - d, c + d], st);
+                for sgn in [-1.0f32, 1.0] {
+                    let tip = c + d * sgn;
+                    let back = d * sgn * 0.4;
+                    let perp = vec2(-d.y, d.x) * 0.3;
+                    p.line_segment([tip - back + perp, tip - back * 0.2], Stroke::new(1.2_f32, col));
+                    p.line_segment([tip - back - perp, tip - back * 0.2], Stroke::new(1.2_f32, col));
+                }
+            }
+        }
+        Icon::Gear => {
+            p.circle_stroke(c, 4.6, st);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([c + d * 5.6, c + d * 7.8], Stroke::new(2.2_f32, col));
+            }
+            p.circle_filled(c, 1.6, col);
+        }
+    }
+}
+
+fn nav_item(ui: &mut Ui, label: &str, sub: Option<&str>, icon: Icon, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, CornerRadius::same(8), SURFACE);
+        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        p.rect_filled(Rect::from_min_size(pos2(rect.left() + 1.0, rect.center().y - 9.0), vec2(3.0, 18.0)), CornerRadius::same(2), ACCENT);
+    } else if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(229, 227, 221));
+    }
+    let col = if selected { ACCENT } else { TEXT };
+    draw_icon(p, pos2(rect.left() + 22.0, rect.center().y), icon, col);
+    p.text(pos2(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, label, semibold(14.0), col);
+    if let Some(sub) = sub {
+        let on = sub == "On";
+        let font = FontId::proportional(11.0);
+        let r = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(30.0, 18.0));
+        p.rect_filled(r, CornerRadius::same(9), if on { ACCENT_SOFT } else { SURFACE2 });
+        p.text(r.center(), Align2::CENTER_CENTER, sub, font, if on { ACCENT } else { MUTED });
+    }
+    resp.clicked()
+}
+
+fn quick_switch(ui: &mut Ui, label: &str, on: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(13.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            toggle_switch(ui, on, 0.9);
+        });
+    });
+}
+
+fn section(ui: &mut Ui, title: &str, sub: &str) {
+    ui.add_space(20.0);
+    if !title.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).font(semibold(15.0)).color(TEXT));
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).size(12.0).color(FAINT));
+            }
+        });
+        ui.add_space(4.0);
+    }
 }
 
 fn field_label(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).font(semibold(13.0)).color(TEXT));
+    ui.label(RichText::new(text).size(13.0).color(MUTED));
+}
+
+fn hint(ui: &mut Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(132.0);
+        ui.label(RichText::new(text).size(11.5).color(FAINT));
+    });
+    ui.add_space(2.0);
+}
+
+fn note(ui: &mut Ui, text: &str) {
+    Frame::new()
+        .fill(Color32::from_rgb(252, 246, 232))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(238, 222, 186)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(text).size(12.5).color(Color32::from_rgb(110, 84, 30)));
+        });
 }
 
 fn divider(ui: &mut Ui) {
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::ZERO, BORDER);
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 }
 
-fn panel(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(Margin::symmetric(18, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             body(ui);
         });
 }
 
-/// Full-width clickable row with a chevron. Returns whether it's open.
-fn disclosure(ui: &mut Ui, title: &str, hint: &str, open: &mut bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+fn sub_panel(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    ui.add_space(2.0);
+    Frame::new()
+        .fill(Color32::from_rgb(249, 248, 246))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(236, 233, 228)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            body(ui);
+        });
+    ui.add_space(4.0);
+}
+
+/// Small "Advanced" disclosure link with a chevron. Returns whether it's open.
+fn advanced_toggle(ui: &mut Ui, label: &str, open: &mut bool) -> bool {
+    let font = semibold(12.5);
+    let tw = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x);
+    let (rect, resp) = ui.allocate_exact_size(vec2(tw + 26.0, 24.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if resp.clicked() {
         *open = !*open;
     }
     let k = ui.ctx().animate_bool(resp.id, *open);
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(12), if resp.hovered() { HOVER } else { SURFACE });
-    p.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
-    p.text(pos2(rect.left() + 14.0, rect.center().y - 7.5), Align2::LEFT_CENTER, title, semibold(14.0), TEXT);
-    p.text(pos2(rect.left() + 14.0, rect.center().y + 9.0), Align2::LEFT_CENTER, hint, FontId::proportional(11.5), MUTED);
-    // chevron
-    let c = pos2(rect.right() - 20.0, rect.center().y);
+    let c = pos2(rect.left() + 7.0, rect.center().y);
     let ang = k * std::f32::consts::FRAC_PI_2;
     let rot = |v: Vec2| vec2(v.x * ang.cos() - v.y * ang.sin(), v.x * ang.sin() + v.y * ang.cos());
-    let pts = [c + rot(vec2(-2.5, -5.0)), c + rot(vec2(2.5, 0.0)), c + rot(vec2(-2.5, 5.0))];
-    p.add(Shape::line(pts.to_vec(), Stroke::new(1.8_f32, MUTED)));
+    p.add(Shape::line(vec![c + rot(vec2(-2.0, -4.0)), c + rot(vec2(2.0, 0.0)), c + rot(vec2(-2.0, 4.0))], Stroke::new(1.6_f32, ACCENT)));
+    p.text(pos2(rect.left() + 18.0, rect.center().y), Align2::LEFT_CENTER, label, font, ACCENT);
     *open
 }
 
-fn toggle(ui: &mut Ui, on: &mut bool, scale: f32) -> egui::Response {
+fn toggle_switch(ui: &mut Ui, on: &mut bool, scale: f32) -> egui::Response {
     let size = vec2(40.0, 22.0) * scale;
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let k = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
     let p = ui.painter();
     let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k) as u8;
-    let off = Color32::from_rgb(206, 203, 197);
+    let off = Color32::from_rgb(204, 201, 195);
     let bg = Color32::from_rgb(lerp(off.r(), ACCENT.r()), lerp(off.g(), ACCENT.g()), lerp(off.b(), ACCENT.b()));
     let rad = rect.height() / 2.0;
     p.rect_filled(rect, CornerRadius::same(rad as u8), bg);
@@ -752,6 +1308,25 @@ fn toggle(ui: &mut Ui, on: &mut bool, scale: f32) -> egui::Response {
 }
 
 fn setting_row(ui: &mut Ui, label: &str, hint: &str, on: &mut bool) {
+    let toggle_w = 52.0;
+    ui.horizontal(|ui| {
+        let text_w = (ui.available_width() - toggle_w).max(120.0);
+        ui.allocate_ui_with_layout(vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_max_width(text_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(label).size(13.5));
+            ui.add(egui::Label::new(RichText::new(hint).size(11.5).color(MUTED)).wrap());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            toggle_switch(ui, on, 1.0);
+        });
+    });
+    ui.add_space(6.0);
+}
+
+/// A row with a label, description and a button on the right. Returns true when clicked.
+fn action_row(ui: &mut Ui, label: &str, hint: &str, button: &str) -> bool {
+    let mut clicked = false;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -759,31 +1334,74 @@ fn setting_row(ui: &mut Ui, label: &str, hint: &str, on: &mut bool) {
             ui.label(RichText::new(hint).size(11.5).color(MUTED));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            toggle(ui, on, 1.0);
+            clicked = pill_button(ui, button, TEXT, false);
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    clicked
 }
 
-fn small_toggle(ui: &mut Ui, label: &str, on: &mut bool) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(13.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            toggle(ui, on, 0.9);
-        });
-    });
+fn pill_button(ui: &mut Ui, text: &str, col: Color32, filled: bool) -> bool {
+    let font = semibold(13.0);
+    let tw = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), TEXT).size().x);
+    let (rect, resp) = ui.allocate_exact_size(vec2(tw + 28.0, 30.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    if filled {
+        let c = if resp.hovered() { col.linear_multiply(0.9) } else { col };
+        p.rect_filled(rect, CornerRadius::same(8), c);
+        p.text(rect.center(), Align2::CENTER_CENTER, text, font, ACCENT_INK);
+    } else {
+        p.rect_filled(rect, CornerRadius::same(8), if resp.hovered() { Color32::from_rgb(232, 229, 224) } else { SURFACE2 });
+        p.text(rect.center(), Align2::CENTER_CENTER, text, font, col);
+    }
+    resp.clicked()
 }
 
-fn slider(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, fmt: impl Fn(f32) -> String) {
+fn small_button(ui: &mut Ui, text: &str) -> bool {
+    let font = FontId::proportional(12.5);
+    let tw = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), TEXT).size().x);
+    let (rect, resp) = ui.allocate_exact_size(vec2(tw + 20.0, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(13), if resp.hovered() { Color32::from_rgb(228, 225, 220) } else { SURFACE2 });
+    p.text(rect.center(), Align2::CENTER_CENTER, text, font, TEXT);
+    resp.clicked()
+}
+
+fn slider(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, log: bool, fmt: impl Fn(f32) -> String) {
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(vec2(78.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_min_width(78.0);
+        ui.allocate_ui_with_layout(vec2(124.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(124.0);
             ui.label(RichText::new(label).size(13.0).color(MUTED));
         });
         let txt = fmt(*value);
-        ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(60.0);
-        ui.add(egui::Slider::new(value, range).show_value(false));
-        ui.add_sized([40.0, 22.0], egui::Label::new(RichText::new(txt).size(12.5).color(TEXT)).halign(egui::Align::Max));
+        ui.spacing_mut().slider_width = (ui.available_width() - 82.0).max(60.0);
+        ui.add(egui::Slider::new(value, range).show_value(false).logarithmic(log));
+        ui.add_sized([72.0, 24.0], egui::Label::new(RichText::new(txt).size(12.5).color(TEXT)).halign(egui::Align::Max));
+    });
+}
+
+/// Slider centred on zero (e.g. wind direction), with a centre tick.
+fn slider_wide(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, fmt: impl Fn(f32) -> String) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(vec2(124.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(124.0);
+            ui.label(RichText::new(label).size(13.0).color(MUTED));
+        });
+        let txt = fmt(*value);
+        ui.spacing_mut().slider_width = (ui.available_width() - 82.0).max(60.0);
+        let r = ui.add(egui::Slider::new(value, range).show_value(false).trailing_fill(false));
+        let c = r.rect.center();
+        ui.painter().line_segment([pos2(c.x, c.y - 7.0), pos2(c.x, c.y - 4.0)], Stroke::new(1.5_f32, FAINT));
+        if r.double_clicked() {
+            *value = 0.0;
+        }
+        ui.add_sized([72.0, 24.0], egui::Label::new(RichText::new(txt).size(12.5).color(TEXT)).halign(egui::Align::Max));
     });
 }
 
@@ -796,7 +1414,10 @@ fn chip_grid<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &st
             ui.spacing_mut().item_spacing.x = gap;
             for (opt, label) in row {
                 let sel = *value == *opt;
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 let p = ui.painter();
                 let fill = if sel { ACCENT } else if resp.hovered() { Color32::from_rgb(228, 225, 220) } else { SURFACE2 };
                 p.rect_filled(rect, CornerRadius::same(8), fill);
@@ -815,44 +1436,29 @@ fn palette_pill(ui: &mut Ui, label: &str, colors: &[[u8; 3]], selected: bool) ->
     let font = FontId::proportional(12.5);
     let tw = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x);
     let w = 14.0 + n as f32 * 9.0 + 6.0 + tw + 12.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let p = ui.painter();
     let fill = if selected { ACCENT_SOFT } else if resp.hovered() { Color32::from_rgb(228, 225, 220) } else { SURFACE2 };
-    p.rect_filled(rect, CornerRadius::same(14), fill);
+    p.rect_filled(rect, CornerRadius::same(15), fill);
     if selected {
-        p.rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.5_f32, ACCENT), StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(15), Stroke::new(1.5_f32, ACCENT), StrokeKind::Inside);
     }
     for (i, c) in colors.iter().take(n).enumerate() {
         let at = pos2(rect.left() + 13.0 + i as f32 * 9.0, rect.center().y);
         p.circle_filled(at, 5.0, Color32::from_rgb(c[0], c[1], c[2]));
-        p.circle_stroke(at, 5.0, Stroke::new(1.0_f32, fill));
+        p.circle_stroke(at, 5.0, Stroke::new(1.0_f32, Color32::from_black_alpha(25)));
     }
-    p.text(
-        pos2(rect.left() + 14.0 + n as f32 * 9.0 + 4.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        font,
-        if selected { ACCENT } else { TEXT },
-    );
+    p.text(pos2(rect.left() + 14.0 + n as f32 * 9.0 + 4.0, rect.center().y), Align2::LEFT_CENTER, label, font, if selected { ACCENT } else { TEXT });
     resp.clicked()
 }
 
-fn link_button(ui: &mut Ui, text: &str) -> egui::Response {
-    link_button_col(ui, text, MUTED)
-}
-
-fn link_button_col(ui: &mut Ui, text: &str, col: Color32) -> egui::Response {
-    let resp = ui.add(egui::Label::new(RichText::new(text).size(12.5).color(col)).sense(Sense::click()));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// Dark title bar that matches the window instead of the system accent colour.
+/// Title bar that matches the window instead of the system accent colour.
 fn style_titlebar() -> bool {
     use windows::core::HSTRING;
-    use windows::Win32::Foundation::{BOOL, COLORREF};
+    use windows::Win32::Foundation::BOOL;
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
@@ -871,10 +1477,9 @@ fn style_titlebar() -> bool {
         };
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
         let cref = |c: Color32| c.r() as u32 | (c.g() as u32) << 8 | (c.b() as u32) << 16;
-        set(DWMWA_CAPTION_COLOR, &cref(BG));
+        set(DWMWA_CAPTION_COLOR, &cref(SIDEBAR));
         set(DWMWA_BORDER_COLOR, &cref(BORDER));
         set(DWMWA_TEXT_COLOR, &cref(TEXT));
-        let _ = COLORREF(0);
         true
     }
 }
@@ -889,21 +1494,41 @@ impl eframe::App for SettingsApp {
             self.last_probe = Instant::now();
         }
 
+        egui::SidePanel::left("nav")
+            .exact_width(216.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(SIDEBAR).inner_margin(Margin { left: 14, right: 14, top: 16, bottom: 14 }))
+            .show(ctx, |ui| self.sidebar(ui));
+
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(Margin { left: 18, right: 18, top: 14, bottom: 10 }))
+            .frame(Frame::new().fill(BG).inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 0 }))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
-                    ui.set_max_width(ui.available_width() - 10.0);
-                    self.header(ui);
-                    ui.add_space(10.0);
-                    self.presets(ui);
-                    self.placement(ui);
-                    ui.add_space(14.0);
-                    self.customize(ui);
-                    ui.add_space(8.0);
-                    self.general(ui);
-                    self.footer(ui, ctx);
-                });
+                // hairline between sidebar and content
+                let r = ui.max_rect();
+                ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0_f32, BORDER));
+                egui::ScrollArea::vertical()
+                    .id_salt(self.page as u8)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .show(ui, |ui| {
+                        let avail = ui.available_width();
+                        let w = (avail - 64.0).min(CONTENT_MAX).max(300.0);
+                        let side = ((avail - w) * 0.5).max(16.0);
+                        ui.add_space(26.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(side);
+                            ui.vertical(|ui| {
+                                ui.set_width(w);
+                                match self.page {
+                                    Page::Lights => self.lights_page(ui),
+                                    Page::Snow => self.snow_page(ui),
+                                    Page::General => self.general_page(ui, ctx),
+                                }
+                                ui.add_space(30.0);
+                            });
+                        });
+                    });
             });
 
         self.push_changes();
@@ -913,8 +1538,8 @@ impl eframe::App for SettingsApp {
                 self.save_at = None;
             }
         }
-        // the selected / hovered preview animates, gently
-        ctx.request_repaint_after(Duration::from_millis(40));
+        // previews animate gently
+        ctx.request_repaint_after(Duration::from_millis(33));
     }
 
     fn on_exit(&mut self) {

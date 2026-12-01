@@ -7,6 +7,7 @@ use crate::config::{self, Placement, Settings};
 use crate::gfx::{self, Gpu, GpuSprites, Surface};
 use crate::physics::Sim;
 use crate::platform::{self, *};
+use crate::snow::{self, SnowLayer};
 use crate::sprites;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +26,7 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const OVERLAY_CLASS: PCWSTR = w!("HolidayLights.Strip");
+pub(crate) const OVERLAY_CLASS: PCWSTR = w!("HolidayLights.Strip");
 const WM_TRAY: u32 = WM_APP + 1;
 
 enum Ev {
@@ -149,6 +150,8 @@ struct Strip {
     wire: Vec<ID2D1PathGeometry>,
     wire_stale: bool,
     wire_w: f32,
+    /// the wire drawn once into a bitmap (with the colour it was drawn in), reused until it moves
+    wire_cache: Option<(ID2D1Bitmap1, [f32; 3])>,
 }
 
 impl Drop for Strip {
@@ -173,6 +176,7 @@ struct Plan {
 #[derive(Clone, Copy)]
 struct MonitorInfo {
     work: RECT,
+    full: RECT,
     dpi: u32,
     primary: bool,
 }
@@ -184,7 +188,7 @@ fn monitors() -> Vec<MonitorInfo> {
         if GetMonitorInfoW(h, &mut mi).as_bool() {
             let (mut dx, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            v.push(MonitorInfo { work: mi.rcWork, dpi: dx.max(48), primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 });
+            v.push(MonitorInfo { work: mi.rcWork, full: mi.rcMonitor, dpi: dx.max(48), primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 });
         }
         true.into()
     }
@@ -228,6 +232,11 @@ pub struct App {
     tray_added: bool,
     restart: bool,
     hole_drawn: bool,
+    /// bulb colour + level as last drawn, per strip; frames that would look the same are skipped
+    last_state: Vec<Vec<([f32; 3], f32)>>,
+    /// reusable sprite lists for batched drawing (halos, bodies, cores, tops)
+    lists: Vec<gfx::SpriteList>,
+    snow: SnowLayer,
 }
 
 impl App {
@@ -310,9 +319,36 @@ impl App {
 
     /// Recompute layout. Reuses existing windows when the strip count matches so
     /// slider drags update live without flicker.
+    fn rebuild_snow(&mut self) {
+        let s = &self.settings;
+        let Some(gpu) = self.gpu.as_ref() else {
+            self.snow.clear();
+            return;
+        };
+        if !s.snow.enabled {
+            self.snow.clear();
+            return;
+        }
+        let mons: Vec<snow::Monitor> = monitors()
+            .iter()
+            .filter(|m| s.all_monitors || m.primary)
+            .map(|m| snow::Monitor { rect: m.full, dpi: m.dpi })
+            .collect();
+        if !self.snow.rebuild(gpu, &s.snow, &mons, self.hinst, OVERLAY_CLASS, !self.hidden_for_fullscreen) {
+            self.gpu_lost = true;
+        }
+        // lights stay in front of the snow
+        for st in &self.strips {
+            unsafe {
+                let _ = SetWindowPos(st.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+
     fn rebuild(&mut self) {
         self.pending_rebuild = None;
         self.dirty = true;
+        self.rebuild_snow();
         if !self.settings.enabled || self.gpu.is_none() {
             self.strips.clear();
             return;
@@ -358,7 +394,7 @@ impl App {
                     Ok(h) => h,
                     Err(_) => continue,
                 };
-                Strip { hwnd, surface: None, side: p.side, x: p.x, y: p.y, w: p.w, h: p.h, dpi: p.dpi, len: 0.0, bulbs: vec![], sim: None, wire: vec![], wire_stale: true, wire_w: 1.0 }
+                Strip { hwnd, surface: None, side: p.side, x: p.x, y: p.y, w: p.w, h: p.h, dpi: p.dpi, len: 0.0, bulbs: vec![], sim: None, wire: vec![], wire_stale: true, wire_w: 1.0, wire_cache: None }
             };
             if strip.surface.is_none() {
                 let gpu = self.gpu.as_ref().unwrap();
@@ -455,6 +491,7 @@ impl App {
         let gpu = self.gpu.as_ref().unwrap();
         strip.wire = [a, b].iter().filter_map(|pts| gpu.polyline(pts).ok()).collect();
         strip.wire_stale = false;
+        strip.wire_cache = None;
     }
 
     /// Feed the cursor to every strip and advance physics. Returns true if anything moves.
@@ -529,15 +566,94 @@ impl App {
                 self.rebuild_wire(st);
             }
         }
+        let mut recached = false;
+        // stroking long paths is CPU tessellation, so the wire is drawn once into a bitmap
+        // and only redrawn when the string moves or changes colour
+        {
+            let gpu = self.gpu.as_ref().unwrap();
+            for st in &mut strips {
+                if st.wire_cache.as_ref().is_some_and(|(_, c)| *c == wire) {
+                    continue;
+                }
+                st.wire_cache = None;
+                let Ok(bmp) = gpu.target_bitmap(st.w, st.h) else {
+                    failed = true;
+                    continue;
+                };
+                unsafe {
+                    let dc = &gpu.dc;
+                    let brush = &gpu.brush;
+                    dc.SetTarget(&bmp);
+                    dc.BeginDraw();
+                    dc.Clear(Some(&gfx::color(0.0, 0.0, 0.0, 0.0)));
+                    dc.SetTransform(&gfx::identity());
+                    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    // soft shadow, two strands, specular sheen
+                    let sh = st.wire_w;
+                    brush.SetColor(&gfx::color(0.0, 0.0, 0.0, 0.22));
+                    for g in &st.wire {
+                        dc.DrawGeometry(g, brush, sh * 2.2, &gpu.round);
+                    }
+                    for (k, g) in st.wire.iter().enumerate() {
+                        let d = if k == 0 { 1.0 } else { 0.78 };
+                        brush.SetColor(&gfx::color(wire[0] * d, wire[1] * d, wire[2] * d, 1.0));
+                        dc.DrawGeometry(g, brush, sh, &gpu.round);
+                    }
+                    let hl = |c: f32| (c * 1.6 + 0.16).min(1.0);
+                    brush.SetColor(&gfx::color(hl(wire[0]), hl(wire[1]), hl(wire[2]), 0.55));
+                    if let Some(g) = st.wire.first() {
+                        dc.DrawGeometry(g, brush, sh * 0.35, &gpu.round);
+                    }
+                    let ok = dc.EndDraw(None, None).is_ok();
+                    dc.SetTarget(None);
+                    if ok {
+                        st.wire_cache = Some((bmp, wire));
+                        recached = true;
+                    } else {
+                        failed = true;
+                    }
+                }
+            }
+        }
         self.strips = strips;
+
+        // every bulb's colour and brightness this frame
+        let states: Vec<Vec<([f32; 3], f32)>> = self
+            .strips
+            .iter()
+            .map(|st| st.bulbs.iter().map(|b| (anim::color(&s, &palette, t, b.idx, &b.q), anim::level(&s, t, b.idx, &b.q))).collect())
+            .collect();
+        // Skip the frame when nothing would visibly change: no bulb moved more than a
+        // couple of percent in colour or brightness since it was last drawn, nothing is
+        // swinging, and the cursor isn't punching a hole.
+        let moving = self.physics_awake() || (s.fade_near_cursor && (self.hole_drawn || self.cursor_near()));
+        if !self.dirty && !recached && !moving && !failed && self.last_state.len() == states.len() {
+            let same = states.iter().zip(&self.last_state).all(|(a, b)| {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((c1, v1), (c2, v2))| {
+                        (v1 - v2).abs() * s.brightness < 0.02
+                            && (c1[0] - c2[0]).abs() < 0.02
+                            && (c1[1] - c2[1]).abs() < 0.02
+                            && (c1[2] - c2[2]).abs() < 0.02
+                    })
+            });
+            if same {
+                return;
+            }
+        }
+
+        let mut lists = std::mem::take(&mut self.lists);
+        lists.resize_with(4, Default::default);
         let gpu = self.gpu.as_ref().unwrap();
+        let batched = gpu.can_batch();
         let dc = &gpu.dc;
         let brush = &gpu.brush;
         let mut cursor = POINT::default();
         let have_cursor = s.fade_near_cursor && unsafe { GetCursorPos(&mut cursor).is_ok() };
         let mut any_hole = false;
         unsafe {
-            for strip in &self.strips {
+            for (si, strip) in self.strips.iter().enumerate() {
                 let Some(surf) = strip.surface.as_ref() else { continue };
                 let sp = &self.sprites[&strip.dpi].gpu;
                 dc.SetTarget(&surf.bitmap);
@@ -573,21 +689,9 @@ impl App {
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-                // wire: soft shadow, two strands, specular sheen
-                let sh = strip.wire_w;
-                brush.SetColor(&gfx::color(0.0, 0.0, 0.0, 0.22));
-                for g in &strip.wire {
-                    dc.DrawGeometry(g, brush, sh * 2.2, &gpu.round);
-                }
-                for (k, g) in strip.wire.iter().enumerate() {
-                    let d = if k == 0 { 1.0 } else { 0.78 };
-                    brush.SetColor(&gfx::color(wire[0] * d, wire[1] * d, wire[2] * d, 1.0));
-                    dc.DrawGeometry(g, brush, sh, &gpu.round);
-                }
-                let hl = |c: f32| (c * 1.6 + 0.16).min(1.0);
-                brush.SetColor(&gfx::color(hl(wire[0]), hl(wire[1]), hl(wire[2]), 0.55));
-                if let Some(g) = strip.wire.first() {
-                    dc.DrawGeometry(g, brush, sh * 0.35, &gpu.round);
+                // wire (pre-drawn)
+                if let Some((bmp, _)) = strip.wire_cache.as_ref() {
+                    dc.DrawBitmap(bmp, None, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
                 }
 
                 // per-bulb pose for this frame
@@ -600,46 +704,67 @@ impl App {
                         Matrix3x2 { M11: dy, M12: -dx, M21: dx, M22: dy, M31: px, M32: py }
                     })
                     .collect();
-                // per-bulb state for this frame
-                let state: Vec<([f32; 3], f32)> = strip
-                    .bulbs
-                    .iter()
-                    .map(|b| {
-                        (
-                            anim::color(&s, &palette, t, b.idx, &b.q),
-                            anim::intensity(s.pattern, s.speed, t, b.idx, &b.q),
-                        )
-                    })
-                    .collect();
+                let state = &states[si];
+                let lit = |x: f32| (x * 1.05 + 0.02).min(1.0);
+                let off = |x: f32| x * 0.26 + 0.035;
+                let core_of = |v: f32| (v * (0.70 + 0.30 * s.brightness.min(1.2))).min(1.0);
 
-                // halos (additive light)
-                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
-                for (m, (c, v)) in mats.iter().zip(&state) {
-                    let k = v.powf(1.5) * s.brightness * 1.05;
-                    if k < 0.01 {
-                        continue;
+                if batched {
+                    // four draw calls for the whole string: halos, glass, filaments, shading + sockets
+                    for l in lists.iter_mut() {
+                        l.clear();
                     }
-                    dc.SetTransform(m);
-                    brush.SetColor(&gfx::color(c[0], c[1], c[2], k.min(1.0)));
-                    dc.FillOpacityMask(&sp.glow.bmp, brush, Some(&sp.glow.rect), None);
-                }
-                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-
-                // glass, filament, shading, socket
-                for (m, (c, v)) in mats.iter().zip(&state) {
-                    dc.SetTransform(m);
-                    let lit = |x: f32| (x * 1.05 + 0.02).min(1.0);
-                    let off = |x: f32| x * 0.26 + 0.035;
-                    let mix = |x: f32| off(x) + (lit(x) - off(x)) * v;
-                    brush.SetColor(&gfx::color(mix(c[0]), mix(c[1]), mix(c[2]), 0.94));
-                    dc.FillOpacityMask(&sp.body.bmp, brush, Some(&sp.body.rect), None);
-                    let core = (v * (0.70 + 0.30 * s.brightness.min(1.2))).min(1.0);
-                    if core > 0.01 {
-                        dc.DrawBitmap(&sp.core.bmp, Some(&sp.core.rect), core, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    let white = |a: f32| gfx::color(1.0, 1.0, 1.0, a);
+                    for (m, &(c, v)) in mats.iter().zip(state) {
+                        let mut k = v.powf(1.5) * s.brightness * 1.05;
+                        // a sparkle can push past full: stack a second halo for the extra
+                        while k > 0.01 {
+                            lists[0].push(sp.glow.rect, gfx::color(c[0], c[1], c[2], k.min(1.0)), *m);
+                            k -= 1.0;
+                        }
+                        let mix = |x: f32| (off(x) + (lit(x) - off(x)) * v).min(1.0);
+                        lists[1].push(sp.body.rect, gfx::color(mix(c[0]), mix(c[1]), mix(c[2]), 0.94), *m);
+                        let core = core_of(v);
+                        if core > 0.01 {
+                            lists[2].push(sp.core.rect, white(core), *m);
+                        }
+                        lists[3].push(sp.top.rect, white(1.0), *m);
                     }
-                    dc.DrawBitmap(&sp.shade.bmp, Some(&sp.shade.rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-                    dc.DrawBitmap(&sp.socket.bmp, Some(&sp.socket.rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+                    failed |= gpu.draw_batch(&sp.glow.bmp, &lists[0]).is_err();
+                    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                    failed |= gpu.draw_batch(&sp.body.bmp, &lists[1]).is_err();
+                    failed |= gpu.draw_batch(&sp.core.bmp, &lists[2]).is_err();
+                    failed |= gpu.draw_batch(&sp.top.bmp, &lists[3]).is_err();
+                } else {
+                    // halos (additive light)
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+                    for (m, (c, v)) in mats.iter().zip(state) {
+                        let mut k = v.powf(1.5) * s.brightness * 1.05;
+                        if k < 0.01 {
+                            continue;
+                        }
+                        dc.SetTransform(m);
+                        while k > 0.01 {
+                            brush.SetColor(&gfx::color(c[0], c[1], c[2], k.min(1.0)));
+                            dc.FillOpacityMask(&sp.glow.bmp, brush, Some(&sp.glow.rect), None);
+                            k -= 1.0;
+                        }
+                    }
+                    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                    // glass, filament, shading + socket
+                    for (m, &(c, v)) in mats.iter().zip(state) {
+                        dc.SetTransform(m);
+                        let mix = |x: f32| (off(x) + (lit(x) - off(x)) * v).min(1.0);
+                        brush.SetColor(&gfx::color(mix(c[0]), mix(c[1]), mix(c[2]), 0.94));
+                        dc.FillOpacityMask(&sp.body.bmp, brush, Some(&sp.body.rect), None);
+                        let core = core_of(v);
+                        if core > 0.01 {
+                            dc.DrawBitmap(&sp.core.bmp, Some(&sp.core.rect), core, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                        }
+                        dc.DrawBitmap(&sp.top.bmp, Some(&sp.top.rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    }
                 }
 
                 if hole {
@@ -656,6 +781,8 @@ impl App {
             dc.SetTarget(None);
         }
         self.hole_drawn = any_hole;
+        self.lists = lists;
+        self.last_state = states;
         if failed {
             self.gpu_lost = true;
         }
@@ -666,6 +793,17 @@ impl App {
             unsafe {
                 let _ = ShowWindow(s.hwnd, if vis { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
+        }
+        self.snow.set_visible(vis);
+    }
+
+    fn render_snow(&mut self) {
+        if self.hidden_for_fullscreen || self.snow.is_empty() {
+            return;
+        }
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        if !self.snow.render(gpu, &self.settings.snow) {
+            self.gpu_lost = true;
         }
     }
 
@@ -684,8 +822,10 @@ impl App {
             self.set_visible(!busy);
             self.dirty = true;
         }
-        // stay above other topmost windows (e.g. after a toast or the taskbar pops)
+        // stay above other topmost windows (e.g. after a toast or the taskbar pops),
+        // snow first so the lights hang in front of it
         if !self.hidden_for_fullscreen {
+            self.snow.keep_on_top();
             for s in &self.strips {
                 unsafe {
                     let _ = SetWindowPos(s.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -710,7 +850,9 @@ impl App {
             || old.sag != new.sag
             || old.swag_width != new.swag_width
             || old.wire_color != new.wire_color
-            || old.physics != new.physics;
+            || old.physics != new.physics
+            || old.snow.enabled != new.snow.enabled;
+        self.snow.apply(&new.snow);
         if layout {
             self.rebuild();
         }
@@ -730,7 +872,12 @@ impl App {
             hIcon: self.tray_icon,
             ..Default::default()
         };
-        let tip = if self.settings.enabled { "Holiday Lights - glowing" } else { "Holiday Lights - off" };
+        let tip = match (self.settings.enabled, self.settings.snow.enabled) {
+            (true, true) => "Holiday Lights - glowing, snowing",
+            (true, false) => "Holiday Lights - glowing",
+            (false, true) => "Holiday Lights - snowing",
+            (false, false) => "Holiday Lights - off",
+        };
         for (i, c) in tip.encode_utf16().take(127).enumerate() {
             nid.szTip[i] = c;
         }
@@ -785,6 +932,7 @@ impl App {
     fn tray_menu(&mut self) -> bool {
         const ID_SETTINGS: usize = 1;
         const ID_TOGGLE: usize = 2;
+        const ID_SNOW: usize = 3;
         const ID_QUIT: usize = 9;
         const ID_PATTERN: usize = 100;
         const ID_PALETTE: usize = 200;
@@ -806,6 +954,8 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Open Holiday Lights..."));
             let toggle = if self.settings.enabled { w!("Turn lights off") } else { w!("Turn lights on") };
             let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, toggle);
+            let snow = if self.settings.snow.enabled { w!("Stop the snow") } else { w!("Let it snow") };
+            let _ = AppendMenuW(menu, MF_STRING, ID_SNOW, snow);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_POPUP, pat.0 as usize, w!("Pattern"));
             let _ = AppendMenuW(menu, MF_POPUP, pal.0 as usize, w!("Colors"));
@@ -831,6 +981,7 @@ impl App {
             match cmd {
                 ID_SETTINGS => self.show_settings(),
                 ID_TOGGLE => s.enabled = !s.enabled,
+                ID_SNOW => s.snow.enabled = !s.snow.enabled,
                 ID_QUIT => return false,
                 c if (ID_PATTERN..ID_PATTERN + 50).contains(&c) => s.pattern = config::Pattern::ALL[c - ID_PATTERN],
                 c if (ID_PALETTE..ID_PALETTE + 50).contains(&c) => s.palette = config::PaletteId::ALL[c - ID_PALETTE],
@@ -968,6 +1119,9 @@ pub fn run() {
             tray_added: false,
             restart: false,
             hole_drawn: false,
+            last_state: Vec::new(),
+            lists: Vec::new(),
+            snow: SnowLayer::new(),
         };
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
         app.add_tray();
@@ -1001,8 +1155,8 @@ pub fn run() {
         .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))
         .unwrap_or_default();
 
-        let mut next_frame = Instant::now();
-        let mut last_frame = Instant::now();
+        let (mut next_lights, mut last_lights) = (Instant::now(), Instant::now());
+        let (mut next_snow, mut last_snow) = (Instant::now(), Instant::now());
         let mut next_house = Instant::now() + Duration::from_millis(1500);
         let mut msg = MSG::default();
         'main: loop {
@@ -1025,6 +1179,7 @@ pub fn run() {
                 app.gpu_lost = false;
                 app.strips.clear();
                 app.sprites.clear();
+                app.snow.clear();
                 app.gpu = Gpu::new().ok();
                 app.rebuild();
             }
@@ -1033,40 +1188,71 @@ pub fn run() {
                     app.rebuild();
                 }
             }
+            let snowing = app.settings.snow.enabled && !app.hidden_for_fullscreen && !app.snow.is_empty();
             if now >= next_house {
                 app.housekeeping();
-                next_house = now + Duration::from_millis(1500);
+                // snow covers the taskbar, so reclaim the top spot more eagerly
+                next_house = now + Duration::from_millis(if snowing { 700 } else { 1500 });
             }
 
             let showing = app.settings.enabled && !app.hidden_for_fullscreen && !app.strips.is_empty();
             let physics_live = showing && (app.physics_awake() || app.cursor_near() || app.hole_drawn);
-            let animating = showing && (!app.settings.is_static() || physics_live);
-            let interval = Duration::from_micros(if app.settings.smooth { 16_667 } else { 33_333 });
-            if animating {
-                if now >= next_frame {
-                    let dt = now.saturating_duration_since(last_frame).as_secs_f32().min(0.05);
-                    last_frame = now;
+            let lights_animating = showing && (!app.settings.is_static() || physics_live);
+            // Lights and snow keep their own clocks. Slow light shows (steady, twinkle,
+            // breathe, alternate, colour flow) look the same at 20 fps; fast patterns,
+            // swinging and the cursor hole get the full rate.
+            let full = if app.settings.smooth { 16_667 } else { 33_333 };
+            let lights_us = if app.settings.smooth || physics_live || app.settings.needs_full_rate() { full } else { 50_000 };
+            let lights_interval = Duration::from_micros(lights_us);
+            let snow_interval = Duration::from_micros(full);
+            if lights_animating {
+                if now >= next_lights {
+                    let dt = now.saturating_duration_since(last_lights).as_secs_f32().min(0.05);
+                    last_lights = now;
                     if app.step_physics(dt) {
                         app.dirty = true;
                     }
                     app.render();
-                    next_frame += interval;
-                    if next_frame <= now {
-                        next_frame = now + interval;
+                    next_lights += lights_interval;
+                    if next_lights <= now || next_lights > now + lights_interval {
+                        next_lights = now + lights_interval;
                     }
                 }
             } else {
-                last_frame = now;
+                last_lights = now;
+                next_lights = now;
                 if showing && app.dirty {
                     app.render();
                 }
             }
+            if snowing {
+                if now >= next_snow {
+                    let dt = now.saturating_duration_since(last_snow).as_secs_f32().min(0.05);
+                    last_snow = now;
+                    let mut pt = POINT::default();
+                    let cursor = if GetCursorPos(&mut pt).is_ok() { Some(pt) } else { None };
+                    let snow_settings = app.settings.snow.clone();
+                    app.snow.step(&snow_settings, dt, cursor);
+                    app.render_snow();
+                    next_snow += snow_interval;
+                    if next_snow <= now || next_snow > now + snow_interval {
+                        next_snow = now + snow_interval;
+                    }
+                }
+            } else {
+                last_snow = now;
+                next_snow = now;
+            }
+            let animating = lights_animating || snowing;
             app.dirty = false;
 
             // sleep until the next frame, housekeeping tick, or any message
             let mut wake = next_house;
-            if animating && next_frame < wake {
-                wake = next_frame;
+            if lights_animating && next_lights < wake {
+                wake = next_lights;
+            }
+            if snowing && next_snow < wake {
+                wake = next_snow;
             }
             // watch for the cursor approaching the string a few times a second
             if showing && (app.settings.physics || app.settings.fade_near_cursor) && !animating {

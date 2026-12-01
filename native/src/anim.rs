@@ -1,6 +1,6 @@
 //! Pure animation maths, shared by the overlay and the settings preview.
 
-use crate::config::{Pattern, Settings};
+use crate::config::{Pattern, Settings, Twinkle};
 use std::f32::consts::TAU;
 
 pub fn hash(a: u32, b: u32) -> f32 {
@@ -134,4 +134,35 @@ pub fn color(s: &Settings, palette: &[[u8; 3]], t: f32, i: u32, q: &Quirks) -> [
     // hold each colour, then glide to the next
     let m = smooth((f - 0.55) / 0.45);
     [a[0] + (b[0] - a[0]) * m, a[1] + (b[1] - a[1]) * m, a[2] + (b[2] - a[2]) * m]
+}
+
+/// Random twinkle layered over the pattern: a multiplier around 1.0 (dips below
+/// for a dimming twinkle, rises above for a sparkle).
+pub fn twinkle(tw: &Twinkle, t: f32, i: u32, q: &Quirks) -> f32 {
+    if !tw.enabled {
+        return 1.0;
+    }
+    let d = tw.duration.max(0.1);
+    // every bulb gets its own slot grid so twinkles never line up
+    let x = t / d + q.p3 * 7.3;
+    let slot = x.floor();
+    let fr = x - slot;
+    let key = slot as i64 as u32;
+    let chance = (tw.rate / 60.0 * d).min(0.95);
+    let mut m = 1.0;
+    if hash(i.wrapping_add(0x5EED), key) < chance {
+        let b = (fr * std::f32::consts::PI).sin();
+        let b = b * b;
+        m = if hash(i.wrapping_add(0xF1A5), key) < tw.sparkle { 1.0 + 0.45 * b } else { 1.0 - tw.depth * b };
+    }
+    if tw.shimmer > 0.0 {
+        let n = 0.5 + 0.5 * (0.6 * (t * 9.0 * q.f1 + q.p1).sin() + 0.4 * (t * 15.3 * q.f2 + q.p2).sin());
+        m *= 1.0 - tw.shimmer * 0.35 * n;
+    }
+    m
+}
+
+/// Final brightness of a bulb: pattern x twinkle. Can go a little above 1 during a sparkle.
+pub fn level(s: &Settings, t: f32, i: u32, q: &Quirks) -> f32 {
+    (intensity(s.pattern, s.speed, t, i, q) * twinkle(&s.twinkle, t, i, q)).clamp(0.0, 1.45)
 }

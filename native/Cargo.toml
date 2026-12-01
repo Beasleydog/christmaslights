@@ -38,6 +38,7 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
+    "Win32_UI_Accessibility",
     "Win32_Security",
     "Win32_System_Com_StructuredStorage",
 ]
@@ -51,3 +52,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Optimized but quick to rebuild, for trying changes out (`cargo build --profile dev-fast`).
+# Same opt level as release so performance numbers are comparable; no LTO, parallel codegen,
+# incremental. Ship with --release.
+[profile.dev-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

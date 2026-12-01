@@ -7,6 +7,8 @@ mod overlay;
 mod physics;
 mod platform;
 mod settings_ui;
+mod snow;
+mod flakes;
 mod install;
 mod sprites;
 mod updater;

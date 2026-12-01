@@ -189,6 +189,8 @@ pub struct Settings {
     pub smooth: bool,
     pub start_with_windows: bool,
     pub auto_update: bool,
+    pub twinkle: Twinkle,
+    pub snow: Snow,
 }
 
 impl Default for Settings {
@@ -216,6 +218,8 @@ impl Default for Settings {
             smooth: false,
             start_with_windows: false,
             auto_update: true,
+            twinkle: Twinkle::default(),
+            snow: Snow::default(),
         }
     }
 }
@@ -229,11 +233,264 @@ impl Settings {
         self.sag = self.sag.clamp(0.0, 120.0);
         self.swag_width = self.swag_width.clamp(80.0, 900.0);
         self.custom_colors.truncate(8);
+        self.twinkle = self.twinkle.sanitized();
+        self.snow = self.snow.sanitized();
         self
     }
-    /// True when nothing on screen changes over time, so we can draw once and sleep.
+    /// True when the lights don't change over time, so they can be drawn once and left alone.
     pub fn is_static(&self) -> bool {
-        self.pattern == Pattern::Steady && !self.color_flow
+        self.pattern == Pattern::Steady && !self.color_flow && !self.twinkle.active()
+    }
+    /// Fast-moving shows that need the full frame rate; everything else is drawn at a
+    /// lower rate (and only when something visibly changed) to keep the overlay light.
+    pub fn needs_full_rate(&self) -> bool {
+        matches!(self.pattern, Pattern::Chase | Pattern::Wave | Pattern::Sparkle | Pattern::Blink)
+            || self.speed > 1.6
+            || (self.twinkle.active() && self.twinkle.duration < 0.4)
+    }
+    /// Whether the overlay process has anything to show at all.
+    pub fn anything_on(&self) -> bool {
+        self.enabled || self.snow.enabled
+    }
+}
+
+// ---- twinkle ------------------------------------------------------------------------
+
+/// Random twinkling layered on top of whatever pattern is playing: now and then a
+/// bulb briefly dips (or flashes), like a real string with a loose filament.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Twinkle {
+    pub enabled: bool,
+    /// Average twinkles per bulb per minute.
+    pub rate: f32,
+    /// Seconds a single twinkle lasts.
+    pub duration: f32,
+    /// How far a twinkle dims the bulb (0..1).
+    pub depth: f32,
+    /// Constant subtle flicker on every bulb (0..1).
+    pub shimmer: f32,
+    /// Share of twinkles that flash brighter instead of dimming (0..1).
+    pub sparkle: f32,
+}
+
+impl Default for Twinkle {
+    fn default() -> Self {
+        Twinkle { enabled: true, rate: 4.0, duration: 0.9, depth: 0.65, shimmer: 0.10, sparkle: 0.15 }
+    }
+}
+
+impl Twinkle {
+    fn sanitized(mut self) -> Self {
+        self.rate = self.rate.clamp(0.2, 60.0);
+        self.duration = self.duration.clamp(0.1, 4.0);
+        self.depth = self.depth.clamp(0.0, 1.0);
+        self.shimmer = self.shimmer.clamp(0.0, 1.0);
+        self.sparkle = self.sparkle.clamp(0.0, 1.0);
+        self
+    }
+    pub fn active(&self) -> bool {
+        self.enabled && (self.depth > 0.0 || self.shimmer > 0.0 || self.sparkle > 0.0)
+    }
+}
+
+// ---- snow ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum SnowTint {
+    White,
+    Ice,
+    Silver,
+    Gold,
+    Custom,
+}
+
+impl SnowTint {
+    pub const ALL: [SnowTint; 5] = [SnowTint::White, SnowTint::Ice, SnowTint::Silver, SnowTint::Gold, SnowTint::Custom];
+    pub fn label(self) -> &'static str {
+        match self {
+            SnowTint::White => "White",
+            SnowTint::Ice => "Ice blue",
+            SnowTint::Silver => "Silver",
+            SnowTint::Gold => "Gold",
+            SnowTint::Custom => "Custom",
+        }
+    }
+    pub fn rgb8(self, custom: [u8; 3]) -> [u8; 3] {
+        match self {
+            SnowTint::White => [255, 255, 255],
+            SnowTint::Ice => [210, 234, 255],
+            SnowTint::Silver => [218, 222, 230],
+            SnowTint::Gold => [255, 230, 170],
+            SnowTint::Custom => custom,
+        }
+    }
+    pub fn rgb(self, custom: [u8; 3]) -> [f32; 3] {
+        let c = self.rgb8(custom);
+        [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snow {
+    pub enabled: bool,
+    // -- the fall
+    /// Flakes on screen per megapixel.
+    pub amount: f32,
+    /// Size multiplier.
+    pub size: f32,
+    /// Fall speed multiplier.
+    pub speed: f32,
+    /// Steady wind, -1 (blowing left) .. 1 (blowing right).
+    pub wind: f32,
+    /// How much the wind gusts and swirls (0..1).
+    pub gusts: f32,
+    /// Side-to-side drift of each flake (0..1).
+    pub sway: f32,
+    /// Share of flakes drawn as six-sided crystals instead of soft dots (0..1).
+    pub crystals: f32,
+    /// How big crystals are compared to dots.
+    pub crystal_size: f32,
+    /// How many different crystal designs to use (1..24).
+    pub variety: u32,
+    /// Crystals tumble as they fall.
+    pub spin: bool,
+    /// Crystals catch the light now and then.
+    pub glint: bool,
+    /// Near flakes bigger and faster, far ones small and faint (0..1).
+    pub depth: f32,
+    pub opacity: f32,
+    pub tint: SnowTint,
+    pub custom_tint: [u8; 3],
+    // -- accumulation
+    /// Snow piles up along the bottom of the screen.
+    pub pile: bool,
+    /// Tallest the pile may get, in DIPs.
+    pub pile_depth: f32,
+    /// How quickly it builds up (multiplier).
+    pub pile_rate: f32,
+    /// How quickly the pile melts away (0 = never).
+    pub melt: f32,
+    /// Keep taskbar buttons, search, tray icons and clock clear.
+    pub cutouts: bool,
+    /// Flakes may come to rest on the top edges of windows for a moment.
+    pub settle_on_windows: bool,
+    /// Seconds a flake rests on a window before melting.
+    pub settle_time: f32,
+    // -- interaction
+    /// The cursor pushes flakes aside.
+    pub cursor_push: bool,
+    /// The cursor sweeps through the pile.
+    pub cursor_sweep: bool,
+}
+
+impl Default for Snow {
+    fn default() -> Self {
+        let mut s = Snow {
+            enabled: false,
+            amount: 0.0,
+            size: 1.0,
+            speed: 1.0,
+            wind: 0.0,
+            gusts: 0.0,
+            sway: 0.0,
+            crystals: 0.0,
+            crystal_size: 1.0,
+            variety: 12,
+            spin: true,
+            glint: true,
+            depth: 0.0,
+            opacity: 1.0,
+            tint: SnowTint::White,
+            custom_tint: [220, 235, 255],
+            pile: true,
+            pile_depth: 24.0,
+            pile_rate: 1.0,
+            melt: 0.4,
+            cutouts: true,
+            settle_on_windows: false,
+            settle_time: 6.0,
+            cursor_push: true,
+            cursor_sweep: true,
+        };
+        SNOW_PRESETS[1].apply(&mut s);
+        s
+    }
+}
+
+impl Snow {
+    fn sanitized(mut self) -> Self {
+        self.amount = self.amount.clamp(2.0, 600.0);
+        self.size = self.size.clamp(0.3, 3.0);
+        self.speed = self.speed.clamp(0.1, 4.0);
+        self.wind = self.wind.clamp(-1.0, 1.0);
+        self.gusts = self.gusts.clamp(0.0, 1.0);
+        self.sway = self.sway.clamp(0.0, 1.0);
+        self.crystals = self.crystals.clamp(0.0, 1.0);
+        self.crystal_size = self.crystal_size.clamp(0.5, 3.0);
+        self.variety = self.variety.clamp(1, 24);
+        self.depth = self.depth.clamp(0.0, 1.0);
+        self.opacity = self.opacity.clamp(0.1, 1.0);
+        self.pile_depth = self.pile_depth.clamp(4.0, 160.0);
+        self.pile_rate = self.pile_rate.clamp(0.1, 10.0);
+        self.melt = self.melt.clamp(0.0, 4.0);
+        self.settle_time = self.settle_time.clamp(1.0, 60.0);
+        self
+    }
+}
+
+/// Ready-made snowfalls. Each only sets the "how it falls" knobs; build-up and
+/// interaction settings stay as the user left them.
+pub struct SnowPreset {
+    pub name: &'static str,
+    pub blurb: &'static str,
+    pub amount: f32,
+    pub size: f32,
+    pub speed: f32,
+    pub wind: f32,
+    pub gusts: f32,
+    pub sway: f32,
+    pub crystals: f32,
+    pub crystal_size: f32,
+    pub depth: f32,
+    pub opacity: f32,
+}
+
+pub const SNOW_PRESETS: [SnowPreset; 6] = [
+    SnowPreset { name: "Flurries", blurb: "A few lazy flakes", amount: 16.0, size: 0.9, speed: 0.7, wind: 0.1, gusts: 0.3, sway: 0.7, crystals: 0.2, crystal_size: 1.0, depth: 0.6, opacity: 0.85 },
+    SnowPreset { name: "Gentle", blurb: "Soft and steady", amount: 60.0, size: 1.0, speed: 1.0, wind: 0.15, gusts: 0.35, sway: 0.5, crystals: 0.25, crystal_size: 1.0, depth: 0.6, opacity: 0.9 },
+    SnowPreset { name: "Snow day", blurb: "Properly coming down", amount: 150.0, size: 1.1, speed: 1.2, wind: 0.2, gusts: 0.4, sway: 0.4, crystals: 0.2, crystal_size: 1.0, depth: 0.7, opacity: 0.9 },
+    SnowPreset { name: "Blizzard", blurb: "Sideways and relentless", amount: 420.0, size: 0.8, speed: 2.4, wind: 0.85, gusts: 0.9, sway: 0.2, crystals: 0.05, crystal_size: 0.9, depth: 0.9, opacity: 0.8 },
+    SnowPreset { name: "Storybook", blurb: "Big, slow, perfect crystals", amount: 24.0, size: 1.3, speed: 0.55, wind: 0.0, gusts: 0.15, sway: 0.6, crystals: 0.9, crystal_size: 1.7, depth: 0.5, opacity: 0.95 },
+    SnowPreset { name: "Stardust", blurb: "Fine glittering powder", amount: 240.0, size: 0.5, speed: 0.6, wind: -0.1, gusts: 0.5, sway: 0.8, crystals: 0.0, crystal_size: 1.0, depth: 1.0, opacity: 0.75 },
+];
+
+impl SnowPreset {
+    pub fn apply(&self, s: &mut Snow) {
+        s.amount = self.amount;
+        s.size = self.size;
+        s.speed = self.speed;
+        s.wind = self.wind;
+        s.gusts = self.gusts;
+        s.sway = self.sway;
+        s.crystals = self.crystals;
+        s.crystal_size = self.crystal_size;
+        s.depth = self.depth;
+        s.opacity = self.opacity;
+    }
+    pub fn matches(&self, s: &Snow) -> bool {
+        let eq = |a: f32, b: f32| (a - b).abs() < 0.005;
+        eq(s.amount, self.amount)
+            && eq(s.size, self.size)
+            && eq(s.speed, self.speed)
+            && eq(s.wind, self.wind)
+            && eq(s.gusts, self.gusts)
+            && eq(s.sway, self.sway)
+            && eq(s.crystals, self.crystals)
+            && eq(s.crystal_size, self.crystal_size)
+            && eq(s.depth, self.depth)
+            && eq(s.opacity, self.opacity)
     }
 }
 
