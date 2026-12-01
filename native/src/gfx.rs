@@ -122,6 +122,7 @@ impl Gpu {
             body: self.upload(&s.body)?,
             core: self.upload(&s.core)?,
             top: self.upload(&s.top)?,
+            star: self.upload(&s.star)?,
         })
     }
 
@@ -232,6 +233,8 @@ pub struct GpuSprites {
     pub core: GpuImg,
     /// shading + socket, pre-composited
     pub top: GpuImg,
+    /// sparkle glint
+    pub star: GpuImg,
 }
 
 pub struct Surface {
@@ -286,6 +289,9 @@ impl SpriteList {
         self.dst.clear();
         self.col.clear();
         self.xf.clear();
+    }
+    pub fn is_empty(&self) -> bool {
+        self.dst.is_empty()
     }
     pub fn len(&self) -> usize {
         self.dst.len()

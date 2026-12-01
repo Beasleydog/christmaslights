@@ -57,7 +57,7 @@ struct Preset {
 }
 
 const PRESETS: [Preset; 8] = [
-    Preset { name: "Cozy Classic", blurb: "Old-fashioned bulbs, soft twinkle", palette: PaletteId::Classic, pattern: Pattern::Twinkle, style: BulbStyle::Classic, size: 1.0, spacing: 44.0, sag: 26.0, swag: 260.0, wire: WireColor::Green, glow: 1.0, speed: 1.0, flow: false, shuffle: false },
+    Preset { name: "Cozy Classic", blurb: "Old-fashioned bulbs, slowly changing colors", palette: PaletteId::Classic, pattern: Pattern::ColorShift, style: BulbStyle::Classic, size: 1.0, spacing: 44.0, sag: 26.0, swag: 260.0, wire: WireColor::Green, glow: 1.0, speed: 1.0, flow: false, shuffle: false },
     Preset { name: "Warm Glow", blurb: "Tiny warm-white lights that breathe", palette: PaletteId::WarmWhite, pattern: Pattern::Breathe, style: BulbStyle::Mini, size: 0.9, spacing: 26.0, sag: 18.0, swag: 220.0, wire: WireColor::Black, glow: 1.2, speed: 0.6, flow: false, shuffle: false },
     Preset { name: "Candy Cane", blurb: "Red and white, chasing along", palette: PaletteId::CandyCane, pattern: Pattern::Chase, style: BulbStyle::Globe, size: 0.9, spacing: 38.0, sag: 22.0, swag: 240.0, wire: WireColor::White, glow: 1.0, speed: 0.8, flow: false, shuffle: false },
     Preset { name: "Winter Frost", blurb: "Icy blues with a little sparkle", palette: PaletteId::Frost, pattern: Pattern::Sparkle, style: BulbStyle::Mini, size: 1.0, spacing: 30.0, sag: 20.0, swag: 200.0, wire: WireColor::White, glow: 1.1, speed: 1.0, flow: false, shuffle: true },
@@ -186,6 +186,7 @@ struct SettingsApp {
     designs: Vec<Vec<Seg>>,
     page: Page,
     twinkle_advanced: bool,
+    sparkles_advanced: bool,
     snow_advanced: bool,
     titlebar_done: bool,
 }
@@ -270,6 +271,7 @@ impl SettingsApp {
             designs: (0..24).map(|i| flakes::crystal(i * 31 + 7)).collect(),
             page: Page::Lights,
             twinkle_advanced: false,
+            sparkles_advanced: false,
             snow_advanced: false,
             titlebar_done: false,
         }
@@ -474,7 +476,7 @@ impl SettingsApp {
         card(ui, |ui| {
             field_label(ui, "Pattern");
             let opts: Vec<(Pattern, &str)> = Pattern::ALL.iter().map(|p| (*p, p.label())).collect();
-            let cols = if ui.available_width() > 560.0 { 8 } else { 4 };
+            let cols = if ui.available_width() > 640.0 { 9 } else { 5 };
             chip_grid(ui, &mut self.s.pattern, &opts, cols);
             ui.add_space(2.0);
             slider(ui, "Speed", &mut self.s.speed, 0.1..=4.0, false, |v| format!("{:.1}x", v));
@@ -490,7 +492,7 @@ impl SettingsApp {
                         hint(ui, "Short is a quick flicker, long is a slow fade out and back");
                         slider(ui, "Dim to", &mut tw.depth, 0.0..=1.0, false, |v| format!("{:.0}%", (1.0 - v) * 100.0));
                         hint(ui, "How dark a bulb gets at the bottom of a twinkle");
-                        slider(ui, "Sparkles", &mut tw.sparkle, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+                        slider(ui, "Flashes", &mut tw.sparkle, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
                         hint(ui, "Share of twinkles that flash brighter instead of dimming");
                         slider(ui, "Shimmer", &mut tw.shimmer, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
                         hint(ui, "A constant, faint candle-like flicker on every bulb");
@@ -509,6 +511,42 @@ impl SettingsApp {
                                     tw.depth = depth;
                                     tw.sparkle = spark;
                                     tw.shimmer = shim;
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+            divider(ui);
+            setting_row(ui, "Sparkles", "Little stars glint on the glass and in the air around the bulbs", &mut self.s.sparkles.enabled);
+            if self.s.sparkles.enabled {
+                if advanced_toggle(ui, "Sparkle settings", &mut self.sparkles_advanced) {
+                    let sp = &mut self.s.sparkles;
+                    sub_panel(ui, |ui| {
+                        slider(ui, "How often", &mut sp.rate, 0.5..=60.0, true, |v| format!("{:.1} / min", v));
+                        hint(ui, "Average sparkles per bulb, per minute");
+                        slider(ui, "Size", &mut sp.size, 0.4..=2.5, false, |v| format!("{:.0}%", v * 100.0));
+                        slider(ui, "Length", &mut sp.duration, 0.2..=2.5, true, |v| format!("{:.2} s", v));
+                        hint(ui, "How long each sparkle stays lit");
+                        slider(ui, "Around the bulb", &mut sp.spread, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+                        hint(ui, "0% only on the glass, 100% mostly in the air around it");
+                        slider(ui, "Bulb color", &mut sp.tint, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+                        hint(ui, "How much of the bulb's color they pick up (0% is pure white)");
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Quick picks").size(12.5).color(MUTED));
+                            for (name, rate, size, dur, spread, tint) in [
+                                ("Subtle", 2.0, 0.8, 0.6, 0.3, 0.2),
+                                ("Classic", 4.0, 1.0, 0.7, 0.45, 0.3),
+                                ("Frosty", 10.0, 0.8, 0.5, 0.8, 0.0),
+                                ("Dazzling", 20.0, 1.3, 0.6, 0.5, 0.4),
+                            ] {
+                                if small_button(ui, name) {
+                                    sp.rate = rate;
+                                    sp.size = size;
+                                    sp.duration = dur;
+                                    sp.spread = spread;
+                                    sp.tint = tint;
                                 }
                             }
                         });
@@ -695,6 +733,11 @@ impl SettingsApp {
                     ui.color_edit_button_srgb(&mut sn.custom_tint);
                 }
             });
+            ui.add_space(2.0);
+            setting_row(ui, "Show on light backgrounds", "A soft shadow around each flake so snow stays visible over white pages", &mut sn.edge);
+            if sn.edge {
+                slider(ui, "Shadow strength", &mut sn.edge_strength, 0.1..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+            }
         });
 
         section(ui, "Wind", "");

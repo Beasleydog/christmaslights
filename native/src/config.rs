@@ -20,6 +20,7 @@ pub enum BulbStyle {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Pattern {
     Steady,
+    ColorShift,
     Twinkle,
     Sparkle,
     Chase,
@@ -30,8 +31,9 @@ pub enum Pattern {
 }
 
 impl Pattern {
-    pub const ALL: [Pattern; 8] = [
+    pub const ALL: [Pattern; 9] = [
         Pattern::Steady,
+        Pattern::ColorShift,
         Pattern::Twinkle,
         Pattern::Sparkle,
         Pattern::Chase,
@@ -43,6 +45,7 @@ impl Pattern {
     pub fn label(self) -> &'static str {
         match self {
             Pattern::Steady => "Steady",
+            Pattern::ColorShift => "Color shift",
             Pattern::Twinkle => "Twinkle",
             Pattern::Sparkle => "Sparkle",
             Pattern::Chase => "Chase",
@@ -190,6 +193,7 @@ pub struct Settings {
     pub start_with_windows: bool,
     pub auto_update: bool,
     pub twinkle: Twinkle,
+    pub sparkles: Sparkles,
     pub snow: Snow,
 }
 
@@ -206,7 +210,7 @@ impl Default for Settings {
             bulb_size: 1.0,
             spacing: 44.0,
             brightness: 1.0,
-            pattern: Pattern::Twinkle,
+            pattern: Pattern::ColorShift,
             speed: 1.0,
             color_flow: false,
             sag: 26.0,
@@ -219,6 +223,7 @@ impl Default for Settings {
             start_with_windows: false,
             auto_update: true,
             twinkle: Twinkle::default(),
+            sparkles: Sparkles::default(),
             snow: Snow::default(),
         }
     }
@@ -234,12 +239,13 @@ impl Settings {
         self.swag_width = self.swag_width.clamp(80.0, 900.0);
         self.custom_colors.truncate(8);
         self.twinkle = self.twinkle.sanitized();
+        self.sparkles = self.sparkles.sanitized();
         self.snow = self.snow.sanitized();
         self
     }
     /// True when the lights don't change over time, so they can be drawn once and left alone.
     pub fn is_static(&self) -> bool {
-        self.pattern == Pattern::Steady && !self.color_flow && !self.twinkle.active()
+        self.pattern == Pattern::Steady && !self.color_flow && !self.twinkle.active() && !self.sparkles.enabled
     }
     /// Fast-moving shows that need the full frame rate; everything else is drawn at a
     /// lower rate (and only when something visibly changed) to keep the overlay light.
@@ -247,6 +253,7 @@ impl Settings {
         matches!(self.pattern, Pattern::Chase | Pattern::Wave | Pattern::Sparkle | Pattern::Blink)
             || self.speed > 1.6
             || (self.twinkle.active() && self.twinkle.duration < 0.4)
+            || self.sparkles.enabled
     }
     /// Whether the overlay process has anything to show at all.
     pub fn anything_on(&self) -> bool {
@@ -291,6 +298,42 @@ impl Twinkle {
     }
     pub fn active(&self) -> bool {
         self.enabled && (self.depth > 0.0 || self.shimmer > 0.0 || self.sparkle > 0.0)
+    }
+}
+
+// ---- sparkles ----------------------------------------------------------------------
+
+/// Little star glints that pop on the glass and in the air around the bulbs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sparkles {
+    pub enabled: bool,
+    /// Average sparkles per bulb per minute.
+    pub rate: f32,
+    /// Size multiplier.
+    pub size: f32,
+    /// 0 = only on the glass, 1 = mostly in the air around the bulb.
+    pub spread: f32,
+    /// How much of the bulb's colour they pick up (0 = pure white).
+    pub tint: f32,
+    /// Seconds one sparkle lasts.
+    pub duration: f32,
+}
+
+impl Default for Sparkles {
+    fn default() -> Self {
+        Sparkles { enabled: false, rate: 4.0, size: 1.0, spread: 0.45, tint: 0.3, duration: 0.7 }
+    }
+}
+
+impl Sparkles {
+    fn sanitized(mut self) -> Self {
+        self.rate = self.rate.clamp(0.5, 60.0);
+        self.size = self.size.clamp(0.4, 2.5);
+        self.spread = self.spread.clamp(0.0, 1.0);
+        self.tint = self.tint.clamp(0.0, 1.0);
+        self.duration = self.duration.clamp(0.2, 2.5);
+        self
     }
 }
 
@@ -383,6 +426,10 @@ pub struct Snow {
     pub cursor_push: bool,
     /// The cursor sweeps through the pile.
     pub cursor_sweep: bool,
+    /// Soft dark edge around each flake so snow shows on white backgrounds.
+    pub edge: bool,
+    /// How dark that edge is (0..1).
+    pub edge_strength: f32,
 }
 
 impl Default for Snow {
@@ -413,6 +460,8 @@ impl Default for Snow {
             settle_time: 6.0,
             cursor_push: true,
             cursor_sweep: true,
+            edge: true,
+            edge_strength: 0.6,
         };
         SNOW_PRESETS[1].apply(&mut s);
         s
@@ -432,6 +481,7 @@ impl Snow {
         self.variety = self.variety.clamp(1, 24);
         self.depth = self.depth.clamp(0.0, 1.0);
         self.opacity = self.opacity.clamp(0.1, 1.0);
+        self.edge_strength = self.edge_strength.clamp(0.1, 1.0);
         self.pile_depth = self.pile_depth.clamp(4.0, 160.0);
         self.pile_rate = self.pile_rate.clamp(0.1, 10.0);
         self.melt = self.melt.clamp(0.0, 4.0);

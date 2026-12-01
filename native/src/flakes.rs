@@ -170,6 +170,56 @@ pub fn rasterize(segs: &[Seg], rad: f32, tint: [f32; 3]) -> (Vec<u8>, u32) {
     (px, side)
 }
 
+/// Put a soft dark rim behind a sprite (premultiplied BGRA, square `side`) so it
+/// reads on white. On dark backgrounds the rim all but vanishes. The sprite's
+/// 2px padding leaves room for the 1px spread plus 1px blur.
+pub fn add_edge(px: &mut [u8], side: u32, strength: f32) {
+    let n = side as usize;
+    let a: Vec<f32> = (0..n * n).map(|i| px[i * 4 + 3] as f32 / 255.0).collect();
+    let at = |x: isize, y: isize| -> f32 {
+        if x < 0 || y < 0 || x >= n as isize || y >= n as isize { 0.0 } else { a[y as usize * n + x as usize] }
+    };
+    // spread by 1px, then soften with a 3x3 blur
+    let mut grow = vec![0f32; n * n];
+    for y in 0..n as isize {
+        for x in 0..n as isize {
+            let mut m = 0f32;
+            for (dx, dy, w) in [(0, 0, 1.0), (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 0.7), (-1, 1, 0.7), (1, -1, 0.7), (-1, -1, 0.7)] {
+                m = m.max(at(x + dx, y + dy) * w);
+            }
+            grow[y as usize * n + x as usize] = m;
+        }
+    }
+    let k = [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0f32]];
+    let (dr, dg, db) = (0.06f32, 0.08, 0.13); // deep blue-grey, reads as shade not a black line
+    for y in 0..n {
+        for x in 0..n {
+            let mut s = 0f32;
+            for j in 0..3 {
+                for i in 0..3 {
+                    let (xx, yy) = (x as isize + i as isize - 1, y as isize + j as isize - 1);
+                    if xx >= 0 && yy >= 0 && xx < n as isize && yy < n as isize {
+                        s += grow[yy as usize * n + xx as usize] * k[j][i];
+                    }
+                }
+            }
+            let sa = (s / 16.0 * strength * 1.5).min(0.9);
+            if sa <= 0.0 {
+                continue;
+            }
+            // flake over shadow (premultiplied): out = F + S * (1 - Fa)
+            let i = (y * n + x) * 4;
+            let fa = px[i + 3] as f32 / 255.0;
+            let keep = sa * (1.0 - fa);
+            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            px[i] = q(px[i] as f32 / 255.0 + db * keep);
+            px[i + 1] = q(px[i + 1] as f32 / 255.0 + dg * keep);
+            px[i + 2] = q(px[i + 2] as f32 / 255.0 + dr * keep);
+            px[i + 3] = q(fa + keep);
+        }
+    }
+}
+
 /// Soft round snow particle of radius `rad`.
 pub fn dot(rad: f32, tint: [f32; 3]) -> (Vec<u8>, u32) {
     let side = (rad * 2.0 + 4.0).ceil() as u32;

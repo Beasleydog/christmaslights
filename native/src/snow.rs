@@ -443,6 +443,9 @@ pub struct SnowLayer {
     crystal_imgs: HashMap<(u8, u8), GpuImg>,
     dot_imgs: HashMap<u8, GpuImg>,
     sprite_tint: [u8; 3],
+    sprite_edge: u8,
+    /// un-rimmed small dots for additive glints, keyed like `dot_imgs`
+    glint_imgs: HashMap<u8, GpuImg>,
     taskbar: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>,
     taskbar_want: Arc<AtomicBool>,
     taskbar_thread: bool,
@@ -464,6 +467,8 @@ impl SnowLayer {
             crystal_imgs: HashMap::new(),
             dot_imgs: HashMap::new(),
             sprite_tint: [0, 0, 0],
+            sprite_edge: 0,
+            glint_imgs: HashMap::new(),
             taskbar: Arc::new(Mutex::new(Vec::new())),
             taskbar_want: Arc::new(AtomicBool::new(false)),
             taskbar_thread: false,
@@ -803,11 +808,15 @@ impl SnowLayer {
 
     fn ensure_sprites(&mut self, gpu: &Gpu, s: &Snow) {
         let tint8 = s.tint.rgb8(s.custom_tint);
-        if tint8 != self.sprite_tint {
+        let edge = if s.edge { (s.edge_strength * 100.0).round() as u8 } else { 0 };
+        if tint8 != self.sprite_tint || edge != self.sprite_edge {
             self.crystal_imgs.clear();
             self.dot_imgs.clear();
+            self.glint_imgs.clear();
             self.sprite_tint = tint8;
+            self.sprite_edge = edge;
         }
+        let edge = edge as f32 / 100.0;
         let tint = s.tint.rgb(s.custom_tint);
         let mut need_c: Vec<(u8, u8)> = Vec::new();
         let mut need_d: Vec<u8> = Vec::new();
@@ -838,13 +847,25 @@ impl SnowLayer {
         for (d, b) in need_c {
             let rad = CRYSTAL_BUCKETS[b as usize];
             let segs = &self.designs[d as usize % self.designs.len()];
-            let (px, side) = flakes::rasterize(segs, rad, tint);
+            let (mut px, side) = flakes::rasterize(segs, rad, tint);
+            if edge > 0.0 {
+                flakes::add_edge(&mut px, side, edge);
+            }
             if let Ok(img) = upload_centered(gpu, px, side) {
                 self.crystal_imgs.insert((d, b), img);
             }
         }
         for b in need_d {
-            let (px, side) = flakes::dot(DOT_BUCKETS[b as usize], tint);
+            let (mut px, side) = flakes::dot(DOT_BUCKETS[b as usize], tint);
+            // glints are added light, so they keep plain copies without the dark rim
+            if b <= 1 {
+                if let Ok(img) = upload_centered(gpu, px.clone(), side) {
+                    self.glint_imgs.insert(b, img);
+                }
+            }
+            if edge > 0.0 {
+                flakes::add_edge(&mut px, side, edge);
+            }
             if let Ok(img) = upload_centered(gpu, px, side) {
                 self.dot_imgs.insert(b, img);
             }
@@ -895,7 +916,7 @@ impl SnowLayer {
                         let dst = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: 0.0, top: win.pile.cache_top, right: sz.width, bottom: win.pile.cache_top + sz.height };
                         dc.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
                     }
-                    if let Some(img) = self.dot_imgs.get(&0) {
+                    if let Some(img) = self.glint_imgs.get(&0) {
                         let step = 23usize;
                         let mut c = 0;
                         while c < win.pile.h.len() {
@@ -944,7 +965,7 @@ impl SnowLayer {
                     if s.glint && f.crystal.is_some() {
                         let g = (t * 0.8 + f.phase * 3.0).sin().max(0.0).powi(24);
                         if g > 0.05 {
-                            if let Some(dimg) = self.dot_imgs.get(&1) {
+                            if let Some(dimg) = self.glint_imgs.get(&1) {
                                 let kk = f.r * 0.5 / DOT_BUCKETS[1];
                                 lists.entry((2, 0, 0)).or_default().push(dimg.rect, white((g * a).min(1.0)), scale_m(kk, f.x, f.y));
                             }
@@ -959,8 +980,8 @@ impl SnowLayer {
                     let img = match key.0 {
                         0 => self.crystal_imgs.get(&(key.1, key.2)),
                         1 => self.dot_imgs.get(&key.2),
-                        2 => self.dot_imgs.get(&1),
-                        _ => self.dot_imgs.get(&0),
+                        2 => self.glint_imgs.get(&1),
+                        _ => self.glint_imgs.get(&0),
                     };
                     let Some(img) = img else { continue };
                     let list = &lists[&key];

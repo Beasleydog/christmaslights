@@ -234,6 +234,18 @@ fn foreground_is_fullscreen() -> bool {
     }
 }
 
+/// `a` then `b` (Direct2D row-vector convention).
+fn mat_mul(a: &Matrix3x2, b: &Matrix3x2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+    }
+}
+
 fn fade_radius(dpi: u32) -> f32 {
     120.0 * dpi as f32 / 96.0
 }
@@ -247,6 +259,10 @@ fn swag(t: f32) -> f32 {
 struct SpriteEntry {
     gpu: GpuSprites,
     reach: f32,
+    /// glass centre along +y and its mean radius, for placing sparkles
+    glass_c: f32,
+    glass_rx: f32,
+    glass_ry: f32,
 }
 
 pub struct App {
@@ -270,6 +286,8 @@ pub struct App {
     last_state: Vec<Vec<([f32; 3], f32)>>,
     /// reusable sprite lists for batched drawing (halos, bodies, cores, tops)
     lists: Vec<gfx::SpriteList>,
+    /// whether the last drawn frame had any sparkles (so they get cleared when they end)
+    glints_drawn: bool,
     snow: SnowLayer,
 }
 
@@ -288,7 +306,7 @@ impl App {
             let u = self.settings.bulb_size * dpi as f32 / 96.0;
             let set = sprites::build(self.settings.bulb_style, u, self.settings.wire_color.rgb());
             let gpu = self.gpu.as_ref()?.upload_set(&set).ok()?;
-            self.sprites.insert(dpi, SpriteEntry { gpu, reach: set.reach });
+            self.sprites.insert(dpi, SpriteEntry { gpu, reach: set.reach, glass_c: set.glass_c, glass_rx: set.glass_rx, glass_ry: set.glass_ry });
         }
         self.sprites.get(&dpi)
     }
@@ -661,7 +679,25 @@ impl App {
         // Skip the frame when nothing would visibly change: no bulb moved more than a
         // couple of percent in colour or brightness since it was last drawn, nothing is
         // swinging, and the cursor isn't punching a hole.
-        let moving = self.physics_awake() || (s.fade_near_cursor && (self.hole_drawn || self.cursor_near()));
+        // sparkles alive this frame, per strip: (bulb, glint)
+        let mut glints: Vec<Vec<(usize, anim::Glint)>> = Vec::with_capacity(self.strips.len());
+        let mut tmp = Vec::new();
+        for st in &self.strips {
+            let mut v = Vec::new();
+            if s.sparkles.enabled {
+                for (bi, b) in st.bulbs.iter().enumerate() {
+                    tmp.clear();
+                    anim::glints(&s.sparkles, t, b.idx, &mut tmp);
+                    v.extend(tmp.iter().map(|g| (bi, *g)));
+                }
+            }
+            glints.push(v);
+        }
+        let any_glint = glints.iter().any(|v| !v.is_empty());
+        let moving = self.physics_awake()
+            || (s.fade_near_cursor && (self.hole_drawn || self.cursor_near()))
+            || any_glint
+            || self.glints_drawn;
         if !self.dirty && !recached && !moving && !failed && self.last_state.len() == states.len() {
             let same = states.iter().zip(&self.last_state).all(|(a, b)| {
                 a.len() == b.len()
@@ -678,7 +714,7 @@ impl App {
         }
 
         let mut lists = std::mem::take(&mut self.lists);
-        lists.resize_with(4, Default::default);
+        lists.resize_with(5, Default::default);
         let gpu = self.gpu.as_ref().unwrap();
         let batched = gpu.can_batch();
         let dc = &gpu.dc;
@@ -739,6 +775,25 @@ impl App {
                     })
                     .collect();
                 let state = &states[si];
+                // world transform for each sparkle: scale + spin, placed in the bulb's frame
+                let entry = &self.sprites[&strip.dpi];
+                let ring = (entry.glass_rx + entry.glass_ry) * 0.5;
+                let glint_xf: Vec<(Matrix3x2, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F)> = glints[si]
+                    .iter()
+                    .map(|&(bi, g)| {
+                        let (lx, ly) = if g.around {
+                            (g.x * ring, entry.glass_c + g.y * ring)
+                        } else {
+                            (g.x * entry.glass_rx, entry.glass_c + g.y * entry.glass_ry)
+                        };
+                        let (sn, cs) = g.rot.sin_cos();
+                        let l = Matrix3x2 { M11: g.scale * cs, M12: g.scale * sn, M21: -g.scale * sn, M22: g.scale * cs, M31: lx, M32: ly };
+                        let c = state[bi].0;
+                        let tn = s.sparkles.tint;
+                        let mixc = |x: f32| (1.0 - tn) + tn * (x * 1.15 + 0.1).min(1.0);
+                        (mat_mul(&l, &mats[bi]), gfx::color(mixc(c[0]), mixc(c[1]), mixc(c[2]), (g.a * 0.95).min(1.0)))
+                    })
+                    .collect();
                 let lit = |x: f32| (x * 1.05 + 0.02).min(1.0);
                 let off = |x: f32| x * 0.26 + 0.035;
                 let core_of = |v: f32| (v * (0.70 + 0.30 * s.brightness.min(1.2))).min(1.0);
@@ -764,12 +819,20 @@ impl App {
                         }
                         lists[3].push(sp.top.rect, white(1.0), *m);
                     }
+                    for (m, col) in &glint_xf {
+                        lists[4].push(sp.star.rect, *col, *m);
+                    }
                     dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
                     failed |= gpu.draw_batch(&sp.glow.bmp, &lists[0]).is_err();
                     dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                     failed |= gpu.draw_batch(&sp.body.bmp, &lists[1]).is_err();
                     failed |= gpu.draw_batch(&sp.core.bmp, &lists[2]).is_err();
                     failed |= gpu.draw_batch(&sp.top.bmp, &lists[3]).is_err();
+                    if !lists[4].is_empty() {
+                        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+                        failed |= gpu.draw_batch(&sp.star.bmp, &lists[4]).is_err();
+                        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                    }
                 } else {
                     // halos (additive light)
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
@@ -799,6 +862,18 @@ impl App {
                         }
                         dc.DrawBitmap(&sp.top.bmp, Some(&sp.top.rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
                     }
+                    // sparkles (additive light)
+                    if !glint_xf.is_empty() {
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+                        for (m, col) in &glint_xf {
+                            dc.SetTransform(m);
+                            brush.SetColor(col);
+                            dc.FillOpacityMask(&sp.star.bmp, brush, Some(&sp.star.rect), None);
+                        }
+                        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    }
                 }
 
                 if hole {
@@ -815,6 +890,7 @@ impl App {
             dc.SetTarget(None);
         }
         self.hole_drawn = any_hole;
+        self.glints_drawn = any_glint;
         self.lists = lists;
         self.last_state = states;
         if failed {
@@ -1159,6 +1235,7 @@ pub fn run() {
             hole_drawn: false,
             last_state: Vec::new(),
             lists: Vec::new(),
+            glints_drawn: false,
             snow: SnowLayer::new(),
         };
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);

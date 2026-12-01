@@ -63,6 +63,12 @@ pub struct SpriteSet {
     pub reach: f32,
     /// Half-width of the glow, used for strip sizing.
     pub glow_radius: f32,
+    /// Four-point star glint centred on (0,0), white alpha mask (additive).
+    pub star: Img,
+    /// Centre (along +y) and half extents of the glass, for placing sparkles.
+    pub glass_c: f32,
+    pub glass_rx: f32,
+    pub glass_ry: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -307,7 +313,38 @@ pub fn build(style: BulbStyle, u: f32, wire: [f32; 3]) -> SpriteSet {
         [a, a, a, a]
     });
 
+    // ---- sparkle star -------------------------------------------------------
+    let sr = match style {
+        BulbStyle::Mini => 12.0 * u,
+        _ => 15.0 * u,
+    };
+    let mut star = Img::new(-sr, -sr, sr, sr);
+    let thick = (0.06 * sr).max(0.9);
+    star.each(|x, y| {
+        let r = (x * x + y * y).sqrt() / sr;
+        if r >= 1.0 {
+            return [0.0; 4];
+        }
+        // a ray along `a`, thinning toward its tip; `len` is its share of the radius
+        let ray = |a: f32, b: f32, len: f32| {
+            let t = (a.abs() / (sr * len)).min(1.0);
+            let w = thick * (1.0 - t).max(0.12);
+            (-(b / w).powi(2)).exp() * (1.0 - t).powi(2)
+        };
+        let cross = ray(x, y, 1.0).max(ray(y, x, 1.0));
+        let (d1, d2) = ((x + y) * 0.7071, (x - y) * 0.7071);
+        let diag = ray(d1, d2, 0.45).max(ray(d2, d1, 0.45));
+        let core = (-(r / 0.13).powi(2)).exp();
+        let bloom = 0.45 * (-(r / 0.32).powi(2)).exp();
+        let a = ((core + 1.2 * cross + 0.6 * diag + bloom).min(1.0)) * (1.0 - r * r);
+        [a, a, a, a]
+    });
+
     SpriteSet {
+        star,
+        glass_c: (s.y0 + s.yt) * 0.5,
+        glass_rx: s.r,
+        glass_ry: (s.yt - s.y0) * 0.5,
         reach: (s.yc + gr * 0.75).max(s.yt + 2.0 * u),
         glow_radius: gr,
         glow,

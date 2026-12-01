@@ -1,6 +1,6 @@
 //! Pure animation maths, shared by the overlay and the settings preview.
 
-use crate::config::{Pattern, Settings, Twinkle};
+use crate::config::{Pattern, Settings, Sparkles, Twinkle};
 use std::f32::consts::TAU;
 
 pub fn hash(a: u32, b: u32) -> f32 {
@@ -54,7 +54,7 @@ pub fn intensity(pattern: Pattern, speed: f32, t: f32, i: u32, q: &Quirks) -> f3
     let s = speed;
     let fi = i as f32;
     let v = match pattern {
-        Pattern::Steady => 1.0,
+        Pattern::Steady | Pattern::ColorShift => 1.0,
         Pattern::Twinkle => {
             let base = 0.80
                 + 0.20 * (0.6 * (t * s * q.f1 + q.p1).sin() + 0.4 * (t * s * q.f2 * 1.7 + q.p2).sin());
@@ -123,7 +123,7 @@ pub fn color(s: &Settings, palette: &[[u8; 3]], t: f32, i: u32, q: &Quirks) -> [
         i as usize % n
     };
     let to_f = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
-    if !s.color_flow || n == 1 {
+    if !(s.color_flow || s.pattern == Pattern::ColorShift) || n == 1 {
         return to_f(palette[base_slot]);
     }
     let pos = base_slot as f32 + t * s.speed * 0.30;
@@ -165,4 +165,52 @@ pub fn twinkle(tw: &Twinkle, t: f32, i: u32, q: &Quirks) -> f32 {
 /// Final brightness of a bulb: pattern x twinkle. Can go a little above 1 during a sparkle.
 pub fn level(s: &Settings, t: f32, i: u32, q: &Quirks) -> f32 {
     (intensity(s.pattern, s.speed, t, i, q) * twinkle(&s.twinkle, t, i, q)).clamp(0.0, 1.45)
+}
+
+/// One live sparkle. Position is in glass units: (0,0) is the middle of the glass,
+/// +-1 its edges; `around` ones sit outside it, `dist` glass-radii from the middle.
+#[derive(Clone, Copy)]
+pub struct Glint {
+    pub x: f32,
+    pub y: f32,
+    pub around: bool,
+    pub a: f32,
+    pub scale: f32,
+    pub rot: f32,
+}
+
+/// The sparkles on bulb `i` at time `t`. Stateless: each bulb has two independent
+/// channels whose time is cut into slots; a hash decides whether a slot sparkles.
+pub fn glints(sp: &Sparkles, t: f32, i: u32, out: &mut Vec<Glint>) {
+    if !sp.enabled {
+        return;
+    }
+    let life = sp.duration;
+    let p = (sp.rate / 60.0 * life * 0.5).min(1.0);
+    for ch in 0..2u32 {
+        let seed = i.wrapping_mul(2).wrapping_add(ch).wrapping_add(0x51A7);
+        let x = t / life + hash(seed, 77) * 10.0;
+        let slot = x.floor() as i64 as u32;
+        let fr = x - x.floor();
+        if hash(seed, slot.wrapping_mul(3).wrapping_add(1)) >= p {
+            continue;
+        }
+        let h = |k: u32| hash(seed ^ slot.wrapping_mul(0x9E37_79B9), k);
+        // pops in fast, fades slowly, with a little flicker on the way out
+        let env = (fr * 9.0).min(1.0) * (1.0 - fr).powf(1.4) * (0.85 + 0.15 * (fr * 40.0 + h(6) * 6.0).sin());
+        if env <= 0.01 {
+            continue;
+        }
+        let around = h(1) < sp.spread;
+        let (gx, gy) = if around {
+            let ang = h(2) * std::f32::consts::TAU;
+            let d = 1.3 + h(3) * 1.5;
+            (ang.cos() * d, ang.sin() * d)
+        } else {
+            ((h(2) - 0.5) * 1.2, (h(3) - 0.5) * 1.3)
+        };
+        let scale = sp.size * (0.6 + 0.5 * h(4)) * (0.7 + 0.3 * env) * if around { 0.8 } else { 1.0 };
+        let rot = (h(5) - 0.5) * 0.7 + fr * 0.6;
+        out.push(Glint { x: gx, y: gy, around, a: env, scale, rot });
+    }
 }
