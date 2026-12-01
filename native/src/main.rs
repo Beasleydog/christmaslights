@@ -11,6 +11,7 @@ mod sprites;
 mod updater;
 
 fn main() {
+    let _ = platform::exe_path(); // remember where we live before any update renames us
     if std::env::args().any(|a| a == "--settings") {
         settings_ui::run();
     } else {

@@ -44,7 +44,8 @@ fn download(url: &str, to: &Path) -> bool {
 /// Remove the previous exe left behind by an update (it may still be locked
 /// for a moment while the old process exits).
 pub fn cleanup_old() {
-    if let Ok(exe) = std::env::current_exe() {
+    {
+        let exe = crate::platform::exe_path();
         let old = exe.with_extension("exe.old");
         if old.exists() {
             std::thread::spawn(move || {
@@ -108,7 +109,7 @@ fn check_and_apply(controller: isize) -> Option<String> {
     }
 
     // swap ourselves out
-    let exe = std::env::current_exe().ok()?;
+    let exe = crate::platform::exe_path();
     let old = exe.with_extension("exe.old");
     let _ = std::fs::remove_file(&old);
     std::fs::rename(&exe, &old).ok()?;

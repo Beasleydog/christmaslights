@@ -68,10 +68,16 @@ pub fn focus_settings_window() -> bool {
     }
 }
 
+static EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Our exe path, captured at startup. (After the updater renames the running
+/// file to *.old, `current_exe()` would point at the old copy instead.)
+pub fn exe_path() -> std::path::PathBuf {
+    EXE.get_or_init(|| std::env::current_exe().unwrap_or_default()).clone()
+}
+
 pub fn spawn_self(args: &[&str]) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).args(args).spawn();
-    }
+    let _ = std::process::Command::new(exe_path()).args(args).spawn();
 }
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -84,7 +90,8 @@ pub fn set_autostart(on: bool) {
             return;
         }
         if on {
-            if let Ok(exe) = std::env::current_exe() {
+            {
+                let exe = exe_path();
                 let cmd = format!("\"{}\"", exe.display());
                 let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
