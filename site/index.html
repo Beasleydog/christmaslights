@@ -573,6 +573,7 @@
   const rotZ = (p, a, o) => { const c = Math.cos(a), s = Math.sin(a), x = p[0] - o[0], y = p[1] - o[1]; return [o[0] + x * c - y * s, o[1] + x * s + y * c, p[2]]; };
   const rotY = (p, a, o) => { const c = Math.cos(a), s = Math.sin(a), x = p[0] - o[0], z = p[2] - o[2]; return [o[0] + x * c + z * s, p[1], o[2] - x * s + z * c]; };
   const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const rotX = (p, a) => { const c = Math.cos(a), s = Math.sin(a); return [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c]; };
   const wrapA = (a) => { while (a > Math.PI) a -= 6.283; while (a < -Math.PI) a += 6.283; return a; };
 
   const snowmen = [];
@@ -655,6 +656,7 @@
       if (away && this.state !== "cursor" && this.state !== "follow" && (!this.sleep || this.offscreen > 2.5)) {
         this.sleep = false; this.wanderSpot(300, 0, true); this.setState("follow", 20);
       }
+      this.chaseTime = this.state === "cursor" ? (this.chaseTime || 0) + dt : Math.max(0, (this.chaseTime || 0) - dt * 1.5);
       this.timer -= dt;
       if (this.timer <= 0 && this.state !== "cursor") this.think();
 
@@ -724,11 +726,49 @@
           if (d < 44 && this.hop === 0 && Math.random() < dt * 1.5) { this.hv = 200; this.hop = .01; }
           break;
         }
+        case "kill": {
+          // easter egg: pounce, shake, stand proud
+          const prey = this.prey, t = 2.8 - this.timer;
+          if (!prey) { this.setState("sit", 2); break; }
+          const nx = prey.x + Math.cos(prey.theta) * prey.m.L * .35 * prey.s, ny = prey.py + Math.sin(prey.theta) * prey.m.L * .35 * prey.s * DEPTH_WALK;
+          if (t < .45) {
+            this.goTo(nx, ny); speed = base * 5; this.gallop = true; turnRate = 9; this.headT = -10;
+            if (!this.pounced) { this.pounced = true; this.hv = 330; this.hop = .01; }
+          } else {
+            this.tx = this.x; this.ty = this.py;
+            if (!prey.dead) prey.kill(this);
+            this.turnTo(Math.atan2((prey.py - this.py) / DEPTH_WALK, prey.x - this.x), dt);
+            if (t < 2.1) { this.headT = 32 + Math.sin(now / 28) * 24; this.yawT = Math.sin(now / 41) * .7; this.wag = .3; this.phase += dt * 10; }
+            else { this.headT = -12; this.yawT = lookAtYou; this.wag = 1; }
+          }
+          if (this.timer < .05) { this.pounced = false; this.prey = null; }
+          break;
+        }
         case "cursor": {
+          // easter egg check: chased long enough, reindeer fled long enough, it's cornered,
+          // the dog has caught up, and your cursor is right on top of it
+          let huntingDeer = false;
+          for (const d of actors3d) {
+            if (!(d instanceof Reindeer) || d.dead) continue;
+            if (d.fleeT > 1 && Math.hypot(pointer.px - d.x, pointer.py - (d.py - d.m.bodyY * d.s * .6)) < 110) huntingDeer = true;
+          }
+          if (this.chaseTime > 2.5) {
+            for (const d of actors3d) {
+              if (!(d instanceof Reindeer) || d.dead) continue;
+              const reach = Math.hypot(d.x - this.x, (d.py - this.py) / DEPTH_WALK);
+              const onIt = Math.hypot(pointer.px - d.x, pointer.py - (d.py - d.m.bodyY * d.s * .6)) < 110;
+              if (d.fleeT > 2 && d.cornered() && reach < 60 * S && onIt) {
+                this.prey = d; this.chaseMode = "bored"; this.chaseUntil = 0;
+                this.setState("kill", 2.8);
+                break;
+              }
+            }
+            if (this.state === "kill") break;
+          }
           this.goTo(pointer.px, pointer.py + 16);
           const d = Math.hypot(this.tx - this.x, this.ty - this.py);
           // caught it! then he's done until you leave and come back
-          this.caughtT = d < 16 ? (this.caughtT || 0) + dt : 0;
+          this.caughtT = d < 16 && !huntingDeer ? (this.caughtT || 0) + dt : 0;
           if (this.caughtT > .35) {
             this.caughtT = 0; this.chaseMode = "bored"; this.chaseUntil = 0;
             this.hv = 240; this.hop = .01; this.setState("sit", rand(2, 4)); break;
@@ -971,6 +1011,10 @@
         } else if (o.kind === "eye") {
           g.fillStyle = m.eye; g.beginPath(); g.arc(o.sx, o.sy, o.sr * 1.05, 0, 6.283); g.fill();
           g.fillStyle = "rgba(255,255,255,.85)"; g.beginPath(); g.arc(o.sx - o.sr * .35, o.sy - o.sr * .35, o.sr * .38, 0, 6.283); g.fill();
+        } else if (o.kind === "eyeX") {
+          const k = o.sr * 1.2;
+          g.strokeStyle = m.eye; g.lineWidth = Math.max(.9, .45 * s);
+          g.beginPath(); g.moveTo(o.sx - k, o.sy - k); g.lineTo(o.sx + k, o.sy + k); g.moveTo(o.sx + k, o.sy - k); g.lineTo(o.sx - k, o.sy + k); g.stroke();
         } else if (o.kind === "eyeShut") {
           g.strokeStyle = m.eyeLine; g.lineWidth = Math.max(.9, .6 * s);
           g.beginPath(); g.arc(o.sx, o.sy - o.sr * .4, o.sr, .3, 2.84); g.stroke();
@@ -1004,7 +1048,19 @@
     L: 23, W: 9, H: 11, bodyY: 46, hipY: 38, legLen: 38, legR: 2.5, headR: 6.4, curlR: 0, size: 1,
   };
   class Reindeer extends Pup {
-    constructor(o) { super({ ...o, kind: "reindeer" }); this.state = "walk"; this.alertT = 0; }
+    constructor(o) { super({ ...o, kind: "reindeer" }); this.state = "walk"; this.alertT = 0; this.fleeT = 0; this.stuckT = 0; this.dead = false; this.roll = 0; }
+    footY() { return this.dead && this.poolAt ? this.poolAt[1] : this.py; }
+    cornered() {
+      const m = 80;
+      return this.stuckT > .5 || this.x < 34 + m || this.x > YW - 34 - m ||
+        this.py < groundTopAt(this.x) + 6 + m * .4 || this.py > YH - 26 - m * .4;
+    }
+    kill(dog) {
+      this.dead = true; this.deadT = 0; this.v = 0; this.state = "dead";
+      // tip over away from the dog
+      const toDog = Math.atan2((dog.py - this.py) / DEPTH_WALK, dog.x - this.x);
+      this.side = Math.sin(wrapA(toDog - this.theta)) > 0 ? -1 : 1;
+    }
     think() {
       const r = Math.random();
       if (this.state === "walk" || this.state === "flee") {
@@ -1021,10 +1077,22 @@
     }
     update(dt, now) {
       this.s = depthScale(this.x, this.py) * this.size;
+      if (this.dead) {
+        this.deadT += dt;
+        // topple with a little bounce, then lie still
+        const t = Math.min(1, this.deadT / .55);
+        const bounce = t < 1 ? 0 : Math.max(0, Math.sin((this.deadT - .55) * 14) * Math.exp(-(this.deadT - .55) * 7)) * .12;
+        this.roll = (Math.PI / 2) * (t * t * (3 - 2 * t)) - bounce;
+        this.headA += (30 - this.headA) * Math.min(1, dt * 3);
+        this.yaw *= .9;
+        if (!this.bled && this.deadT > .7) { this.bled = true; spawnPool(this); }
+        this.build();
+        return;
+      }
       // keep an eye out for dogs
       let nearDog = null, nd = 1e9;
       for (const d of actors3d) {
-        if (!(d instanceof Pup) || d instanceof Reindeer) continue;
+        if (!(d instanceof Pup) || d instanceof Reindeer) continue;   // only dogs are scary
         const dist = Math.hypot(d.x - this.x, (d.py - this.py) / DEPTH_WALK);
         if (dist < nd) { nd = dist; nearDog = d; }
       }
@@ -1058,6 +1126,8 @@
         }
         default: this.headT = 0;
       }
+      if (this.state === "flee" || this.state === "alert") this.fleeT += dt; else this.fleeT = Math.max(0, this.fleeT - dt * .5);
+      if (this.state === "flee" && this.v < base * 3) this.stuckT += dt; else this.stuckT = Math.max(0, this.stuckT - dt);
       this.locomote(dt, speed, turnRate, 0, 0, 0, 0, base);
     }
     build() {
@@ -1082,9 +1152,9 @@
       if (this.gallop) { legs[0].off = 0; legs[1].off = .35; legs[2].off = Math.PI; legs[3].off = Math.PI + .35; }
       legs.forEach((lg, k) => {
         const hip = bodyPt([lg.x, -(m.bodyY - m.hipY), lg.z]);
-        const a = amp * Math.sin(ph + lg.off);
+        const a = this.dead ? (lg.front ? .22 : -.22) : amp * Math.sin(ph + lg.off);
         // knee-ish bend: lower leg trails a bit when the leg swings forward
-        const knee = Math.max(0, Math.cos(ph + lg.off)) * amp * (lg.front ? .9 : -.6);
+        const knee = this.dead ? 0 : Math.max(0, Math.cos(ph + lg.off)) * amp * (lg.front ? .9 : -.6);
         const up = m.legLen * .5;
         const kp = [hip[0] + Math.sin(a) * up, hip[1] - Math.cos(a) * up, hip[2]];
         const a2 = a + knee;
@@ -1111,7 +1181,7 @@
       this.refHead = push(neckPt(hc), hr, "body", { c: m.fur });
       push(neckPt(add(hc, [7, -2.6, 0])), hr * .72, "body", { c: m.snout });
       push(neckPt(add(hc, [11.5, -2.6, 0])), 2.1, "face", { kind: "nose" });
-      for (const z of [-1, 1]) push(neckPt(add(hc, [2.6, 2.2, z * hr * .62])), 1.05, "face", { kind: "eye" });
+      for (const z of [-1, 1]) push(neckPt(add(hc, [2.6, 2.2, z * hr * .62])), 1.05, "face", { kind: this.dead ? "eyeX" : "eye" });
       for (const z of [-1, 1]) {
         push(neckPt(add(hc, [-2.5, 4, z * 5.5])), 2.2, "ear", { id: z });
         push(neckPt(add(hc, [-3.2, 4.8, z * 8])), 1.8, "ear", { id: z });
@@ -1130,10 +1200,13 @@
         for (let i = 0; i < 10; i++) { const a = i / 10 * 6.283; push(add(neckPt([2.5, 5, 0]), [0, Math.sin(a) * 4.8, Math.cos(a) * 5.8]), 2.3, "body", { c: this.scarf }); }
         push(add(neckPt([2.5, 3, 0]), [-2, -6, 4]), 2.2, "body", { c: this.scarf });
       }
-      // project
+      // project (a fallen reindeer is rolled onto its side first)
       const c = Math.cos(this.theta), sn = Math.sin(this.theta);
       let l = 1e9, r = -1e9, t = 1e9, b = -1e9;
-      const proj = (q) => { const gx = q[0] * c - q[2] * sn, gd = q[0] * sn + q[2] * c; return [this.x + gx * s, this.py + (gd * SE - q[1] * CE) * s, gd * CE + q[1] * SE]; };
+      const rl = this.roll * (this.side || 1), lift = Math.abs(Math.sin(this.roll)) * m.W * .9;
+      const proj0 = (q) => { const gx = q[0] * c - q[2] * sn, gd = q[0] * sn + q[2] * c; return [this.x + gx * s, this.py + (gd * SE - q[1] * CE) * s, gd * CE + q[1] * SE]; };
+      const proj = this.roll ? (q) => { const w = rotX(q, rl); w[1] += lift; return proj0(w); } : proj0;
+      if (this.dead) this.poolAt = proj0([0, 0, (this.side || 1) * m.bodyY * .85]);
       for (const o of out) {
         [o.sx, o.sy, o.d] = proj(o.p);
         o.sr = o.r * s;
@@ -1276,13 +1349,25 @@
     g.innerHTML = '<ellipse cx="0" cy="0" rx="6" ry="1.6" fill="#8d98c6" opacity=".5"/><ellipse cx="0" cy="-2" rx="5.2" ry="2.6" fill="#6b4426"/><ellipse cx=".4" cy="-4.6" rx="3.8" ry="2.1" fill="#7a4f2d"/><ellipse cx=".8" cy="-6.8" rx="2.3" ry="1.6" fill="#8a5c36"/><circle cx="-1.2" cy="-5.2" r=".7" fill="#a9784d"/>';
     addMark(g, null);
   };
+  const spawnPool = (deer) => {
+    const [x, y] = deer.poolAt, s = deer.s;
+    const g = el("g", {}, yardStains);
+    const lobes = [[0, 0, 34, "#6d0b10"], [-14, 3, 20, "#6d0b10"], [16, -2, 22, "#6d0b10"], [4, 4, 15, "#8e1118"], [-6, -2, 9, "#a8161e"]];
+    for (const [ox, oy, r, col] of lobes) {
+      const e = el("ellipse", { cx: (x + ox * s).toFixed(1), cy: (y + oy * s * .42).toFixed(1), rx: 0, ry: 0, fill: col, opacity: .93 }, g);
+      growing.push({ e, t: -Math.random() * .8, rx: r * s * (.9 + Math.random() * .25), ry: r * s * .42, dur: 6 + Math.random() * 3, ease: true });
+    }
+    addMark(g, null);
+  };
   const stepMarks = (dt) => {
     for (let i = growing.length - 1; i >= 0; i--) {
       const mk = growing[i]; mk.t += dt;
-      const k = Math.min(1, mk.t / 1.6);
+      if (mk.t < 0) continue;
+      const lin = Math.min(1, mk.t / (mk.dur || 1.6));
+      const k = mk.ease ? 1 - (1 - lin) * (1 - lin) : lin;
       mk.e.setAttribute("rx", (mk.rx * k).toFixed(1));
       mk.e.setAttribute("ry", (mk.ry * k).toFixed(1));
-      if (k >= 1) growing.splice(i, 1);
+      if (lin >= 1) growing.splice(i, 1);
     }
   };
 
