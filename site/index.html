@@ -304,23 +304,12 @@
   <g class="smoke" fill="#dfe5f7"><circle cx="763" cy="560" r="7"/><circle cx="763" cy="560" r="7"/><circle cx="763" cy="560" r="7"/></g>
   <g class="eave" id="eave"></g>
   <g id="actorsMid"></g>
-  <g id="nearTrees" color="#173a2c"></g>
 
   <!-- foreground snow, snowmen, animals -->
   <path id="hillNear" d="M0 790 Q240 750 520 770 Q800 792 1080 762 Q1340 736 1600 768 L1600 900 L0 900 Z" fill="url(#snowNear)"/>
   <path d="M0 830 Q300 810 620 822 Q940 836 1260 816 Q1440 806 1600 820" fill="none" stroke="#c3cdee" stroke-width="3" opacity=".7"/>
   <g id="stains"></g>
   <g id="actorsNear"></g>
-  <!-- fence -->
-  <g fill="#6a4632" stroke="#4a2e20" stroke-width="2">
-    <rect x="70" y="762" width="12" height="58" rx="2"/><rect x="150" y="756" width="12" height="62" rx="2"/><rect x="230" y="762" width="12" height="58" rx="2"/>
-    <rect x="64" y="776" width="186" height="8" rx="3"/><rect x="64" y="796" width="186" height="8" rx="3"/>
-  </g>
-  <g fill="#f3f6ff"><rect x="66" y="756" width="20" height="8" rx="4"/><rect x="146" y="750" width="20" height="8" rx="4"/><rect x="226" y="756" width="20" height="8" rx="4"/><rect x="62" y="772" width="190" height="5" rx="2.5"/></g>
-  <!-- framing pines -->
-  <use href="#pine" x="-70" y="500" width="230" height="390" color="#10291f"/>
-  <use href="#pine" x="1450" y="470" width="250" height="420" color="#10291f"/>
-  <use href="#pine" x="1380" y="650" width="140" height="240" color="#143325"/>
 </svg>
 </div>
 <div id="stage" aria-hidden="true">
@@ -471,7 +460,6 @@
   };
   plant("farTrees", yFar, 70, 34, 60, 8);
   plant("midTrees", yMid, 26, 60, 100, 10, [[200, 480], [640, 880], [1040, 1380]]);
-  plant("nearTrees", yNear, 6, 110, 160, 12, [[160, 1380]]);
 
   /* ---------- eave lights on the big cabin ---------- */
   {
@@ -1043,7 +1031,7 @@
       const scare = 190 * this.s;
       if (nearDog && nd < scare && this.state !== "flee") {
         const ax = this.x - nearDog.x, ay = (this.py - nearDog.py) / DEPTH_WALK, al = Math.hypot(ax, ay) || 1;
-        const run = rand(320, 480) * this.s, jitter = rand(-.5, .5);
+        const run = rand(420, 620) * this.s, jitter = rand(-.5, .5);
         const c = Math.cos(jitter), sn = Math.sin(jitter);
         const ux = (ax * c - ay * sn) / al, uy = (ax * sn + ay * c) / al;
         this.goTo(this.x + ux * run, this.py + uy * run * DEPTH_WALK);
@@ -1060,7 +1048,7 @@
         case "graze": this.headT = this.timer % 3.4 < 2.6 ? 72 : 60; break;
         case "look": this.headT = -6; this.yawT = clamp(wrapA(Math.PI / 2 - this.theta), -1, 1) * .7; break;
         case "flee":
-          speed = base * 6.5; this.gallop = true; turnRate = 5.5; this.headT = -10; this.wag = 1;
+          speed = base * 10; this.gallop = true; turnRate = 6.5; this.headT = -10; this.wag = 1;
           if (this.arrived(14)) { this.setState("alert", rand(2, 4)); }
           break;
         case "alert": {
@@ -1206,6 +1194,67 @@
     }
   }
 
+  /* ---------- props: anything you can walk behind lives in the sorted layer ---------- */
+  const PINE_PATHS = (col) => `<rect x="44" y="140" width="12" height="30" fill="#3b2a24"/>
+      <path d="M50 0 L74 46 L62 46 L86 92 L70 92 L98 146 L2 146 L30 92 L14 92 L38 46 L26 46 Z" fill="${col}"/>
+      <path d="M50 0 L64 26 Q56 22 50 28 Q44 22 36 26 Z" fill="#eef3ff"/>
+      <path d="M38 46 L26 46 Q34 54 44 50 Q52 56 60 50 Q68 54 74 46 L62 46 Q50 40 38 46 Z" fill="#eef3ff" opacity=".95"/>
+      <path d="M30 92 L14 92 Q26 102 38 96 Q50 104 62 96 Q74 102 86 92 L70 92 Q50 84 30 92 Z" fill="#eef3ff" opacity=".95"/>
+      <path d="M2 146 Q20 156 38 148 Q50 158 62 148 Q80 156 98 146 Q50 136 2 146 Z" fill="#eef3ff" opacity=".9"/>`;
+  const svgImg = (vb, w, h, body) => {
+    const img = new Image();
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" width="${w}" height="${h}">${body}</svg>`);
+    return img;
+  };
+  const pineImgs = {};
+  const pineImg = (col) => pineImgs[col] || (pineImgs[col] = svgImg("0 0 100 170", 300, 510, PINE_PATHS(col)));
+  const fenceImg = svgImg("60 748 196 74", 588, 222, `<g fill="#6a4632" stroke="#4a2e20" stroke-width="2">
+      <rect x="70" y="762" width="12" height="58" rx="2"/><rect x="150" y="756" width="12" height="62" rx="2"/><rect x="230" y="762" width="12" height="58" rx="2"/>
+      <rect x="64" y="776" width="186" height="8" rx="3"/><rect x="64" y="796" width="186" height="8" rx="3"/></g>
+      <g fill="#f3f6ff"><rect x="66" y="756" width="20" height="8" rx="4"/><rect x="146" y="750" width="20" height="8" rx="4"/><rect x="226" y="756" width="20" height="8" rx="4"/><rect x="62" y="772" width="190" height="5" rx="2.5"/></g>`);
+  class Prop {
+    constructor(img, x, y, w, h, foot) { Object.assign(this, { img, x, y, w, h, foot }); }
+    footY() { return this.foot; }
+    draw(ctx, oy) {
+      if (this.y + this.h - oy < -10 || this.y - oy > CH + 10) return;
+      if (this.img.complete) ctx.drawImage(this.img, this.x, this.y - oy, this.w, this.h);
+    }
+  }
+  const props = [];
+  const buildProps = () => {
+    props.length = 0;
+    // hero props are authored in night-scene coordinates; map them onto the page
+    const mtx = world.getScreenCTM();
+    if (mtx) {
+      const toPage = (x, y) => { const q = new DOMPoint(x, y).matrixTransform(mtx); return [q.x, q.y + scrollY]; };
+      const heroProp = (img, x, y, w, h, footWorldY) => {
+        const [px, py] = toPage(x, y), [qx, qy] = toPage(x + w, y + h), foot = toPage(x, footWorldY)[1];
+        props.push(new Prop(img, px, py, qx - px, qy - py, foot));
+      };
+      heroProp(fenceImg, 60, 748, 196, 74, 819);
+      // big framing pines and a few foreground trees, trunks planted on the snow
+      heroProp(pineImg("#10291f"), -70, 500, 230, 390, 885);
+      heroProp(pineImg("#10291f"), 1450, 470, 250, 420, 885);
+      heroProp(pineImg("#143325"), 1380, 650, 140, 240, 885);
+      let sd = 5; const r2 = () => ((sd = (sd * 16807) % 2147483647) / 2147483647);
+      for (let i = 0; i < 6; i++) {
+        const x = r2() * 1600; if (x > 160 && x < 1380) { r2(); continue; }
+        const h = 110 + r2() * 50, base = yNear(x) + 12 + r2() * 10;
+        heroProp(pineImg("#173a2c"), x - h * .3, base - h, h * .6, h, base - h * .02);
+      }
+    }
+    // meadow pines along the edges further down the page
+    let sd = 11; const r3 = () => ((sd = (sd * 16807) % 2147483647) / 2147483647);
+    for (let y = heroBottom + 90; y < YH - 30; y += 110 + r3() * 130) {
+      for (const side of [0, 1]) {
+        if (r3() < .3) continue;
+        const h = (80 + r3() * 70) * depthScale(side ? YW - 40 : 40, y);
+        const x = side ? YW - 14 - r3() * 50 : 14 + r3() * 50;
+        props.push(new Prop(pineImg(r3() < .5 ? "#173a2c" : "#1d4634"), x - h * .3, y - h, h * .6, h, y - h * .02));
+      }
+    }
+  };
+
   /* ---------- z's, pee and poop ---------- */
   const zz = [];
   const spawnZ = (dog) => {
@@ -1246,14 +1295,6 @@
       el("ellipse", { cx: x, cy: y, rx: 90 + r2() * 170, ry: 9 + r2() * 12, fill: "#f2f5ff", opacity: .75 }, yardDecor);
       el("ellipse", { cx: x + 24, cy: y + 9, rx: 70 + r2() * 130, ry: 4 + r2() * 5, fill: "#a9b5e0", opacity: .3 }, yardDecor);
     }
-    for (let y = heroBottom + 90; y < YH - 30; y += 110 + r2() * 130) {
-      for (const side of [0, 1]) {
-        if (r2() < .3) continue;
-        const h = (80 + r2() * 70) * depthScale(side ? YW - 40 : 40, y);
-        const x = side ? YW - 14 - r2() * 50 : 14 + r2() * 50;
-        el("use", { href: "#pine", x: x - h * .3, y: y - h, width: h * .6, height: h, color: r2() < .5 ? "#173a2c" : "#1d4634" }, yardDecor);
-      }
-    }
   };
   // The critter canvas lives in the page (so it scrolls natively, no lag) and covers
   // a band around the viewport; it only hops when you scroll out of the band.
@@ -1292,6 +1333,7 @@
     heroBottom = document.querySelector(".scene").getBoundingClientRect().bottom + scrollY;
     decorate(); measureBlockers(); sizeCanvas();
     snowmen.forEach(s => s.place());
+    buildProps();
     actors3d.forEach(a => { [a.x, a.py] = clampGround(a.x, a.py); });
   };
   layoutYard();
@@ -1318,7 +1360,7 @@
     c2.setTransform(CDPR, 0, 0, CDPR, 0, 0);
     c2.clearRect(0, 0, CW, CH);
     const oy = BT;
-    const items = [...snowmen, ...actors3d].sort((a, b) => a.footY() - b.footY());
+    const items = [...props, ...snowmen, ...actors3d].sort((a, b) => a.footY() - b.footY());
     for (const it of items) it.draw(c2, oy);
     // sleepy z's
     c2.font = "800 14px Nunito, sans-serif"; c2.fillStyle = "#fff"; c2.strokeStyle = "#7f8cc2"; c2.lineWidth = 2;
