@@ -31,13 +31,13 @@
     --glass-edge: rgba(255, 255, 255, 0.14);
   }
   * { box-sizing: border-box; }
-  html { background: #0f1633; }
+  html { background: #b7c2e6; }
   html, body { margin: 0; }
   body {
     position: relative;
     min-height: 100vh;
     /* the meadow that continues below the night scene */
-    background: linear-gradient(180deg, #0f1633 0, #0f1633 60vh, #cdd7f3 60vh, #c6d0ef 120vh, #b7c2e6 100%);
+    background: linear-gradient(180deg, #cdd7f3 0, #c6d0ef 55%, #b7c2e6 100%);
     color: var(--cream);
     font-family: "Nunito", system-ui, sans-serif;
     overflow-x: hidden;
@@ -45,9 +45,11 @@
 
   /* ---------- scene ---------- */
   .scene { position: absolute; top: 0; left: 0; right: 0; height: 100vh; height: 100svh; min-height: 620px; z-index: 0; }
-  #yard { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; overflow: visible; }
+  #stage { position: absolute; top: 0; left: 0; right: 0; z-index: 1; overflow: hidden; pointer-events: none; }
+  #yard { position: absolute; top: 0; left: 0; }
   .scene svg { width: 100%; height: 100%; display: block; }
-  #critters { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; }
+  .scene::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 110px; background: linear-gradient(180deg, rgba(205, 215, 243, 0), #cdd7f3 92%); }
+  #critters { position: absolute; top: 0; left: 0; }
   #snow { position: fixed; inset: 0; z-index: 2; pointer-events: none; }
   .star { animation: twinkle 3.6s ease-in-out infinite; }
   @keyframes twinkle { 0%, 100% { opacity: .9 } 50% { opacity: .25 } }
@@ -316,13 +318,15 @@
   </g>
   <g fill="#f3f6ff"><rect x="66" y="756" width="20" height="8" rx="4"/><rect x="146" y="750" width="20" height="8" rx="4"/><rect x="226" y="756" width="20" height="8" rx="4"/><rect x="62" y="772" width="190" height="5" rx="2.5"/></g>
   <!-- framing pines -->
-  <use href="#pine" x="-70" y="580" width="230" height="390" color="#10291f"/>
-  <use href="#pine" x="1450" y="560" width="250" height="420" color="#10291f"/>
-  <use href="#pine" x="1380" y="680" width="140" height="240" color="#143325"/>
+  <use href="#pine" x="-70" y="500" width="230" height="390" color="#10291f"/>
+  <use href="#pine" x="1450" y="470" width="250" height="420" color="#10291f"/>
+  <use href="#pine" x="1380" y="650" width="140" height="240" color="#143325"/>
 </svg>
 </div>
-<svg id="yard" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"></svg>
-<canvas id="critters" aria-hidden="true"></canvas>
+<div id="stage" aria-hidden="true">
+  <svg id="yard" xmlns="http://www.w3.org/2000/svg"></svg>
+  <canvas id="critters"></canvas>
+</div>
 <canvas id="snow" aria-hidden="true"></canvas>
 
 <!-- ===================== content ===================== -->
@@ -688,10 +692,10 @@
   /* ---------- dog models (local units: x forward, y up, z to the dog's right) ---------- */
   const DOGS = {
     cavapoo: { fur: "#1d1d22", curl: "#2a2a30", dark: "#121215", snout: "#26262c", nose: "#050506", eye: "#5a3a22", ear: "#16161a", chin: "#f4f2ee",
-      outline: "#07070a", light: "rgba(150,160,200,.26)", curlInk: "rgba(140,145,170,.32)", eyeLine: "#8a8a96",
+      outline: "#07070a", light: "rgba(120,128,160,.13)", curlInk: "rgba(52,52,62,.6)", eyeLine: "#6a6a74",
       L: 19, W: 8.6, H: 9.6, bodyY: 23, hipY: 17, legLen: 17, legR: 3.1, headR: 8.6, curlR: 4, size: 1 },
     cockapoo: { fur: "#f7f2ea", curl: "#ece2d3", dark: "#ddd0bd", snout: "#f7f2ea", nose: "#1b1410", eye: "#1e1712", ear: "#e6d2b3", chin: null, tongue: "#ef8b97",
-      outline: "#8f7f69", light: "rgba(255,255,255,.35)", curlInk: "rgba(160,140,112,.45)", eyeLine: "#3b2f26",
+      outline: "#8f7f69", light: "rgba(255,255,255,.35)", curlInk: "rgba(160,140,112,.45)", eyeLine: "#3b2f26", cone: true,
       L: 24, W: 12.5, H: 13.2, bodyY: 25, hipY: 15, legLen: 14, legR: 3.7, headR: 10, curlR: 4.8, size: 1 },
   };
   // fixed fluff layout, generated once per dog type
@@ -992,6 +996,12 @@
           push(headPt(add(hc, [-hr * .32 + e.t * hr * .1, hr * .35 - e.t * hr * 1.1, z * (hr * .82 + e.t * hr * .14 + swing * hr)])), e.r, "ear", { id: z });
         }
       }
+      // the cone of shame (white dog): a frustum around the head that follows it
+      this.cone = null;
+      if (m.cone) {
+        const ring = (x, rad) => { const pts = []; for (let i = 0; i < 18; i++) { const a = i / 18 * 6.283; pts.push(headPt(add(hc, [x, Math.sin(a) * rad, Math.cos(a) * rad]))); } return pts; };
+        this.cone = { a: ring(-hr * .35, hr * .78), b: ring(hr * 1.15, hr * 1.85) };
+      }
       // rotate to heading and project
       const c = Math.cos(this.theta), sn = Math.sin(this.theta);
       let l = 1e9, r = -1e9, t = 1e9, b = -1e9;
@@ -1002,6 +1012,10 @@
         if (o.cap) { [o.ax, o.ay] = proj(o.a); [o.bx, o.by] = proj(o.b); }
         if (o.g === "ref") continue;
         l = Math.min(l, o.sx - o.sr); r = Math.max(r, o.sx + o.sr); t = Math.min(t, o.sy - o.sr); b = Math.max(b, o.sy + o.sr);
+      }
+      if (this.cone) {
+        for (const k of ["a", "b"]) this.cone[k] = this.cone[k].map(q => proj(q));
+        for (const q of this.cone.b) { l = Math.min(l, q[0]); r = Math.max(r, q[0]); t = Math.min(t, q[1]); b = Math.max(b, q[1]); }
       }
       this.tailD = tailParts.reduce((a, o) => a + o.d, 0) / Math.max(1, tailParts.length);
       this.bbox = { l, r, t, b };
@@ -1101,6 +1115,20 @@
         } else if (o.kind === "tongue") {
           g.fillStyle = m.tongue; g.beginPath(); g.ellipse(o.sx, o.sy + o.sr * .4, o.sr * .8, o.sr * 1.2, 0, 0, 6.283); g.fill();
         }
+      }
+      if (this.cone) {
+        // translucent plastic: hull of both rings, plus the rims
+        const pts = this.cone.a.concat(this.cone.b).map(q => [q[0], q[1]]).sort((p1, p2) => p1[0] - p2[0] || p1[1] - p2[1]);
+        const cross = (o, a2, b2) => (a2[0] - o[0]) * (b2[1] - o[1]) - (a2[1] - o[1]) * (b2[0] - o[0]);
+        const lo = [], up = [];
+        for (const p2 of pts) { while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], p2) <= 0) lo.pop(); lo.push(p2); }
+        for (let i = pts.length - 1; i >= 0; i--) { const p2 = pts[i]; while (up.length >= 2 && cross(up[up.length - 2], up[up.length - 1], p2) <= 0) up.pop(); up.push(p2); }
+        const hull = lo.slice(0, -1).concat(up.slice(0, -1));
+        g.fillStyle = "rgba(214, 232, 255, .30)";
+        g.beginPath(); hull.forEach((p2, i) => i ? g.lineTo(p2[0], p2[1]) : g.moveTo(p2[0], p2[1])); g.closePath(); g.fill();
+        g.strokeStyle = "rgba(150, 175, 215, .55)"; g.lineWidth = Math.max(.8, .5 * s); g.stroke();
+        const rim = (ring, a) => { g.strokeStyle = `rgba(255,255,255,${a})`; g.lineWidth = Math.max(1, .8 * s); g.beginPath(); ring.forEach((q, i) => i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1])); g.closePath(); g.stroke(); };
+        rim(this.cone.b, .75); rim(this.cone.a, .45);
       }
       ctx.drawImage(this.buf, 0, 0, pw, ph, L, T - oy, pw / CDPR, ph / CDPR);
     }
@@ -1220,7 +1248,9 @@
   };
   const layoutYard = () => {
     YW = document.documentElement.clientWidth;
-    YH = Math.max(document.documentElement.scrollHeight, innerHeight);
+    const sceneB = document.querySelector(".scene").getBoundingClientRect().bottom + scrollY;
+    YH = Math.ceil(Math.max(document.querySelector(".page").offsetHeight, sceneB, innerHeight));
+    document.getElementById("stage").style.height = YH + "px";
     yard.setAttribute("viewBox", `0 0 ${YW} ${YH}`);
     yard.style.width = YW + "px"; yard.style.height = YH + "px";
     const mtx = world.getScreenCTM();
