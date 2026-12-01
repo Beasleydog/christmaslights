@@ -1,0 +1,50 @@
+# Push a tag like v2.0.1 and this builds HolidayLights.exe and publishes a
+# GitHub Release with it attached. Installed copies pick it up automatically
+# (they check the latest release every few hours and update themselves).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp version from tag
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          $toml = Get-Content native/Cargo.toml -Raw
+          $toml = [regex]::new('(?m)^version = ".*"').Replace($toml, "version = `"$v`"", 1)
+          Set-Content native/Cargo.toml $toml -NoNewline
+          $nums = @($v.Split('-')[0].Split('.')) + @('0', '0', '0')
+          $comma = ($nums[0..2] + '0') -join ','
+          $rc = Get-Content native/assets/app.rc -Raw
+          $rc = $rc -replace 'FILEVERSION [0-9,]+', "FILEVERSION $comma"
+          $rc = $rc -replace 'PRODUCTVERSION [0-9,]+', "PRODUCTVERSION $comma"
+          $rc = $rc -replace '"FileVersion", "[^"]*"', "`"FileVersion`", `"$v`""
+          $rc = $rc -replace '"ProductVersion", "[^"]*"', "`"ProductVersion`", `"$v`""
+          Set-Content native/assets/app.rc $rc -NoNewline
+          Write-Host "Building version $v"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+
+      - name: Build
+        working-directory: native
+        run: cargo build --release
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: native/target/release/HolidayLights.exe
+          generate_release_notes: true

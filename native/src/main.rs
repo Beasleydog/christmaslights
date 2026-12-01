@@ -8,6 +8,7 @@ mod physics;
 mod platform;
 mod settings_ui;
 mod sprites;
+mod updater;
 
 fn main() {
     if std::env::args().any(|a| a == "--settings") {

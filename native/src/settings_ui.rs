@@ -522,7 +522,7 @@ impl SettingsApp {
     }
 
     fn general(&mut self, ui: &mut Ui) {
-        if disclosure(ui, "Settings", "Mouse, monitors, startup", &mut self.show_general) {
+        if disclosure(ui, "Settings", "Mouse, monitors, startup, updates", &mut self.show_general) {
             ui.add_space(4.0);
             panel(ui, |ui| {
                 setting_row(ui, "Bat them with your mouse", "Swipe across the string to make it swing", &mut self.s.physics);
@@ -530,6 +530,7 @@ impl SettingsApp {
                 setting_row(ui, "Hide for fullscreen", "Step aside for games, movies and slideshows", &mut self.s.hide_fullscreen);
                 setting_row(ui, "Extra smooth", "60 fps instead of 30, uses a little more power", &mut self.s.smooth);
                 setting_row(ui, "Start with Windows", "Lights come on when you sign in", &mut self.s.start_with_windows);
+                setting_row(ui, "Update automatically", "Quietly installs new versions when they're released", &mut self.s.auto_update);
             });
         }
     }

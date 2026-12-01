@@ -187,6 +187,7 @@ pub struct Settings {
     pub hide_fullscreen: bool,
     pub smooth: bool,
     pub start_with_windows: bool,
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -212,6 +213,7 @@ impl Default for Settings {
             hide_fullscreen: true,
             smooth: false,
             start_with_windows: false,
+            auto_update: true,
         }
     }
 }

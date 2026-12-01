@@ -1,0 +1,141 @@
+//! Self-update from GitHub Releases.
+//!
+//! A background thread asks the GitHub API for the latest release. If its tag
+//! is newer than this build, it downloads the `HolidayLights.exe` asset,
+//! checks the SHA-256 digest GitHub publishes for it, then swaps it in:
+//! Windows lets a running exe be *renamed*, so we move ourselves aside to
+//! `*.old`, drop the new exe into place and tell the main thread to restart.
+
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::Urlmon::URLDownloadToFileW;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+pub const OWNER: &str = "Beasleydog";
+pub const REPO: &str = "christmaslights";
+pub const ASSET: &str = "HolidayLights.exe";
+pub const WM_APP_UPDATE_READY: u32 = WM_APP + 3;
+
+pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let mut it = s.split(|c: char| c == '.' || c == '-' || c == '+').map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+fn current() -> (u32, u32, u32) {
+    parse_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0))
+}
+
+fn work_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("HolidayLights").join("update")
+}
+
+fn download(url: &str, to: &Path) -> bool {
+    let _ = std::fs::remove_file(to);
+    unsafe {
+        URLDownloadToFileW(None, &HSTRING::from(url), &HSTRING::from(to.as_os_str()), 0, None).is_ok()
+    }
+}
+
+/// Remove the previous exe left behind by an update (it may still be locked
+/// for a moment while the old process exits).
+pub fn cleanup_old() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("exe.old");
+        if old.exists() {
+            std::thread::spawn(move || {
+                for _ in 0..40 {
+                    if std::fs::remove_file(&old).is_ok() || !old.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            });
+        }
+    }
+}
+
+/// Check once; on success the new exe is already in place and the controller
+/// window has been told to restart. Returns the new version string if applied.
+fn check_and_apply(controller: isize) -> Option<String> {
+    let dir = work_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    // cache-buster so WinINet never hands us a stale answer
+    let api = format!("https://api.github.com/repos/{OWNER}/{REPO}/releases/latest?t={stamp}");
+    let json_path = dir.join("latest.json");
+    if !download(&api, &json_path) {
+        return None;
+    }
+    let text = std::fs::read_to_string(&json_path).ok()?;
+    let _ = std::fs::remove_file(&json_path);
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if v["draft"].as_bool() == Some(true) || v["prerelease"].as_bool() == Some(true) {
+        return None;
+    }
+    let tag = v["tag_name"].as_str()?.to_string();
+    if parse_version(&tag)? <= current() {
+        return None;
+    }
+    let asset = v["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(ASSET))?;
+    let url = asset["browser_download_url"].as_str()?;
+    let want_size = asset["size"].as_u64();
+    let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(|s| s.to_ascii_lowercase());
+
+    let new_exe = dir.join(ASSET);
+    if !download(&format!("{url}?t={stamp}"), &new_exe) {
+        return None;
+    }
+    let bytes = std::fs::read(&new_exe).ok()?;
+    // sanity: a Windows executable of the advertised size and hash
+    let ok_pe = bytes.len() > 512 * 1024 && bytes.starts_with(b"MZ");
+    let ok_size = want_size.map(|s| s == bytes.len() as u64).unwrap_or(true);
+    let ok_hash = match &digest {
+        Some(d) => {
+            let h = Sha256::digest(&bytes);
+            let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+            &hex == d
+        }
+        None => true,
+    };
+    if !(ok_pe && ok_size && ok_hash) {
+        let _ = std::fs::remove_file(&new_exe);
+        return None;
+    }
+
+    // swap ourselves out
+    let exe = std::env::current_exe().ok()?;
+    let old = exe.with_extension("exe.old");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&exe, &old).ok()?;
+    if std::fs::copy(&new_exe, &exe).is_err() {
+        let _ = std::fs::rename(&old, &exe); // put things back
+        return None;
+    }
+    let _ = std::fs::remove_file(&new_exe);
+    unsafe {
+        let _ = PostMessageW(HWND(controller as *mut _), WM_APP_UPDATE_READY, WPARAM(0), LPARAM(0));
+    }
+    Some(tag)
+}
+
+/// Spawn the background checker: first check shortly after launch, then every 6 hours.
+pub fn start(controller: HWND, enabled: impl Fn() -> bool + Send + 'static) {
+    let ctl = controller.0 as isize;
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(45));
+        loop {
+            if enabled() && check_and_apply(ctl).is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+        }
+    });
+}

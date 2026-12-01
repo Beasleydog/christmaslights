@@ -34,12 +34,14 @@ enum Ev {
     Display,
     ShowSettings,
     TaskbarCreated,
+    UpdateReady,
 }
 
 thread_local! {
     static EVENTS: RefCell<VecDeque<Ev>> = RefCell::new(VecDeque::new());
 }
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static AUTO_UPDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn push(ev: Ev) {
     EVENTS.with(|q| q.borrow_mut().push_back(ev));
@@ -70,6 +72,10 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 push(Ev::Display);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        m if m == crate::updater::WM_APP_UPDATE_READY => {
+            push(Ev::UpdateReady);
+            LRESULT(0)
         }
         m if m == WM_APP_SHOW_SETTINGS => {
             push(Ev::ShowSettings);
@@ -215,6 +221,7 @@ pub struct App {
     start: Instant,
     tray_icon: HICON,
     tray_added: bool,
+    restart: bool,
 }
 
 impl App {
@@ -649,6 +656,7 @@ impl App {
     fn apply(&mut self, new: Settings) {
         let new = new.sanitized();
         let old = std::mem::replace(&mut self.settings, new.clone());
+        AUTO_UPDATE.store(new.auto_update, Ordering::Relaxed);
         if old.start_with_windows != new.start_with_windows {
             platform::set_autostart(new.start_with_windows);
         }
@@ -813,6 +821,10 @@ impl App {
             Ev::Display => self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400)),
             Ev::ShowSettings => self.show_settings(),
             Ev::TaskbarCreated => self.add_tray(),
+            Ev::UpdateReady => {
+                self.restart = true;
+                return false;
+            }
         }
         true
     }
@@ -821,11 +833,29 @@ impl App {
 pub fn run() {
     unsafe {
         // ---- single instance --------------------------------------------------
-        let _mutex = CreateMutexW(None, true, w!("Local\\HolidayLights.Overlay"));
+        let updated = std::env::args().any(|a| a == "--updated");
+        let mut mutex = CreateMutexW(None, true, w!("Local\\HolidayLights.Overlay")).unwrap_or_default();
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            platform::ask_controller_to_show_settings();
-            return;
+            if !updated {
+                platform::ask_controller_to_show_settings();
+                return;
+            }
+            // we were just swapped in by the updater: wait for the old copy to exit
+            let mut got = false;
+            for _ in 0..60 {
+                let _ = CloseHandle(mutex);
+                std::thread::sleep(Duration::from_millis(100));
+                mutex = CreateMutexW(None, true, w!("Local\\HolidayLights.Overlay")).unwrap_or_default();
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    got = true;
+                    break;
+                }
+            }
+            if !got {
+                return;
+            }
         }
+        crate::updater::cleanup_old();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -895,10 +925,19 @@ pub fn run() {
             start: Instant::now(),
             tray_icon,
             tray_added: false,
+            restart: false,
         };
+        AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
         app.add_tray();
         app.housekeeping();
         app.rebuild();
+        crate::updater::start(controller, || AUTO_UPDATE.load(Ordering::Relaxed));
+        if updated {
+            app.balloon(
+                "Holiday Lights updated",
+                &format!("You're on version {} now. Same cozy glow, a little better.", env!("CARGO_PKG_VERSION")),
+            );
+        }
         if !existed {
             app.balloon(
                 "Holiday Lights is glowing",
@@ -1008,5 +1047,9 @@ pub fn run() {
         app.strips.clear();
         app.remove_tray();
         let _ = DestroyWindow(controller);
+        if app.restart {
+            let _ = CloseHandle(mutex);
+            platform::spawn_self(&["--updated"]);
+        }
     }
 }
