@@ -1,0 +1,678 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Holiday Lights · cozy string lights for your desktop</title>
+<meta name="description" content="Warm, featherweight string lights that hang along the edges of your Windows desktop. Free, tiny, and you can bat them around with your mouse.">
+<meta property="og:title" content="Holiday Lights">
+<meta property="og:description" content="Cozy string lights for the edges of your Windows desktop. Free and featherweight.">
+<meta name="theme-color" content="#0f1633">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='38' r='22' fill='%23ffb347' opacity='.35'/%3E%3Crect x='26' y='6' width='12' height='16' rx='3' fill='%231d4d33'/%3E%3Cpath d='M32 20c11 0 15 9 15 16 0 9-8 18-15 24-7-6-15-15-15-24 0-7 4-16 15-16z' fill='%23ff4b3e'/%3E%3Cellipse cx='26' cy='32' rx='3' ry='6' fill='%23fff' opacity='.6'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Snowburst+One&family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --cream: #fff4e2;
+    --ink: #1b2340;
+    --muted: #c9d1ee;
+    --berry: #d23a3f;
+    --berry-deep: #9e1f29;
+    --pine: #1f5c3a;
+    --glass: rgba(18, 24, 54, 0.55);
+    --glass-edge: rgba(255, 255, 255, 0.12);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    min-height: 100vh;
+    background: #0f1633;
+    color: var(--cream);
+    font-family: "Nunito", system-ui, sans-serif;
+    overflow-x: hidden;
+  }
+
+  /* ---------- scene ---------- */
+  .scene { position: fixed; inset: 0; z-index: 0; }
+  .scene svg { width: 100%; height: 100%; display: block; }
+  #snow { position: fixed; inset: 0; z-index: 1; pointer-events: none; }
+  .star { animation: twinkle 3.6s ease-in-out infinite; }
+  @keyframes twinkle { 0%, 100% { opacity: .9 } 50% { opacity: .25 } }
+  .smoke circle { animation: smoke 7s ease-out infinite; transform-box: fill-box; transform-origin: center; opacity: 0; }
+  .smoke circle:nth-child(2) { animation-delay: -2.3s; }
+  .smoke circle:nth-child(3) { animation-delay: -4.6s; }
+  @keyframes smoke {
+    0% { transform: translate(0, 0) scale(.6); opacity: 0; }
+    15% { opacity: .55; }
+    100% { transform: translate(38px, -150px) scale(2.6); opacity: 0; }
+  }
+  .flicker { animation: flicker 4s ease-in-out infinite; }
+  .flicker.b { animation-duration: 5.3s; animation-delay: -1.7s; }
+  @keyframes flicker { 0%, 100% { opacity: .85 } 30% { opacity: .65 } 55% { opacity: .95 } 75% { opacity: .72 } }
+  .eave circle.bulb { animation: blink 2.4s ease-in-out infinite; }
+  @keyframes blink { 0%, 100% { opacity: 1 } 50% { opacity: .35 } }
+
+  /* reindeer */
+  .walker { animation: walk var(--dur, 80s) linear infinite; animation-delay: var(--delay, 0s); }
+  @keyframes walk { from { transform: translateX(-260px); } to { transform: translateX(1860px); } }
+  .walker.left { animation-name: walkL; }
+  @keyframes walkL { from { transform: translateX(1860px); } to { transform: translateX(-260px); } }
+  .bob { animation: bob .55s ease-in-out infinite alternate; }
+  @keyframes bob { from { transform: translateY(0) } to { transform: translateY(-2.5px) } }
+  .leg { transform-box: fill-box; transform-origin: 50% 4%; animation: stride 1.1s ease-in-out infinite alternate; }
+  .leg.b { animation-delay: -.55s; }
+  @keyframes stride { from { transform: rotate(-17deg) } to { transform: rotate(17deg) } }
+  .graze .head { transform-box: view-box; animation: graze 6s ease-in-out infinite; }
+  @keyframes graze { 0%, 35%, 100% { transform: rotate(0deg) } 45%, 85% { transform: rotate(32deg) } }
+  .still .leg { animation: none; }
+  .dog .leg { animation-duration: .42s; transform-origin: 50% 10%; }
+  .dog .bob { animation-duration: .21s; }
+  .dog .wag { transform-box: fill-box; transform-origin: 80% 90%; animation: wag .3s ease-in-out infinite alternate; }
+  @keyframes wag { from { transform: rotate(-14deg) } to { transform: rotate(16deg) } }
+  .still .bob { animation: none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .walker, .bob, .leg, .wag, .smoke circle, .flicker, .star, .graze .head, .eave circle.bulb { animation: none !important; }
+    .smoke circle { opacity: .35; }
+  }
+
+  /* ---------- lights across the top ---------- */
+  #string { position: absolute; top: 0; left: 0; width: 100%; height: 150px; z-index: 3; overflow: visible; }
+
+  /* ---------- content ---------- */
+  .page { position: relative; z-index: 2; }
+  .hero {
+    min-height: 100vh;
+    min-height: 100svh;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center;
+    padding: 150px 16px 26vh;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 14px; border-radius: 999px;
+    background: rgba(255, 255, 255, .1); border: 1px solid var(--glass-edge);
+    font-weight: 700; font-size: 14px; letter-spacing: .02em; color: var(--muted);
+    backdrop-filter: blur(6px);
+  }
+  .pill svg { width: 15px; height: 15px; }
+  h1 {
+    font-family: "Snowburst One", "Nunito", cursive;
+    font-weight: 400;
+    font-size: clamp(54px, 11vw, 138px);
+    line-height: .95;
+    margin: 22px 0 14px;
+    color: var(--cream);
+    text-shadow: 0 0 28px rgba(255, 196, 120, .45), 0 4px 0 rgba(10, 14, 40, .35);
+  }
+  .tagline {
+    font-size: clamp(17px, 2.3vw, 22px);
+    max-width: 34ch; margin: 0 auto 30px;
+    color: #e7ebfb; line-height: 1.45;
+  }
+  .download {
+    display: inline-flex; align-items: center; gap: 12px;
+    padding: 18px 34px 18px 28px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, #e2474b, var(--berry-deep));
+    color: #fff; text-decoration: none;
+    font-weight: 800; font-size: 19px; letter-spacing: .01em;
+    box-shadow: 0 10px 30px rgba(210, 58, 63, .45), 0 0 0 6px rgba(255, 255, 255, .08), inset 0 1px 0 rgba(255, 255, 255, .35);
+    transition: transform .18s ease, box-shadow .18s ease;
+  }
+  .download:hover { transform: translateY(-2px); box-shadow: 0 16px 40px rgba(210, 58, 63, .55), 0 0 0 8px rgba(255, 255, 255, .1), inset 0 1px 0 rgba(255, 255, 255, .35); }
+  .download:active { transform: translateY(0); }
+  .download:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+  .download svg { width: 24px; height: 24px; }
+  .fine { margin-top: 18px; padding: 10px 18px 12px; border-radius: 16px; background: rgba(14, 20, 48, .55); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid var(--glass-edge); }
+  .meta { margin-top: 0; font-size: 14px; color: var(--muted); }
+  .meta b { color: var(--cream); font-weight: 700; }
+  .note {
+    margin-top: 10px; font-size: 13px; color: rgba(201, 209, 238, .75); max-width: 46ch; line-height: 1.5;
+  }
+
+  .cards {
+    max-width: 1040px; margin: 0 auto; padding: 0 16px 60px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px;
+  }
+  .card {
+    background: var(--glass);
+    border: 1px solid var(--glass-edge);
+    border-radius: 22px;
+    padding: 24px 22px 22px;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+  .card .ico { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; background: rgba(255, 255, 255, .1); margin-bottom: 14px; }
+  .card .ico svg { width: 26px; height: 26px; }
+  .card h3 { margin: 0 0 6px; font-size: 19px; font-weight: 800; }
+  .card p { margin: 0; color: #d5dbf3; line-height: 1.5; font-size: 15.5px; }
+
+  .how {
+    max-width: 760px; margin: 0 auto 70px; padding: 26px 26px 22px;
+    background: var(--glass); border: 1px solid var(--glass-edge); border-radius: 22px;
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  }
+  .how h2 { margin: 0 0 14px; font-family: "Snowburst One", cursive; font-weight: 400; font-size: 34px; }
+  .how ol { margin: 0; padding-left: 22px; line-height: 1.75; color: #dfe4f7; font-size: 16px; }
+  .how kbd { font-family: inherit; background: rgba(255, 255, 255, .12); border-radius: 6px; padding: 1px 7px; font-size: .9em; }
+
+  .notwin { margin-top: 18px; max-width: 40ch; background: var(--glass); border: 1px solid var(--glass-edge); border-radius: 18px; padding: 16px 18px; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+  .notwin p { margin: 0 0 12px; line-height: 1.5; color: #e7ebfb; }
+  .share { font: inherit; font-weight: 700; color: var(--cream); background: rgba(255,255,255,.14); border: 1px solid var(--glass-edge); border-radius: 999px; padding: 10px 18px; cursor: pointer; }
+  .share:hover { background: rgba(255,255,255,.22); }
+  body.nonwin .download { display: none; }
+  .notwin { margin-top: 4px; }
+  .anyway { display: block; margin-top: 12px; font-size: 13px; color: var(--muted); }
+  body.nonwin .note { display: none; }
+  footer {
+    text-align: center; padding: 0 16px 40px; color: rgba(201, 209, 238, .7); font-size: 14px;
+  }
+  footer a { color: var(--cream); }
+
+  @media (max-width: 820px) {
+    .cards { grid-template-columns: 1fr; max-width: 520px; }
+    .hero { padding-bottom: 20vh; }
+  }
+  @media (max-width: 420px) {
+    .download { padding: 16px 26px 16px 22px; font-size: 17px; }
+    .how { margin: 0 16px 60px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ===================== night scene ===================== -->
+<div class="scene" aria-hidden="true">
+<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMax slice" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0a1130"/>
+      <stop offset=".45" stop-color="#18235a"/>
+      <stop offset=".75" stop-color="#34407e"/>
+      <stop offset="1" stop-color="#6a5f97"/>
+    </linearGradient>
+    <radialGradient id="moonGlow">
+      <stop offset="0" stop-color="#fff6dc" stop-opacity=".55"/>
+      <stop offset=".35" stop-color="#ffe9b8" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#ffe9b8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="spill" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#ffbe62" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#ffbe62" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="winGlow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#ffcf73" stop-opacity=".9"/>
+      <stop offset="1" stop-color="#ff9a3c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="pane" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe8a6"/>
+      <stop offset="1" stop-color="#ffa646"/>
+    </linearGradient>
+    <linearGradient id="snowFar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#b9c4ec"/>
+      <stop offset="1" stop-color="#9aa6d6"/>
+    </linearGradient>
+    <linearGradient id="snowMid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#dfe6fb"/>
+      <stop offset="1" stop-color="#b3bfe6"/>
+    </linearGradient>
+    <linearGradient id="snowNear" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f7ff"/>
+      <stop offset="1" stop-color="#cdd7f3"/>
+    </linearGradient>
+    <radialGradient id="dot" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#fff" stop-opacity=".9"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- snowy pine: foliage uses currentColor -->
+    <symbol id="pine" viewBox="0 0 100 170" overflow="visible">
+      <rect x="44" y="140" width="12" height="30" fill="#3b2a24"/>
+      <path d="M50 0 L74 46 L62 46 L86 92 L70 92 L98 146 L2 146 L30 92 L14 92 L38 46 L26 46 Z" fill="currentColor"/>
+      <path d="M50 0 L64 26 Q56 22 50 28 Q44 22 36 26 Z" fill="#eef3ff"/>
+      <path d="M38 46 L26 46 Q34 54 44 50 Q52 56 60 50 Q68 54 74 46 L62 46 Q50 40 38 46 Z" fill="#eef3ff" opacity=".95"/>
+      <path d="M30 92 L14 92 Q26 102 38 96 Q50 104 62 96 Q74 102 86 92 L70 92 Q50 84 30 92 Z" fill="#eef3ff" opacity=".95"/>
+      <path d="M2 146 Q20 156 38 148 Q50 158 62 148 Q80 156 98 146 Q50 136 2 146 Z" fill="#eef3ff" opacity=".9"/>
+    </symbol>
+
+    <!-- cabin, origin at bottom-left of the walls -->
+    <symbol id="cabin" viewBox="-60 -260 340 300" overflow="visible">
+      <ellipse cx="110" cy="10" rx="210" ry="34" fill="url(#spill)"/>
+      <rect x="0" y="-112" width="220" height="112" fill="#70412b"/>
+      <path d="M0 -98h220M0 -84h220M0 -70h220M0 -56h220M0 -42h220M0 -28h220M0 -14h220" stroke="#4d2b1c" stroke-width="3"/>
+      <g fill="#8a5538" stroke="#4d2b1c" stroke-width="2">
+        <circle cx="-3" cy="-105" r="6"/><circle cx="-3" cy="-77" r="6"/><circle cx="-3" cy="-49" r="6"/><circle cx="-3" cy="-21" r="6"/>
+        <circle cx="223" cy="-105" r="6"/><circle cx="223" cy="-77" r="6"/><circle cx="223" cy="-49" r="6"/><circle cx="223" cy="-21" r="6"/>
+      </g>
+      <rect x="150" y="-206" width="26" height="60" fill="#5b3b36"/>
+      <rect x="146" y="-214" width="34" height="12" rx="6" fill="#f3f6ff"/>
+      <polygon points="-26,-106 110,-204 246,-106" fill="#3d2b30"/>
+      <path d="M-34 -100 L110 -212 L254 -100 Q246 -92 236 -99 Q226 -90 214 -99 L110 -184 L6 -99 Q-6 -90 -16 -99 Q-26 -92 -34 -100 Z" fill="#f3f6ff"/>
+      <path d="M-34 -100 L110 -212 L254 -100" fill="none" stroke="#d3dcf6" stroke-width="3"/>
+      <g fill="#dfe8ff">
+        <path d="M14 -100 l4 14 l4 -14z"/><path d="M40 -120 l3 11 l3 -11z"/><path d="M180 -120 l3 12 l3 -12z"/><path d="M206 -100 l4 16 l4 -16z"/>
+      </g>
+      <!-- window glow -->
+      <rect class="flicker" x="6" y="-104" width="80" height="80" fill="url(#winGlow)"/>
+      <rect class="flicker b" x="134" y="-104" width="80" height="80" fill="url(#winGlow)"/>
+      <g stroke="#3b2216" stroke-width="4">
+        <rect x="24" y="-84" width="44" height="40" fill="url(#pane)"/>
+        <rect x="152" y="-84" width="44" height="40" fill="url(#pane)"/>
+        <path d="M46 -84v40M24 -64h44M174 -84v40M152 -64h44"/>
+      </g>
+      <path d="M20 -42h52M148 -42h52" stroke="#f3f6ff" stroke-width="6" stroke-linecap="round"/>
+      <path d="M92 0 V-62 Q110 -80 128 -62 V0 Z" fill="#4a2a1b" stroke="#36200f" stroke-width="3"/>
+      <circle cx="121" cy="-32" r="3" fill="#f2c25b"/>
+      <path d="M-20 4 Q20 -14 60 -2 Q110 -16 160 -2 Q200 -12 240 4 Z" fill="#eef3ff"/>
+    </symbol>
+  </defs>
+
+  <rect width="1600" height="900" fill="url(#sky)"/>
+  <g id="stars"></g>
+
+  <!-- moon -->
+  <circle cx="1270" cy="170" r="190" fill="url(#moonGlow)"/>
+  <circle cx="1270" cy="170" r="48" fill="#fff6df"/>
+  <circle cx="1255" cy="160" r="9" fill="#efe3c2" opacity=".7"/>
+  <circle cx="1286" cy="186" r="6" fill="#efe3c2" opacity=".6"/>
+  <circle cx="1281" cy="150" r="4" fill="#efe3c2" opacity=".6"/>
+
+  <!-- far mountains -->
+  <path d="M0 560 L120 470 L210 520 L330 420 L450 510 L560 450 L690 530 L820 430 L940 500 L1060 410 L1190 500 L1300 450 L1420 520 L1520 460 L1600 500 L1600 700 L0 700 Z" fill="#2c3672"/>
+  <path d="M330 420 L372 452 L352 450 L330 470 L310 452 L292 454 Z M820 430 L860 458 L840 458 L820 474 L800 460 L782 460 Z M1060 410 L1104 444 L1082 442 L1060 460 L1038 446 L1018 446 Z M120 470 L150 492 L136 492 L120 504 L104 494 L92 494 Z M1520 460 L1548 480 L1534 480 L1520 492 L1506 482 L1494 482 Z" fill="#c4cdf0" opacity=".75"/>
+
+  <!-- far forest -->
+  <g id="farTrees" color="#1f2856"></g>
+  <path d="M0 640 Q200 590 420 620 T860 610 T1280 600 T1600 615 L1600 900 L0 900 Z" fill="url(#snowFar)"/>
+  <g id="midTrees" color="#1c3a3a"></g>
+
+  <!-- mid hill with cabins -->
+  <path d="M0 700 Q180 650 380 668 Q560 684 760 656 Q980 628 1180 660 Q1400 694 1600 664 L1600 900 L0 900 Z" fill="url(#snowMid)"/>
+  <use href="#cabin" x="190" y="430" width="340" height="300" transform="translate(250 690) scale(.62) translate(-250 -690)"/>
+  <use href="#cabin" x="1020" y="412" width="340" height="300" transform="translate(1080 672) scale(.78) translate(-1080 -672)"/>
+  <use href="#cabin" x="630" y="396" width="340" height="300" transform="translate(690 656) scale(.45) translate(-690 -656)"/>
+  <!-- smoke from chimneys (cabin chimney top is at x+163, y-214 before scaling) -->
+  <g class="smoke" fill="#dfe5f7"><circle cx="352" cy="557" r="9"/><circle cx="352" cy="557" r="9"/><circle cx="352" cy="557" r="9"/></g>
+  <g class="smoke" fill="#dfe5f7"><circle cx="1207" cy="505" r="11"/><circle cx="1207" cy="505" r="11"/><circle cx="1207" cy="505" r="11"/></g>
+  <g class="smoke" fill="#dfe5f7"><circle cx="763" cy="560" r="7"/><circle cx="763" cy="560" r="7"/><circle cx="763" cy="560" r="7"/></g>
+  <!-- little lights along the big cabin's eaves -->
+  <g class="eave" id="eave"></g>
+  <g id="dogs"></g>
+  <g id="nearTrees" color="#173a2c"></g>
+
+  <!-- foreground snow + reindeer -->
+  <path d="M0 790 Q240 750 520 770 Q800 792 1080 762 Q1340 736 1600 768 L1600 900 L0 900 Z" fill="url(#snowNear)"/>
+  <path d="M0 820 Q300 800 620 812 Q940 826 1260 806 Q1440 796 1600 810" fill="none" stroke="#c3cdee" stroke-width="3" opacity=".7"/>
+  <g id="deer"></g>
+  <!-- fence -->
+  <g fill="#6a4632" stroke="#4a2e20" stroke-width="2">
+    <rect x="70" y="742" width="12" height="58" rx="2"/><rect x="150" y="736" width="12" height="62" rx="2"/><rect x="230" y="742" width="12" height="58" rx="2"/>
+    <rect x="64" y="756" width="186" height="8" rx="3"/><rect x="64" y="776" width="186" height="8" rx="3"/>
+  </g>
+  <g fill="#f3f6ff"><rect x="66" y="736" width="20" height="8" rx="4"/><rect x="146" y="730" width="20" height="8" rx="4"/><rect x="226" y="736" width="20" height="8" rx="4"/><rect x="62" y="752" width="190" height="5" rx="2.5"/></g>
+  <!-- framing pines -->
+  <use href="#pine" x="-70" y="560" width="230" height="390" color="#10291f"/>
+  <use href="#pine" x="1450" y="540" width="250" height="420" color="#10291f"/>
+  <use href="#pine" x="1380" y="660" width="140" height="240" color="#143325"/>
+</svg>
+</div>
+<canvas id="snow" aria-hidden="true"></canvas>
+
+<!-- ===================== content ===================== -->
+<div class="page">
+  <svg id="string" aria-hidden="true"></svg>
+
+  <main class="hero">
+    <span class="pill">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.5 4.4V11.6H3zM11.5 4.3 21 3v8.6h-9.5zM3 12.4h7.5v7.2L3 18.5zM11.5 12.4H21V21l-9.5-1.3z"/></svg>
+      For Windows 10 &amp; 11
+    </span>
+    <h1>Holiday Lights</h1>
+    <p class="tagline">Warm little string lights that hang along the edges of your screen. Cozy, featherweight, and fun to swat at.</p>
+    <a class="download" id="dl" href="https://github.com/Beasleydog/christmaslights/releases/latest/download/HolidayLights.exe" download>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
+      Download for Windows
+    </a>
+    <div class="notwin" id="notwin" hidden>
+      <p>Holiday Lights is made for <b>Windows computers</b>, so it won't run on this device. Open this page on your Windows PC to grab it.</p>
+      <button class="share" id="share" type="button">Send this link to myself</button>
+      <a class="anyway" href="https://github.com/Beasleydog/christmaslights/releases/latest/download/HolidayLights.exe">or download the Windows version anyway</a>
+    </div>
+    <div class="fine">
+    <div class="meta"><b>Free</b> · about 5&nbsp;MB · no installer, just run it</div>
+    <div class="note">Windows might say it "protected your PC" the first time, since it's from a small indie developer. Click <b>More info</b> then <b>Run anyway</b>.</div>
+    </div>
+  </main>
+
+  <section class="cards">
+    <div class="card">
+      <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="#ffd27a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c3 3 4.5 5.6 4.5 8.2A4.5 4.5 0 0 1 12 15.7a4.5 4.5 0 0 1-4.5-4.5C7.5 8.6 9 6 12 3z"/><path d="M8 21h8"/><path d="M12 15.7V21"/></svg></div>
+      <h3>Light as a feather</h3>
+      <p>Drawn on your graphics chip and asleep whenever nothing's moving. It barely touches your battery, and it steps aside for games and movies.</p>
+    </div>
+    <div class="card">
+      <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="#ff8f8f" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V10"/><path d="M12 9.5a1.5 1.5 0 0 1 3 0V11"/><path d="M15 10.5a1.5 1.5 0 0 1 3 0V15a6 6 0 0 1-6 6h-.5a6 6 0 0 1-4.9-2.6L4 14.5a1.6 1.6 0 0 1 2.5-2L9 15"/></svg></div>
+      <h3>Bat them around</h3>
+      <p>Swipe your mouse through the string and the bulbs swing and settle like the real thing. Clicks pass right through to whatever's underneath.</p>
+    </div>
+    <div class="card">
+      <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="#9fe3b8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10" r="1.3" fill="#9fe3b8"/><circle cx="12" cy="7.5" r="1.3" fill="#9fe3b8"/><circle cx="15.5" cy="10" r="1.3" fill="#9fe3b8"/><path d="M12 21a2.5 2.5 0 0 1 0-5h1.5a2 2 0 0 0 2-2"/></svg></div>
+      <h3>Make it yours</h3>
+      <p>Pick a cozy preset or mix your own colors, bulb styles, twinkles and droop. Hang them along the top, down the sides, or all the way around.</p>
+    </div>
+  </section>
+
+  <section class="how">
+    <h2>Getting cozy</h2>
+    <ol>
+      <li>Download and open <b>HolidayLights.exe</b>. The lights come on right away.</li>
+      <li>Click the little bulb in your system tray (near the clock) to choose a style.</li>
+      <li>Turn on <b>Start with Windows</b> and they'll greet you every morning.</li>
+      <li>It keeps itself up to date. Nothing else to do but enjoy the glow.</li>
+    </ol>
+  </section>
+
+  <footer>Made with cocoa and too many string lights by <a href="https://samschneider.dev">Sam Schneider</a></footer>
+</div>
+
+<script>
+(() => {
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const NS = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, parent) => {
+    const n = document.createElementNS(NS, tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+  // deterministic randomness so the scene is the same on every visit
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+
+  /* ---------- Windows only ---------- */
+  const plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+  const isWindows = /win/i.test(plat) || /Windows NT/.test(navigator.userAgent);
+  if (!isWindows) {
+    document.body.classList.add("nonwin");
+    document.getElementById("notwin").hidden = false;
+    const btn = document.getElementById("share");
+    btn.addEventListener("click", async () => {
+      const data = { title: "Holiday Lights", text: "Cozy string lights for my Windows desktop", url: location.href };
+      try {
+        if (navigator.share) { await navigator.share(data); return; }
+        await navigator.clipboard.writeText(location.href);
+        btn.textContent = "Link copied!";
+      } catch (e) { /* user cancelled */ }
+    });
+  }
+
+  /* ---------- stars ---------- */
+  const stars = document.getElementById("stars");
+  for (let i = 0; i < 140; i++) {
+    const x = rnd() * 1600, y = rnd() * 470, r = rnd() < .12 ? 1.8 : .6 + rnd() * 1;
+    const c = el("circle", { cx: x, cy: y, r, fill: "#fff", class: rnd() < .5 ? "star" : "" }, stars);
+    c.style.animationDelay = (-rnd() * 4).toFixed(2) + "s";
+    c.style.opacity = (.5 + rnd() * .5).toFixed(2);
+  }
+
+  /* ---------- trees ---------- */
+  const plant = (id, n, y0, y1, h0, h1, avoid = []) => {
+    const g = document.getElementById(id);
+    const items = [];
+    for (let i = 0; i < n; i++) {
+      const x = rnd() * 1640 - 20;
+      if (avoid.some(([a, b]) => x > a && x < b)) continue;
+      const y = y0 + rnd() * (y1 - y0);
+      const h = h0 + rnd() * (h1 - h0);
+      items.push({ x, y, h });
+    }
+    items.sort((a, b) => a.y - b.y);
+    for (const t of items) el("use", { href: "#pine", x: t.x - t.h * .3, y: t.y - t.h, width: t.h * .6, height: t.h }, g);
+  };
+  plant("farTrees", 70, 610, 650, 34, 60);
+  plant("midTrees", 26, 668, 700, 60, 100, [[220, 470], [660, 860], [1060, 1360]]);
+  plant("nearTrees", 7, 718, 760, 110, 160, [[160, 1400]]);
+
+  /* ---------- eave lights on the big cabin ---------- */
+  {
+    const g = document.getElementById("eave");
+    // big cabin: x=1080, y=672, scale .78; eave from (-34,-100) to (110,-212) to (254,-100) in cabin units
+    const S = .78, ox = 1080, oy = 672;
+    const cols = ["#ff4b3e", "#3ddc6e", "#ffc23d", "#4f86ff", "#ff5fbf"];
+    const P = (u, v) => [ox + u * S, oy + v * S];
+    const pts = [];
+    for (let i = 0; i <= 14; i++) { const t = i / 14; pts.push(P(-30 + 140 * t, -98 - 112 * t + 6)); }
+    for (let i = 1; i <= 14; i++) { const t = i / 14; pts.push(P(110 + 140 * t, -210 + 112 * t + 6)); }
+    el("polyline", { points: pts.map(p => p.join(",")).join(" "), fill: "none", stroke: "#1d2a22", "stroke-width": 1.5 }, g);
+    pts.forEach(([x, y], i) => {
+      if (i % 2) return;
+      const c = cols[(i / 2) % cols.length];
+      el("circle", { cx: x, cy: y + 3, r: 7, fill: c, opacity: .28 }, g);
+      const b = el("circle", { cx: x, cy: y + 3, r: 2.6, fill: c, class: "bulb" }, g);
+      b.style.animationDelay = (-(i * .37) % 2.4).toFixed(2) + "s";
+    });
+  }
+
+  /* ---------- reindeer ---------- */
+  const deerSVG = (scarf) => `
+    <g class="bob">
+      <g class="leg b"><rect x="-36" y="-50" width="7" height="46" rx="3" fill="#6b432d"/><rect x="-37.5" y="-7" width="10" height="7" rx="2" fill="#2b1b13"/></g>
+      <g class="leg"><rect x="22" y="-50" width="7" height="46" rx="3" fill="#6b432d"/><rect x="20.5" y="-7" width="10" height="7" rx="2" fill="#2b1b13"/></g>
+      <ellipse cx="-47" cy="-66" rx="7" ry="5" fill="#f4e9da"/>
+      <ellipse cx="-2" cy="-60" rx="47" ry="21" fill="#8c5b3d"/>
+      <ellipse cx="-4" cy="-50" rx="33" ry="9" fill="#c69d74" opacity=".75"/>
+      <g class="head">
+        <path d="M28 -70 L48 -104 L64 -98 L46 -54 Z" fill="#8c5b3d"/>
+        <path d="M58 -114 C56 -132 50 -142 40 -152 M50 -138 L38 -138 M55 -127 L63 -141 M65 -114 C69 -134 77 -142 88 -152 M74 -136 L86 -135" stroke="#e6d4b4" stroke-width="4" stroke-linecap="round" fill="none"/>
+        <ellipse cx="51" cy="-113" rx="9" ry="3.6" transform="rotate(-28 51 -113)" fill="#76492f"/>
+        <ellipse cx="64" cy="-104" rx="17" ry="11" transform="rotate(18 64 -104)" fill="#8c5b3d"/>
+        <ellipse cx="79" cy="-97" rx="9" ry="7" fill="#a97553"/>
+        <circle cx="86" cy="-98" r="3" fill="#2a1a12"/>
+        <circle cx="63" cy="-108" r="2.2" fill="#1b120d"/>
+        <circle cx="63.7" cy="-108.7" r=".7" fill="#fff"/>
+        ${scarf ? `<path d="M36 -80 Q48 -72 58 -84 L61 -78 Q48 -64 33 -73 Z" fill="${scarf}"/><path d="M40 -76 L34 -54 L42 -54 L46 -74 Z" fill="${scarf}"/>` : ""}
+      </g>
+      <g class="leg"><rect x="-26" y="-50" width="7.5" height="48" rx="3" fill="#7d5036"/><rect x="-27.5" y="-7" width="10.5" height="7" rx="2" fill="#2b1b13"/></g>
+      <g class="leg b"><rect x="30" y="-50" width="7.5" height="48" rx="3" fill="#7d5036"/><rect x="28.5" y="-7" width="10.5" height="7" rx="2" fill="#2b1b13"/></g>
+    </g>`;
+  const herd = document.getElementById("deer");
+  const addDeer = ({ y, s, dir, dur, delay, scarf, still, x }) => {
+    const walker = el("g", { class: still ? "" : "walker" + (dir < 0 ? " left" : "") }, herd);
+    walker.style.setProperty("--dur", dur + "s");
+    walker.style.setProperty("--delay", delay + "s");
+    const flip = dir < 0 ? -1 : 1;
+    const g = el("g", { transform: `translate(${still ? x : 0} ${y}) scale(${s * flip} ${s})`, class: still ? "still graze" : "" }, walker);
+    g.innerHTML = deerSVG(scarf);
+    el("ellipse", { cx: 0, cy: 0, rx: 46, ry: 5, fill: "#9eabd6", opacity: .45 }, g).parentNode.insertBefore(g.lastChild, g.firstChild);
+  };
+  addDeer({ y: 806, s: .78, dir: 1, dur: 95, delay: -30, scarf: "#d23a3f" });
+  addDeer({ y: 790, s: .62, dir: 1, dur: 110, delay: -64 });
+  addDeer({ y: 772, s: .48, dir: -1, dur: 130, delay: -20 });
+  addDeer({ y: 760, s: .5, still: true, x: 520, scarf: "#2e7d4f" });
+  /* ---------- two very good dogs ---------- */
+  // curly coat = a cluster of overlapping circles
+  const curls = (cx, cy, rx, ry, r, fill, n) => {
+    let out = "";
+    for (let i = 0; i < n; i++) {
+      const a = i / n * 6.283, k = .55 + ((i * 37) % 10) / 22;
+      out += `<circle cx="${(cx + Math.cos(a) * rx * k).toFixed(1)}" cy="${(cy + Math.sin(a) * ry * k).toFixed(1)}" r="${r}" fill="${fill}"/>`;
+    }
+    return out;
+  };
+  const dogSVG = (kind) => {
+    const black = kind === "cavapoo";
+    const fur = black ? "#17171a" : "#f7f2ea";
+    const curl = black ? "#2b2b31" : "#e7dccd";
+    const shade = black ? "#0d0d0f" : "#d9ccba";
+    const rx = black ? 21 : 27, ry = black ? 11 : 16, by = black ? -25 : -27;  // the cockapoo is a big round boy
+    const legH = black ? 15 : 11;
+    const legs = (back) => [[-rx * .62, !back], [rx * .55, back]].map(([x, b]) => `<g class="leg${b ? " b" : ""}"><rect x="${x.toFixed(1)}" y="${by + ry * .4}" width="${black ? 6 : 7.5}" height="${-by - ry * .4}" rx="3" fill="${back ? shade : fur}"/><circle cx="${(x + 3.2).toFixed(1)}" cy="-1.5" r="${black ? 3.6 : 4.2}" fill="${back ? shade : fur}"/></g>`).join("");
+    const hx = rx + 6, hy = by - (black ? 12 : 13), hr = black ? 10 : 11.5;
+    return `
+    <g class="bob">
+      <ellipse cx="0" cy="0" rx="${rx + 4}" ry="3.5" fill="#8d9ad0" opacity=".45"/>
+      ${legs(true)}
+      <g class="wag">${curls(-rx - 3, by - 8, 5, 6, black ? 4 : 4.6, curl, 5)}<circle cx="${-rx - 3}" cy="${by - 8}" r="${black ? 4 : 4.6}" fill="${fur}"/></g>
+      <ellipse cx="0" cy="${by}" rx="${rx}" ry="${ry}" fill="${fur}"/>
+      ${curls(0, by, rx, ry, black ? 5.5 : 5.5, curl, black ? 14 : 16)}
+      ${curls(0, by - 2, rx * .7, ry * .6, black ? 4.5 : 6, fur, 10)}
+      ${legs(false)}
+      <circle cx="${hx}" cy="${hy}" r="${hr}" fill="${fur}"/>
+      ${curls(hx - 1, hy - 3, hr * .85, hr * .7, black ? 3.6 : 4.2, curl, 9)}
+      <ellipse cx="${hx + hr * .82}" cy="${hy + 3}" rx="${hr * .55}" ry="${hr * .42}" fill="${black ? "#1f1f23" : "#efe6d9"}"/>
+      ${black ? `<ellipse cx="${hx + hr * .5}" cy="${hy + hr * .78}" rx="${hr * .45}" ry="${hr * .32}" fill="#f4f1ec"/>` : ""}
+      <circle cx="${hx + hr * 1.32}" cy="${hy + 2}" r="${black ? 2 : 2.4}" fill="#0b0b0c"/>
+      <circle cx="${hx + hr * .35}" cy="${hy - 2}" r="${black ? 1.5 : 1.8}" fill="${black ? "#e8e8ea" : "#1a1410"}"/>
+      ${black ? "" : `<circle cx="${hx + hr * .35 + .5}" cy="${hy - 2.5}" r=".6" fill="#fff"/>`}
+      <ellipse cx="${hx - hr * .5}" cy="${hy + hr * .45}" rx="${hr * (black ? .42 : .5)}" ry="${hr * (black ? .9 : 1.05)}" fill="${black ? "#101012" : "#e2cfb3"}" transform="rotate(12 ${hx - hr * .5} ${hy + hr * .45})"/>
+      ${curls(hx - hr * .5, hy + hr * .7, hr * .32, hr * .62, black ? 2.6 : 3.2, black ? "#232327" : "#d8c2a2", 7)}
+      ${black ? "" : `<path d="M${hx + hr * 1.05} ${hy + hr * .62} q2 4 4.5 .5" fill="#f08a96"/>`}
+    </g>`;
+  };
+  const dogs = document.getElementById("dogs");
+  const addDog = (kind, y, s, dur, delay) => {
+    const walker = el("g", { class: "walker dog" }, dogs);
+    walker.style.setProperty("--dur", dur + "s");
+    walker.style.setProperty("--delay", delay + "s");
+    const g = el("g", { transform: `translate(0 ${y}) scale(${s})` }, walker);
+    g.innerHTML = dogSVG(kind);
+  };
+  // the cockapoo trots along a little behind his buddy
+  addDog("cavapoo", 714, .62, 150, -40);
+  addDog("cockapoo", 716, .62, 150, -44.5);
+
+  if (reduce) {
+    herd.querySelectorAll(".walker").forEach((w, i) => w.style.transform = `translateX(${380 + i * 420}px)`);
+    dogs.querySelectorAll(".walker").forEach((w, i) => w.style.transform = `translateX(${900 + i * 60}px)`);
+  }
+
+  /* ---------- snowfall ---------- */
+  const cv = document.getElementById("snow");
+  const ctx = cv.getContext("2d");
+  let W = 0, H = 0, flakes = [];
+  const resize = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    cv.style.width = W + "px"; cv.style.height = H + "px";
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const n = Math.min(260, Math.round(W * H / 6500));
+    flakes = Array.from({ length: n }, () => {
+      const z = Math.random();
+      return { x: Math.random() * W, y: Math.random() * H, z, r: .7 + z * 2.6, vy: 18 + z * 46, ph: Math.random() * 6.28, sw: 8 + z * 22 };
+    });
+  };
+  resize();
+  addEventListener("resize", resize);
+  let last = performance.now(), wind = 0;
+  const drawSnow = (now) => {
+    const dt = Math.min(.05, (now - last) / 1000); last = now;
+    wind = Math.sin(now / 9000) * 14;
+    ctx.clearRect(0, 0, W, H);
+    for (const f of flakes) {
+      f.y += f.vy * dt;
+      f.ph += dt * (.6 + f.z);
+      const x = f.x + Math.sin(f.ph) * f.sw + wind * f.z * (now / 1000 % 1000) * 0;
+      f.x += wind * f.z * dt;
+      if (f.y > H + 6) { f.y = -6; f.x = Math.random() * W; }
+      if (f.x > W + 30) f.x = -30; else if (f.x < -30) f.x = W + 30;
+      ctx.globalAlpha = .35 + f.z * .6;
+      ctx.beginPath(); ctx.arc(x, f.y, f.r, 0, 6.283); ctx.fillStyle = "#fff"; ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  };
+
+  /* ---------- the interactive string across the top ---------- */
+  const svg = document.getElementById("string");
+  const COLS = ["#ff3b2f", "#26d65c", "#3b74ff", "#ffb020", "#ff47b5"];
+  let bulbs = [], wireEl = null, defsDone = false;
+  const buildString = () => {
+    svg.innerHTML = "";
+    const w = innerWidth;
+    svg.setAttribute("viewBox", `0 0 ${w} 150`);
+    const defs = el("defs", {}, svg);
+    COLS.forEach((c, i) => {
+      const g = el("radialGradient", { id: "g" + i }, defs);
+      el("stop", { offset: 0, "stop-color": c, "stop-opacity": .75 }, g);
+      el("stop", { offset: .45, "stop-color": c, "stop-opacity": .22 }, g);
+      el("stop", { offset: 1, "stop-color": c, "stop-opacity": 0 }, g);
+      const gl = el("radialGradient", { id: "b" + i, cx: .45, cy: .4, r: .7 }, defs);
+      el("stop", { offset: 0, "stop-color": "#fffaf0" }, gl);
+      el("stop", { offset: .35, "stop-color": c }, gl);
+      el("stop", { offset: 1, "stop-color": c, "stop-opacity": .9 }, gl);
+    });
+    const swag = Math.max(170, Math.min(300, w / 5));
+    const n = Math.max(1, Math.round(w / swag)), sw = w / n, sag = 26;
+    const yAt = x => { const t = (x % sw) / sw; return 6 + sag * 4 * t * (1 - t); };
+    let d = "";
+    for (let x = 0; x <= w; x += 4) d += (x ? "L" : "M") + x + " " + yAt(x).toFixed(1);
+    el("path", { d, fill: "none", stroke: "rgba(0,0,0,.25)", "stroke-width": 4 }, svg);
+    wireEl = el("path", { d, fill: "none", stroke: "#1d4a2e", "stroke-width": 2.2 }, svg);
+    const spacing = w < 600 ? 40 : 46;
+    const count = Math.floor(w / spacing);
+    const first = (w - (count - 1) * spacing) / 2;
+    const glowLayer = el("g", {}, svg), bulbLayer = el("g", {}, svg);
+    bulbs = [];
+    for (let i = 0; i < count; i++) {
+      const x = first + i * spacing, y = yAt(x);
+      const ci = i % COLS.length;
+      const rest = (Math.sin(i * 12.9898) * 43758.5453 % 1) * .22;
+      const glow = el("circle", { r: 30, fill: `url(#g${ci})` }, glowLayer);
+      const g = el("g", {}, bulbLayer);
+      el("rect", { x: -4.2, y: -2, width: 8.4, height: 12, rx: 2, fill: "#1f4d31" }, g);
+      el("rect", { x: -2.6, y: -1, width: 1.6, height: 10, rx: .8, fill: "#3f7a55" }, g);
+      el("path", { d: "M0 9 C9 9 11.5 17 11.5 22 C11.5 29 5 35 0 41 C-5 35 -11.5 29 -11.5 22 C-11.5 17 -9 9 0 9 Z", fill: `url(#b${ci})` }, g);
+      el("ellipse", { cx: -4.5, cy: 18, rx: 2.2, ry: 5, fill: "#fff", opacity: .55, transform: "rotate(18 -4.5 18)" }, g);
+      bulbs.push({ x, y, g, glow, th: rest, rest, om: 0, ph: Math.random() * 6.28, f: .6 + Math.random() });
+    }
+  };
+  buildString();
+  addEventListener("resize", buildString);
+
+  let mx = -999, my = -999, pmx = -999, pmy = -999, mvx = 0, mvy = 0;
+  addEventListener("pointermove", e => { mx = e.clientX; my = e.clientY + scrollY; });
+  addEventListener("pointerleave", () => { mx = my = -999; });
+
+  const stepString = (now, dt) => {
+    // cursor velocity
+    if (pmx > -900 && mx > -900) { mvx = (mx - pmx) / Math.max(dt, .001); mvy = (my - pmy) / Math.max(dt, .001); } else { mvx = mvy = 0; }
+    pmx = mx; pmy = my;
+    const t = now / 1000;
+    for (const b of bulbs) {
+      // hinge at (x,y), bulb centre ~24px down the rotated axis
+      const cx = b.x - Math.sin(b.th) * 24, cy = b.y + Math.cos(b.th) * 24;
+      const dx = mx - cx, dy = my - cy, dist = Math.hypot(dx, dy);
+      if (dist < 34) {
+        const f = (1 - dist / 34) ** 1.5;
+        const dirx = -Math.sin(b.th), diry = Math.cos(b.th);
+        b.om += (dirx * mvy - diry * mvx) / 24 * f * .022;
+      }
+      const sub = 4, h = dt / sub;
+      for (let k = 0; k < sub; k++) {
+        b.om += (-110 * Math.sin(b.th - b.rest) - 2.6 * b.om) * h;
+        b.om = Math.max(-30, Math.min(30, b.om));
+        b.th += b.om * h;
+      }
+      const tw = reduce ? 1 : .8 + .2 * Math.sin(t * b.f + b.ph) * Math.sin(t * b.f * .63 + b.ph * 2);
+      b.g.setAttribute("transform", `translate(${b.x} ${b.y}) rotate(${(b.th * 57.2958).toFixed(2)})`);
+      b.glow.setAttribute("cx", (b.x - Math.sin(b.th) * 25).toFixed(1));
+      b.glow.setAttribute("cy", (b.y + Math.cos(b.th) * 25).toFixed(1));
+      b.glow.setAttribute("opacity", tw.toFixed(3));
+    }
+  };
+
+  let lastT = performance.now();
+  const frame = (now) => {
+    const dt = Math.min(.05, (now - lastT) / 1000); lastT = now;
+    if (!reduce) drawSnow(now);
+    stepString(now, dt);
+    requestAnimationFrame(frame);
+  };
+  if (reduce) { drawSnow(performance.now()); }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
