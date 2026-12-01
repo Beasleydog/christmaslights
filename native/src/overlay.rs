@@ -1,0 +1,1012 @@
+//! The always-running lights process: transparent click-through strip windows
+//! along the screen edges, a tray icon, and a tiny frame scheduler that sleeps
+//! completely whenever nothing on screen is changing.
+
+use crate::anim::{self, Quirks};
+use crate::config::{self, Placement, Settings};
+use crate::gfx::{self, Gpu, GpuSprites, Surface};
+use crate::physics::Sim;
+use crate::platform::{self, *};
+use crate::sprites;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use windows::core::{w, Result, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const OVERLAY_CLASS: PCWSTR = w!("HolidayLights.Strip");
+const WM_TRAY: u32 = WM_APP + 1;
+
+enum Ev {
+    Tray(u32),
+    Copy(usize, Vec<u8>),
+    Display,
+    ShowSettings,
+    TaskbarCreated,
+}
+
+thread_local! {
+    static EVENTS: RefCell<VecDeque<Ev>> = RefCell::new(VecDeque::new());
+}
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+fn push(ev: Ev) {
+    EVENTS.with(|q| q.borrow_mut().push_back(ev));
+}
+
+unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            push(Ev::Tray((lp.0 as u32) & 0xFFFF));
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            let cds = &*(lp.0 as *const COPYDATASTRUCT);
+            let bytes = if cds.cbData > 0 && !cds.lpData.is_null() {
+                std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize).to_vec()
+            } else {
+                Vec::new()
+            };
+            push(Ev::Copy(cds.dwData, bytes));
+            LRESULT(1)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            push(Ev::Display);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wp.0 as u32 == SPI_SETWORKAREA.0 {
+                push(Ev::Display);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        m if m == WM_APP_SHOW_SETTINGS => {
+            push(Ev::ShowSettings);
+            LRESULT(0)
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            push(Ev::TaskbarCreated);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Top,
+    Left,
+    Right,
+}
+
+impl Side {
+    fn to_win(self, w: f32, u: f32, v: f32) -> (f32, f32) {
+        match self {
+            Side::Top => (u, v),
+            Side::Left => (v, u),
+            Side::Right => (w - v, u),
+        }
+    }
+    fn dir_win(self, du: f32, dv: f32) -> (f32, f32) {
+        match self {
+            Side::Top => (du, dv),
+            Side::Left => (dv, du),
+            Side::Right => (-dv, du),
+        }
+    }
+    fn to_run(self, w: f32, x: f32, y: f32) -> (f32, f32) {
+        match self {
+            Side::Top => (x, y),
+            Side::Left => (y, x),
+            Side::Right => (y, w - x),
+        }
+    }
+}
+
+struct Bulb {
+    u: f32,
+    idx: u32,
+    q: Quirks,
+}
+
+struct Strip {
+    hwnd: HWND,
+    surface: Option<Surface>,
+    side: Side,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    dpi: u32,
+    len: f32,
+    bulbs: Vec<Bulb>,
+    sim: Option<Sim>,
+    wire: Vec<ID2D1PathGeometry>,
+    wire_stale: bool,
+    wire_w: f32,
+}
+
+impl Drop for Strip {
+    fn drop(&mut self) {
+        self.surface = None;
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// Planned geometry for one strip (computed before touching any windows).
+struct Plan {
+    side: Side,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    dpi: u32,
+}
+
+#[derive(Clone, Copy)]
+struct MonitorInfo {
+    work: RECT,
+    dpi: u32,
+    primary: bool,
+}
+
+fn monitors() -> Vec<MonitorInfo> {
+    unsafe extern "system" fn cb(h: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let v = &mut *(data.0 as *mut Vec<MonitorInfo>);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(h, &mut mi).as_bool() {
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            v.push(MonitorInfo { work: mi.rcWork, dpi: dx.max(48), primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 });
+        }
+        true.into()
+    }
+    let mut v: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+/// Normalised catenary swag: 0 at the hang points, 1 at the lowest point.
+fn swag(t: f32) -> f32 {
+    let a = 1.25f32;
+    (a.cosh() - (a * (2.0 * t - 1.0)).cosh()) / (a.cosh() - 1.0)
+}
+
+struct SpriteEntry {
+    gpu: GpuSprites,
+    reach: f32,
+}
+
+pub struct App {
+    hinst: HINSTANCE,
+    controller: HWND,
+    settings: Settings,
+    gpu: Option<Gpu>,
+    gpu_lost: bool,
+    strips: Vec<Strip>,
+    sprites: HashMap<u32, SpriteEntry>,
+    sprite_key: (config::BulbStyle, u32, config::WireColor),
+    hidden_for_fullscreen: bool,
+    dirty: bool,
+    pending_rebuild: Option<Instant>,
+    start: Instant,
+    tray_icon: HICON,
+    tray_added: bool,
+}
+
+impl App {
+    fn time(&self) -> f32 {
+        (self.start.elapsed().as_secs_f64() % 86_400.0) as f32
+    }
+
+    fn sprite_for(&mut self, dpi: u32) -> Option<&SpriteEntry> {
+        let key = (self.settings.bulb_style, (self.settings.bulb_size * 1000.0) as u32, self.settings.wire_color);
+        if key != self.sprite_key {
+            self.sprites.clear();
+            self.sprite_key = key;
+        }
+        if !self.sprites.contains_key(&dpi) {
+            let u = self.settings.bulb_size * dpi as f32 / 96.0;
+            let set = sprites::build(self.settings.bulb_style, u, self.settings.wire_color.rgb());
+            let gpu = self.gpu.as_ref()?.upload_set(&set).ok()?;
+            self.sprites.insert(dpi, SpriteEntry { gpu, reach: set.reach });
+        }
+        self.sprites.get(&dpi)
+    }
+
+    fn plan(&mut self) -> Vec<Plan> {
+        let mut out = Vec::new();
+        let mons = monitors();
+        let all = self.settings.all_monitors;
+        for m in mons.iter().filter(|m| all || m.primary) {
+            let scale = m.dpi as f32 / 96.0;
+            let reach = match self.sprite_for(m.dpi) {
+                Some(s) => s.reach,
+                None => continue,
+            };
+            let sag = if self.settings.placement == Placement::Top { self.settings.sag } else { self.settings.sag * 0.6 };
+            let thick = (5.0 * scale + sag * scale + reach + 6.0 * scale).ceil() as i32;
+            let wr = m.work;
+            let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+            let top = matches!(self.settings.placement, Placement::Top | Placement::Frame);
+            let sides = matches!(self.settings.placement, Placement::Sides | Placement::Frame);
+            let top_thick = if top { (5.0 * scale + self.settings.sag * scale + reach + 6.0 * scale).ceil() as i32 } else { 0 };
+            if top {
+                out.push(Plan { side: Side::Top, x: wr.left, y: wr.top, w: ww as u32, h: top_thick.min(wh) as u32, dpi: m.dpi });
+            }
+            if sides {
+                let off = if top { (top_thick as f32 * 0.55) as i32 } else { 0 };
+                let h = (wh - off).max(1) as u32;
+                let t = thick.min(ww / 2);
+                out.push(Plan { side: Side::Left, x: wr.left, y: wr.top + off, w: t as u32, h, dpi: m.dpi });
+                out.push(Plan { side: Side::Right, x: wr.right - t, y: wr.top + off, w: t as u32, h, dpi: m.dpi });
+            }
+        }
+        out
+    }
+
+    fn create_strip_window(&self, p: &Plan) -> Result<HWND> {
+        unsafe {
+            let ex = WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE;
+            let hwnd = CreateWindowExW(
+                ex,
+                OVERLAY_CLASS,
+                w!("Holiday Lights Strip"),
+                WS_POPUP,
+                p.x,
+                p.y,
+                p.w as i32,
+                p.h as i32,
+                None,
+                None,
+                self.hinst,
+                None,
+            )?;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            Ok(hwnd)
+        }
+    }
+
+    /// Recompute layout. Reuses existing windows when the strip count matches so
+    /// slider drags update live without flicker.
+    fn rebuild(&mut self) {
+        self.pending_rebuild = None;
+        self.dirty = true;
+        if !self.settings.enabled || self.gpu.is_none() {
+            self.strips.clear();
+            return;
+        }
+        let plans = self.plan();
+        if plans.len() != self.strips.len() {
+            self.strips.clear();
+        }
+        let reuse = !self.strips.is_empty();
+        let mut new_strips: Vec<Strip> = Vec::new();
+        let old: Vec<Strip> = std::mem::take(&mut self.strips);
+        let mut old_iter = old.into_iter();
+        for p in &plans {
+            let mut strip = if reuse {
+                let mut s = old_iter.next().unwrap();
+                unsafe {
+                    let _ = SetWindowPos(
+                        s.hwnd,
+                        HWND_TOPMOST,
+                        p.x,
+                        p.y,
+                        p.w as i32,
+                        p.h as i32,
+                        SWP_NOACTIVATE,
+                    );
+                }
+                if s.w != p.w || s.h != p.h {
+                    // size changed: release the old swap chain + composition target
+                    unsafe { self.gpu.as_ref().unwrap().dc.SetTarget(None) };
+                    s.surface = None;
+                    unsafe {
+                        let _ = self.gpu.as_ref().unwrap().dcomp.Commit();
+                    }
+                }
+                s.w = p.w;
+                s.h = p.h;
+                s.x = p.x;
+                s.y = p.y;
+                s.dpi = p.dpi;
+                s
+            } else {
+                let hwnd = match self.create_strip_window(p) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                };
+                Strip { hwnd, surface: None, side: p.side, x: p.x, y: p.y, w: p.w, h: p.h, dpi: p.dpi, len: 0.0, bulbs: vec![], sim: None, wire: vec![], wire_stale: true, wire_w: 1.0 }
+            };
+            if strip.surface.is_none() {
+                let gpu = self.gpu.as_ref().unwrap();
+                match gpu.create_surface(strip.hwnd, p.w, p.h) {
+                    Ok(s) => strip.surface = Some(s),
+                    Err(_) => {
+                        self.gpu_lost = true;
+                        continue;
+                    }
+                }
+            }
+            self.layout_strip(&mut strip, p.side);
+            if !self.hidden_for_fullscreen {
+                unsafe {
+                    let _ = ShowWindow(strip.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            new_strips.push(strip);
+        }
+        self.strips = new_strips;
+    }
+
+    fn layout_strip(&self, strip: &mut Strip, side: Side) {
+        let s = &self.settings;
+        let scale = strip.dpi as f32 / 96.0;
+        let (w, h) = (strip.w as f32, strip.h as f32);
+        let len = if side == Side::Top { w } else { h };
+        let pin = 5.0 * scale;
+        let sag = (if side == Side::Top { s.sag } else { s.sag * 0.6 }) * scale;
+        let n_swags = ((len / (s.swag_width * scale)).round()).max(1.0);
+        let sw = len / n_swags;
+        let v_at = |u: f32| -> f32 {
+            let t = (u.rem_euclid(sw)) / sw;
+            pin + sag * swag(t)
+        };
+        strip.side = side;
+        strip.len = len;
+        strip.wire_w = 1.55 * scale;
+        strip.wire_stale = true;
+
+        let spacing = s.spacing * scale;
+        let count = ((len / spacing).floor() as u32).max(1);
+        let first = (len - (count as f32 - 1.0) * spacing) * 0.5;
+        let side_seed = match side {
+            Side::Top => 0u32,
+            Side::Left => 10_000,
+            Side::Right => 20_000,
+        };
+        let mut rest = Vec::new();
+        strip.bulbs = (0..count)
+            .map(|i| {
+                let u = first + i as f32 * spacing;
+                let dv = v_at(u + 0.5) - v_at(u - 0.5);
+                let q = Quirks::new(side_seed + i);
+                // mostly gravity, partly perpendicular to the wire, plus a quirk
+                let nl = (1.0 + dv * dv).sqrt();
+                let (pu, pv) = (-dv / nl, 1.0 / nl);
+                let (mut du, mut dvv) = (pu * 0.45, 0.55 + pv * 0.45);
+                let l = (du * du + dvv * dvv).sqrt();
+                du /= l;
+                dvv /= l;
+                let (c, sn) = (q.tilt.cos(), q.tilt.sin());
+                rest.push((u, du * c - dvv * sn, du * sn + dvv * c));
+                Bulb { u, idx: i, q }
+            })
+            .collect();
+        let reach = 15.0 * s.bulb_size * scale;
+        strip.sim = Some(Sim::new(len, pin, sag, sw, scale, &rest, reach));
+        let _ = (w, h);
+    }
+
+    fn rebuild_wire(&self, strip: &mut Strip) {
+        let Some(sim) = strip.sim.as_ref() else { return };
+        let scale = strip.dpi as f32 / 96.0;
+        let w = strip.w as f32;
+        let side = strip.side;
+        let step = 2.0 * scale;
+        let twist = 3.2 * scale;
+        let amp = 0.9 * scale;
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let mut u = -4.0 * scale;
+        while u <= strip.len + 4.0 * scale {
+            let (pu, pv) = sim.wire_at(u);
+            let (qu, qv) = sim.wire_at(u + 1.0);
+            let (tu, tv) = (qu - pu, qv - pv);
+            let tl = (tu * tu + tv * tv).sqrt().max(1e-3);
+            let (nu, nv) = (-tv / tl, tu / tl);
+            let o = amp * (u / twist).sin();
+            a.push(side.to_win(w, pu + nu * o, pv + nv * o));
+            b.push(side.to_win(w, pu - nu * o, pv - nv * o));
+            u += step;
+        }
+        let gpu = self.gpu.as_ref().unwrap();
+        strip.wire = [a, b].iter().filter_map(|pts| gpu.polyline(pts).ok()).collect();
+        strip.wire_stale = false;
+    }
+
+    /// Feed the cursor to every strip and advance physics. Returns true if anything moves.
+    fn step_physics(&mut self, dt: f32) -> bool {
+        if !self.settings.physics {
+            return false;
+        }
+        let mut pt = POINT::default();
+        let have = unsafe { GetCursorPos(&mut pt).is_ok() };
+        let mut any = false;
+        for st in &mut self.strips {
+            let Some(sim) = st.sim.as_mut() else { continue };
+            let margin = 40;
+            let inside = have
+                && pt.x >= st.x - margin
+                && pt.x < st.x + st.w as i32 + margin
+                && pt.y >= st.y - margin
+                && pt.y < st.y + st.h as i32 + margin;
+            let cur = if inside {
+                Some(st.side.to_run(st.w as f32, (pt.x - st.x) as f32, (pt.y - st.y) as f32))
+            } else {
+                None
+            };
+            let us: Vec<f32> = st.bulbs.iter().map(|b| b.u).collect();
+            sim.poke(cur, dt, &us);
+            sim.step(dt);
+            if sim.is_awake() {
+                st.wire_stale = true;
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn physics_awake(&self) -> bool {
+        self.strips.iter().any(|s| s.sim.as_ref().is_some_and(|m| m.is_awake()))
+    }
+
+    fn cursor_near(&self) -> bool {
+        if !self.settings.physics {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_err() } {
+            return false;
+        }
+        self.strips.iter().any(|st| {
+            pt.x >= st.x - 40 && pt.x < st.x + st.w as i32 + 40 && pt.y >= st.y - 40 && pt.y < st.y + st.h as i32 + 40
+        })
+    }
+
+    fn render(&mut self) {
+        if self.gpu.is_none() || self.strips.is_empty() || self.hidden_for_fullscreen {
+            return;
+        }
+        let t = self.time();
+        let s = self.settings.clone();
+        let palette = s.palette.colors(&s.custom_colors);
+        let wire = s.wire_color.rgb();
+        let mut failed = false;
+        // make sure sprites exist for all DPIs before borrowing immutably
+        let dpis: Vec<u32> = self.strips.iter().map(|st| st.dpi).collect();
+        for d in dpis {
+            if self.sprite_for(d).is_none() {
+                return;
+            }
+        }
+        let mut strips = std::mem::take(&mut self.strips);
+        for st in &mut strips {
+            if st.wire_stale {
+                self.rebuild_wire(st);
+            }
+        }
+        self.strips = strips;
+        let gpu = self.gpu.as_ref().unwrap();
+        let dc = &gpu.dc;
+        let brush = &gpu.brush;
+        unsafe {
+            for strip in &self.strips {
+                let Some(surf) = strip.surface.as_ref() else { continue };
+                let sp = &self.sprites[&strip.dpi].gpu;
+                dc.SetTarget(&surf.bitmap);
+                dc.BeginDraw();
+                dc.Clear(Some(&gfx::color(0.0, 0.0, 0.0, 0.0)));
+                dc.SetTransform(&gfx::identity());
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                // wire: soft shadow, two strands, specular sheen
+                let sh = strip.wire_w;
+                brush.SetColor(&gfx::color(0.0, 0.0, 0.0, 0.22));
+                for g in &strip.wire {
+                    dc.DrawGeometry(g, brush, sh * 2.2, &gpu.round);
+                }
+                for (k, g) in strip.wire.iter().enumerate() {
+                    let d = if k == 0 { 1.0 } else { 0.78 };
+                    brush.SetColor(&gfx::color(wire[0] * d, wire[1] * d, wire[2] * d, 1.0));
+                    dc.DrawGeometry(g, brush, sh, &gpu.round);
+                }
+                let hl = |c: f32| (c * 1.6 + 0.16).min(1.0);
+                brush.SetColor(&gfx::color(hl(wire[0]), hl(wire[1]), hl(wire[2]), 0.55));
+                if let Some(g) = strip.wire.first() {
+                    dc.DrawGeometry(g, brush, sh * 0.35, &gpu.round);
+                }
+
+                // per-bulb pose for this frame
+                let sw_ = strip.w as f32;
+                let mats: Vec<Matrix3x2> = (0..strip.bulbs.len())
+                    .map(|i| {
+                        let ((pu, pv), (du, dv)) = strip.sim.as_ref().unwrap().bulb_pose(i, strip.bulbs[i].u);
+                        let (px, py) = strip.side.to_win(sw_, pu, pv);
+                        let (dx, dy) = strip.side.dir_win(du, dv);
+                        Matrix3x2 { M11: dy, M12: -dx, M21: dx, M22: dy, M31: px, M32: py }
+                    })
+                    .collect();
+                // per-bulb state for this frame
+                let state: Vec<([f32; 3], f32)> = strip
+                    .bulbs
+                    .iter()
+                    .map(|b| {
+                        (
+                            anim::color(&s, &palette, t, b.idx, &b.q),
+                            anim::intensity(s.pattern, s.speed, t, b.idx, &b.q),
+                        )
+                    })
+                    .collect();
+
+                // halos (additive light)
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+                for (m, (c, v)) in mats.iter().zip(&state) {
+                    let k = v.powf(1.5) * s.brightness * 1.05;
+                    if k < 0.01 {
+                        continue;
+                    }
+                    dc.SetTransform(m);
+                    brush.SetColor(&gfx::color(c[0], c[1], c[2], k.min(1.0)));
+                    dc.FillOpacityMask(&sp.glow.bmp, brush, Some(&sp.glow.rect), None);
+                }
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+
+                // glass, filament, shading, socket
+                for (m, (c, v)) in mats.iter().zip(&state) {
+                    dc.SetTransform(m);
+                    let lit = |x: f32| (x * 1.05 + 0.02).min(1.0);
+                    let off = |x: f32| x * 0.26 + 0.035;
+                    let mix = |x: f32| off(x) + (lit(x) - off(x)) * v;
+                    brush.SetColor(&gfx::color(mix(c[0]), mix(c[1]), mix(c[2]), 0.94));
+                    dc.FillOpacityMask(&sp.body.bmp, brush, Some(&sp.body.rect), None);
+                    let core = (v * (0.70 + 0.30 * s.brightness.min(1.2))).min(1.0);
+                    if core > 0.01 {
+                        dc.DrawBitmap(&sp.core.bmp, Some(&sp.core.rect), core, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    }
+                    dc.DrawBitmap(&sp.shade.bmp, Some(&sp.shade.rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    dc.DrawBitmap(&sp.socket.bmp, Some(&sp.socket.rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                }
+
+                if dc.EndDraw(None, None).is_err() {
+                    failed = true;
+                }
+                if surf.swap.Present(0, DXGI_PRESENT(0)).is_err() {
+                    failed = true;
+                }
+            }
+            dc.SetTarget(None);
+        }
+        if failed {
+            self.gpu_lost = true;
+        }
+    }
+
+    fn set_visible(&mut self, vis: bool) {
+        for s in &self.strips {
+            unsafe {
+                let _ = ShowWindow(s.hwnd, if vis { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+    }
+
+    fn housekeeping(&mut self) {
+        // hide while a fullscreen game / video / presentation is in front
+        let busy = if self.settings.hide_fullscreen {
+            matches!(
+                unsafe { SHQueryUserNotificationState() },
+                Ok(QUNS_BUSY) | Ok(QUNS_RUNNING_D3D_FULL_SCREEN) | Ok(QUNS_PRESENTATION_MODE)
+            )
+        } else {
+            false
+        };
+        if busy != self.hidden_for_fullscreen {
+            self.hidden_for_fullscreen = busy;
+            self.set_visible(!busy);
+            self.dirty = true;
+        }
+        // stay above other topmost windows (e.g. after a toast or the taskbar pops)
+        if !self.hidden_for_fullscreen {
+            for s in &self.strips {
+                unsafe {
+                    let _ = SetWindowPos(s.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, new: Settings) {
+        let new = new.sanitized();
+        let old = std::mem::replace(&mut self.settings, new.clone());
+        if old.start_with_windows != new.start_with_windows {
+            platform::set_autostart(new.start_with_windows);
+        }
+        let layout = old.enabled != new.enabled
+            || old.placement != new.placement
+            || old.all_monitors != new.all_monitors
+            || old.bulb_style != new.bulb_style
+            || old.bulb_size != new.bulb_size
+            || old.spacing != new.spacing
+            || old.sag != new.sag
+            || old.swag_width != new.swag_width
+            || old.wire_color != new.wire_color
+            || old.physics != new.physics;
+        if layout {
+            self.rebuild();
+        }
+        self.dirty = true;
+        self.update_tray();
+    }
+
+    // ---- tray ----------------------------------------------------------------
+
+    fn nid(&self) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.controller,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: self.tray_icon,
+            ..Default::default()
+        };
+        let tip = if self.settings.enabled { "Holiday Lights - glowing" } else { "Holiday Lights - off" };
+        for (i, c) in tip.encode_utf16().take(127).enumerate() {
+            nid.szTip[i] = c;
+        }
+        nid
+    }
+
+    fn add_tray(&mut self) {
+        let nid = self.nid();
+        self.tray_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+    }
+
+    fn update_tray(&mut self) {
+        if self.tray_added {
+            let nid = self.nid();
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+        }
+    }
+
+    fn balloon(&self, title: &str, text: &str) {
+        let mut nid = self.nid();
+        nid.uFlags = NIF_INFO;
+        for (i, c) in title.encode_utf16().take(63).enumerate() {
+            nid.szInfoTitle[i] = c;
+        }
+        for (i, c) in text.encode_utf16().take(255).enumerate() {
+            nid.szInfo[i] = c;
+        }
+        nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn remove_tray(&mut self) {
+        if self.tray_added {
+            let nid = self.nid();
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.tray_added = false;
+        }
+    }
+
+    fn show_settings(&self) {
+        if !platform::focus_settings_window() {
+            platform::spawn_self(&["--settings"]);
+        }
+    }
+
+    fn tray_menu(&mut self) -> bool {
+        const ID_SETTINGS: usize = 1;
+        const ID_TOGGLE: usize = 2;
+        const ID_QUIT: usize = 9;
+        const ID_PATTERN: usize = 100;
+        const ID_PALETTE: usize = 200;
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return true };
+            let pat = CreatePopupMenu().unwrap();
+            let pal = CreatePopupMenu().unwrap();
+            let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+            for (i, p) in config::Pattern::ALL.iter().enumerate() {
+                let fl = if *p == self.settings.pattern { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let t = wide(p.label());
+                let _ = AppendMenuW(pat, fl, ID_PATTERN + i, PCWSTR(t.as_ptr()));
+            }
+            for (i, p) in config::PaletteId::ALL.iter().enumerate() {
+                let fl = if *p == self.settings.palette { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let t = wide(p.label());
+                let _ = AppendMenuW(pal, fl, ID_PALETTE + i, PCWSTR(t.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Open Holiday Lights..."));
+            let toggle = if self.settings.enabled { w!("Turn lights off") } else { w!("Turn lights on") };
+            let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, toggle);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_POPUP, pat.0 as usize, w!("Pattern"));
+            let _ = AppendMenuW(menu, MF_POPUP, pal.0 as usize, w!("Colors"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
+            let _ = SetMenuDefaultItem(menu, ID_SETTINGS as u32, 0);
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.controller);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                0,
+                self.controller,
+                None,
+            )
+            .0 as usize;
+            let _ = PostMessageW(self.controller, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            let mut s = self.settings.clone();
+            match cmd {
+                ID_SETTINGS => self.show_settings(),
+                ID_TOGGLE => s.enabled = !s.enabled,
+                ID_QUIT => return false,
+                c if (ID_PATTERN..ID_PATTERN + 50).contains(&c) => s.pattern = config::Pattern::ALL[c - ID_PATTERN],
+                c if (ID_PALETTE..ID_PALETTE + 50).contains(&c) => s.palette = config::PaletteId::ALL[c - ID_PALETTE],
+                _ => {}
+            }
+            if s != self.settings {
+                config::save(&s);
+                self.apply(s);
+            }
+        }
+        true
+    }
+
+    /// Returns false when the app should exit.
+    fn handle(&mut self, ev: Ev) -> bool {
+        match ev {
+            Ev::Tray(m) => match m {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => self.show_settings(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => return self.tray_menu(),
+                _ => {}
+            },
+            Ev::Copy(COPY_SETTINGS, bytes) => {
+                if let Ok(s) = serde_json::from_slice::<Settings>(&bytes) {
+                    self.apply(s);
+                }
+            }
+            Ev::Copy(COPY_QUIT, _) => return false,
+            Ev::Copy(..) => {}
+            Ev::Display => self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400)),
+            Ev::ShowSettings => self.show_settings(),
+            Ev::TaskbarCreated => self.add_tray(),
+        }
+        true
+    }
+}
+
+pub fn run() {
+    unsafe {
+        // ---- single instance --------------------------------------------------
+        let _mutex = CreateMutexW(None, true, w!("Local\\HolidayLights.Overlay"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            platform::ask_controller_to_show_settings();
+            return;
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(controller_proc),
+            hInstance: hinst,
+            lpszClassName: MSG_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let wc2 = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(strip_proc),
+            hInstance: hinst,
+            lpszClassName: OVERLAY_CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc2);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+
+        let controller = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            MSG_CLASS,
+            w!("Holiday Lights Controller"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .expect("controller window");
+
+        let tray_icon = LoadImageW(
+            hinst,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+
+        let (settings, existed) = config::load();
+        if !existed {
+            config::save(&settings);
+        }
+
+        let mut app = App {
+            hinst,
+            controller,
+            settings,
+            gpu: Gpu::new().ok(),
+            gpu_lost: false,
+            strips: Vec::new(),
+            sprites: HashMap::new(),
+            sprite_key: (config::BulbStyle::Classic, 0, config::WireColor::Green),
+            hidden_for_fullscreen: false,
+            dirty: true,
+            pending_rebuild: None,
+            start: Instant::now(),
+            tray_icon,
+            tray_added: false,
+        };
+        app.add_tray();
+        app.housekeeping();
+        app.rebuild();
+        if !existed {
+            app.balloon(
+                "Holiday Lights is glowing",
+                "Click the bulb in your tray any time to change colors, patterns and placement.",
+            );
+            app.show_settings();
+        }
+
+        // ---- frame scheduler ---------------------------------------------------
+        let timer = CreateWaitableTimerExW(
+            None,
+            PCWSTR::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )
+        .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))
+        .unwrap_or_default();
+
+        let mut next_frame = Instant::now();
+        let mut last_frame = Instant::now();
+        let mut next_house = Instant::now() + Duration::from_millis(1500);
+        let mut msg = MSG::default();
+        'main: loop {
+            // drain the Windows message queue
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'main;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            while let Some(ev) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
+                if !app.handle(ev) {
+                    break 'main;
+                }
+            }
+
+            let now = Instant::now();
+            if app.gpu_lost {
+                app.gpu_lost = false;
+                app.strips.clear();
+                app.sprites.clear();
+                app.gpu = Gpu::new().ok();
+                app.rebuild();
+            }
+            if let Some(at) = app.pending_rebuild {
+                if now >= at {
+                    app.rebuild();
+                }
+            }
+            if now >= next_house {
+                app.housekeeping();
+                next_house = now + Duration::from_millis(1500);
+            }
+
+            let showing = app.settings.enabled && !app.hidden_for_fullscreen && !app.strips.is_empty();
+            let physics_live = showing && (app.physics_awake() || app.cursor_near());
+            let animating = showing && (!app.settings.is_static() || physics_live);
+            let interval = Duration::from_micros(if app.settings.smooth { 16_667 } else { 33_333 });
+            if animating {
+                if now >= next_frame {
+                    let dt = now.saturating_duration_since(last_frame).as_secs_f32().min(0.05);
+                    last_frame = now;
+                    if app.step_physics(dt) {
+                        app.dirty = true;
+                    }
+                    app.render();
+                    next_frame += interval;
+                    if next_frame <= now {
+                        next_frame = now + interval;
+                    }
+                }
+            } else {
+                last_frame = now;
+                if showing && app.dirty {
+                    app.render();
+                }
+            }
+            app.dirty = false;
+
+            // sleep until the next frame, housekeeping tick, or any message
+            let mut wake = next_house;
+            if animating && next_frame < wake {
+                wake = next_frame;
+            }
+            // watch for the cursor approaching the string a few times a second
+            if showing && app.settings.physics && !animating {
+                let soon = Instant::now() + Duration::from_millis(80);
+                if soon < wake {
+                    wake = soon;
+                }
+            }
+            if let Some(at) = app.pending_rebuild {
+                if at < wake {
+                    wake = at;
+                }
+            }
+            let dur = wake.saturating_duration_since(Instant::now());
+            let due: i64 = -((dur.as_nanos() / 100) as i64).max(1);
+            if !timer.is_invalid() && SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                MsgWaitForMultipleObjectsEx(Some(&[timer]), 2000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            } else {
+                MsgWaitForMultipleObjectsEx(None, dur.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+
+        app.strips.clear();
+        app.remove_tray();
+        let _ = DestroyWindow(controller);
+    }
+}
