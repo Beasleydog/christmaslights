@@ -815,6 +815,13 @@
         case "cursor": {
           const tx = clamp(pointer.wx, this.minX, this.maxX);
           const d = tx - this.x;
+          // lose interest when the cursor wanders too far away (sideways or way up the page)
+          const far = Math.abs(pointer.wx - this.x) > 420 || pointer.wy < this.y - 330;
+          this.farTime = far ? (this.farTime || 0) + dt : 0;
+          if (this.farTime > 1.2) {
+            this.farTime = 0; this.chaseUntil = 0; this.boredUntil = now + 6000;
+            this.setState("sit", rand(1.5, 3)); break;
+          }
           if (Math.abs(d) > 8) this.dir = Math.sign(d);
           this.vt = clamp(Math.abs(d) * 3, 0, this.walkSpeed * 5);
           this.gallop = Math.abs(d) > 40; this.wag = 1; this.headT = -14;
@@ -879,9 +886,9 @@
   const onPointer = (e) => {
     pointer.active = true;
     const w = toWorld(e.clientX, e.clientY);
-    pointer.wx = w.x;
+    pointer.wx = w.x; pointer.wy = w.y;
     const now = performance.now();
-    if (overDog(e.clientX, e.clientY)) blackDog.chaseUntil = now + 4000;
+    if (overDog(e.clientX, e.clientY) && now > (blackDog.boredUntil || 0)) blackDog.chaseUntil = now + 4000;
     else if (blackDog.state === "cursor") blackDog.chaseUntil = now + 3500;
   };
   addEventListener("pointermove", onPointer, { passive: true });
