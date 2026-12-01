@@ -1,6 +1,6 @@
 # Push a tag like v2.0.1 and this builds HolidayLights.exe and publishes a
 # GitHub Release with it attached. Installed copies pick it up automatically
-# (they check the latest release every few hours and update themselves).
+# (they poll the tiny version.txt asset every 10 minutes and update themselves).
 name: Release
 
 on:
@@ -43,8 +43,16 @@ jobs:
         working-directory: native
         run: cargo build --release
 
+      # Clients poll this via the plain download URL (no API rate limit) and
+      # only hit the API when it names a newer version.
+      - name: Write version.txt
+        shell: pwsh
+        run: Set-Content version.txt ("${{ github.ref_name }}".TrimStart('v')) -NoNewline
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: native/target/release/HolidayLights.exe
+          files: |
+            native/target/release/HolidayLights.exe
+            version.txt
           generate_release_notes: true

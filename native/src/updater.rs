@@ -124,19 +124,56 @@ fn check_and_apply(controller: isize) -> Option<String> {
     Some(tag)
 }
 
-/// Spawn the background checker: first check shortly after launch, then every 6 hours.
+/// The version named by the latest release's `version.txt` asset. This goes
+/// through the plain download URL, which (unlike the API) has no per-IP rate
+/// limit, so it is cheap to poll often. None if unreachable or missing.
+fn latest_hint() -> Option<(u32, u32, u32)> {
+    let dir = work_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let url = format!("https://github.com/{OWNER}/{REPO}/releases/latest/download/version.txt?t={stamp}");
+    let path = dir.join("version.txt");
+    if !download(&url, &path) {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    let text = text?;
+    // a 404 page or anything else that isn't a short version string
+    if text.len() > 32 {
+        return None;
+    }
+    parse_version(&text)
+}
+
+/// Spawn the background checker. Every 10 minutes it polls `version.txt`;
+/// only when that names a newer version does it ask the API and update.
+/// If `version.txt` can't be read it falls back to the API every 6 hours.
 pub fn start(controller: HWND, enabled: impl Fn() -> bool + Send + 'static) {
+    use std::time::{Duration, Instant};
     let ctl = controller.0 as isize;
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        std::thread::sleep(std::time::Duration::from_secs(if std::env::var_os("HOLIDAYLIGHTS_QUICKUPDATE").is_some() { 3 } else { 45 }));
+        let quick = std::env::var_os("HOLIDAYLIGHTS_QUICKUPDATE").is_some();
+        std::thread::sleep(Duration::from_secs(if quick { 3 } else { 45 }));
+        let mut last_api: Option<Instant> = None;
         loop {
-            if enabled() && check_and_apply(ctl).is_some() {
-                return;
+            if enabled() {
+                let api_due = last_api.map_or(true, |t| t.elapsed() >= Duration::from_secs(6 * 3600));
+                let go = match latest_hint() {
+                    Some(v) => v > current(),
+                    None => api_due,
+                };
+                if go {
+                    last_api = Some(Instant::now());
+                    if check_and_apply(ctl).is_some() {
+                        return;
+                    }
+                }
             }
-            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+            std::thread::sleep(Duration::from_secs(if quick { 20 } else { 600 }));
         }
     });
 }

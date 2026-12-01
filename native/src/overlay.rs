@@ -200,6 +200,40 @@ fn monitors() -> Vec<MonitorInfo> {
 }
 
 /// Radius of the "get out of the way" circle, in physical pixels.
+/// True when another app's window has focus and covers its whole monitor
+/// (borderless games, fullscreen video). Ignores our own windows and the desktop.
+fn foreground_is_fullscreen() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        // maximized != fullscreen (with an auto-hide taskbar it covers the monitor too)
+        if fg.0.is_null() || IsZoomed(fg).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, &mut cls) as usize;
+        let cls = String::from_utf16_lossy(&cls[..n]);
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
 fn fade_radius(dpi: u32) -> f32 {
     120.0 * dpi as f32 / 96.0
 }
@@ -809,11 +843,15 @@ impl App {
 
     fn housekeeping(&mut self) {
         // hide while a fullscreen game / video / presentation is in front
+        // QUNS_BUSY alone can't be trusted: our own monitor-sized topmost snow window
+        // trips it, which would make us hide/show in a loop. So for that case check the
+        // foreground window ourselves.
         let busy = if self.settings.hide_fullscreen {
-            matches!(
-                unsafe { SHQueryUserNotificationState() },
-                Ok(QUNS_BUSY) | Ok(QUNS_RUNNING_D3D_FULL_SCREEN) | Ok(QUNS_PRESENTATION_MODE)
-            )
+            match unsafe { SHQueryUserNotificationState() } {
+                Ok(QUNS_RUNNING_D3D_FULL_SCREEN) | Ok(QUNS_PRESENTATION_MODE) => true,
+                Ok(QUNS_BUSY) => foreground_is_fullscreen(),
+                _ => false,
+            }
         } else {
             false
         };
