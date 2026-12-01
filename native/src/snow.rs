@@ -405,6 +405,8 @@ struct SnowWin {
     pile: Pile,
     /// (y, x0, x1) local
     ledges: Vec<(f32, f32, f32)>,
+    /// fractional new flakes owed (see `step`)
+    spawn_acc: f32,
 }
 
 impl SnowWin {
@@ -543,7 +545,7 @@ impl SnowLayer {
                 }
             };
             let scale = m.dpi as f32 / 96.0;
-            let mut win = SnowWin { hwnd, surface, rect: m.rect, dpi: m.dpi, flakes: Vec::new(), pile: Pile::new(w as f32, h as f32, scale), ledges: vec![] };
+            let mut win = SnowWin { hwnd, surface, rect: m.rect, dpi: m.dpi, flakes: Vec::new(), pile: Pile::new(w as f32, h as f32, scale), ledges: vec![], spawn_acc: 0.0 };
             let n = win.target(s);
             for _ in 0..n {
                 let f = spawn(&mut self.rng, s, w as f32, h as f32, scale, false);
@@ -671,13 +673,9 @@ impl SnowLayer {
                     f.rest -= dt;
                     if f.rest < 0.0 {
                         resting -= 1;
-                        if f.transient || live > target {
-                            remove.push(idx);
-                            if !f.transient {
-                                live -= 1;
-                            }
-                        } else {
-                            *f = spawn(&mut rng, s, w, h, scale, true);
+                        remove.push(idx);
+                        if !f.transient {
+                            live -= 1;
                         }
                     }
                     continue;
@@ -746,27 +744,40 @@ impl SnowLayer {
                     }
                 }
                 if gone {
-                    if f.transient || live > target {
-                        remove.push(idx);
-                        if !f.transient {
-                            live -= 1;
-                        }
-                    } else {
-                        *f = spawn(&mut rng, s, w, h, scale, true);
+                    remove.push(idx);
+                    if !f.transient {
+                        live -= 1;
                     }
                 }
             }
             for idx in remove.into_iter().rev() {
                 win.flakes.swap_remove(idx);
             }
-            // top up gradually when more snow is wanted
-            if live < target {
-                let add = (target - live).min(target / 40 + 2);
-                for _ in 0..add {
+            // New flakes arrive one at a time at a steady average rate (target flakes per
+            // trip down the screen), each at a random moment, so the snow stays evenly
+            // spread. Recycling a landed flake straight back to the top would keep any
+            // group that started together falling together forever: at low amounts that
+            // shows up as lines of flakes in waves.
+            if live * 2 < target {
+                // big shortfall (just switched on, amount raised a lot): fill in across
+                // the whole screen, fading in, rather than dropping a wall from the top
+                for _ in live..target {
                     if win.flakes.len() >= MAX_FLAKES {
                         break;
                     }
-                    win.flakes.push(spawn(&mut rng, s, w, h, scale, true));
+                    win.flakes.push(spawn(&mut rng, s, w, h, scale, false));
+                }
+                win.spawn_acc = 0.0;
+            } else {
+                let trip = (h + 40.0 * scale) / (scale * s.speed.max(0.1) * 56.0);
+                // (dt capped so a long pause doesn't release a burst all at once)
+                win.spawn_acc += dt.min(0.1) * target as f32 / trip;
+                while win.spawn_acc >= 1.0 {
+                    win.spawn_acc -= 1.0;
+                    if live * 10 < target * 13 && win.flakes.len() < MAX_FLAKES {
+                        win.flakes.push(spawn(&mut rng, s, w, h, scale, true));
+                        live += 1;
+                    }
                 }
             }
 
