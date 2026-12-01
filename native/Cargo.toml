@@ -1,6 +1,6 @@
 [package]
 name = "holidaylights"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
 description = "Cozy, featherweight string lights for the edges of your Windows desktop"
 license = "ISC"
@@ -39,6 +39,7 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_Security",
+    "Win32_System_Com_StructuredStorage",
 ]
 
 [build-dependencies]

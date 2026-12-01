@@ -84,6 +84,10 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("HolidayLights");
 
 pub fn set_autostart(on: bool) {
+    set_autostart_path(&exe_path(), on);
+}
+
+pub fn set_autostart_path(exe: &std::path::Path, on: bool) {
     unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut key).is_err() {
@@ -91,7 +95,6 @@ pub fn set_autostart(on: bool) {
         }
         if on {
             {
-                let exe = exe_path();
                 let cmd = format!("\"{}\"", exe.display());
                 let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);

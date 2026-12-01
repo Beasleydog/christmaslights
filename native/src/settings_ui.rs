@@ -522,10 +522,11 @@ impl SettingsApp {
     }
 
     fn general(&mut self, ui: &mut Ui) {
-        if disclosure(ui, "Settings", "Mouse, monitors, startup, updates", &mut self.show_general) {
+        if disclosure(ui, "Settings", "Physics, mouse, monitors, startup, updates", &mut self.show_general) {
             ui.add_space(4.0);
             panel(ui, |ui| {
-                setting_row(ui, "Bat them with your mouse", "Swipe across the string to make it swing", &mut self.s.physics);
+                setting_row(ui, "Physics", "Swipe through the string to make it swing", &mut self.s.physics);
+                setting_row(ui, "Get out of the way", "Lights near your cursor fade out so you can see what's behind", &mut self.s.fade_near_cursor);
                 setting_row(ui, "Every monitor", "Hang lights on each display", &mut self.s.all_monitors);
                 setting_row(ui, "Hide for fullscreen", "Step aside for games, movies and slideshows", &mut self.s.hide_fullscreen);
                 setting_row(ui, "Extra smooth", "60 fps instead of 30, uses a little more power", &mut self.s.smooth);

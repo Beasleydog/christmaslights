@@ -7,14 +7,22 @@ mod overlay;
 mod physics;
 mod platform;
 mod settings_ui;
+mod install;
 mod sprites;
 mod updater;
 
 fn main() {
     let _ = platform::exe_path(); // remember where we live before any update renames us
-    if std::env::args().any(|a| a == "--settings") {
+    let has = |flag: &str| std::env::args().any(|a| a == flag);
+    if has("--uninstall") {
+        install::uninstall();
+    } else if has("--settings") {
         settings_ui::run();
     } else {
+        // a freshly downloaded copy installs itself and hands over to the installed one
+        if install::ensure_installed() {
+            return;
+        }
         overlay::run();
     }
 }

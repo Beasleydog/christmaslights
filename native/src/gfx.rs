@@ -157,6 +157,27 @@ impl Gpu {
         }
     }
 
+    /// Opacity mask for the cursor hole: clear in the middle, opaque outside.
+    pub fn hole_brush(&self, cx: f32, cy: f32, r: f32) -> Option<ID2D1Brush> {
+        unsafe {
+            let rt: ID2D1RenderTarget = self.dc.cast().ok()?;
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: color(1.0, 1.0, 1.0, 0.0) },
+                D2D1_GRADIENT_STOP { position: 0.55, color: color(1.0, 1.0, 1.0, 0.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: color(1.0, 1.0, 1.0, 1.0) },
+            ];
+            let coll = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: D2D_POINT_2F { x: cx, y: cy },
+                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                radiusX: r,
+                radiusY: r,
+            };
+            let b = rt.CreateRadialGradientBrush(&props, None, &coll).ok()?;
+            b.cast().ok()
+        }
+    }
+
     pub fn polyline(&self, pts: &[(f32, f32)]) -> Result<ID2D1PathGeometry> {
         unsafe {
             let geo = self.factory.CreatePathGeometry()?;

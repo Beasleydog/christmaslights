@@ -184,6 +184,7 @@ pub struct Settings {
     pub swag_width: f32,
     pub wire_color: WireColor,
     pub physics: bool,
+    pub fade_near_cursor: bool,
     pub hide_fullscreen: bool,
     pub smooth: bool,
     pub start_with_windows: bool,
@@ -210,6 +211,7 @@ impl Default for Settings {
             swag_width: 260.0,
             wire_color: WireColor::Green,
             physics: true,
+            fade_near_cursor: false,
             hide_fullscreen: true,
             smooth: false,
             start_with_windows: false,
@@ -250,7 +252,7 @@ pub fn settings_path() -> PathBuf {
 pub fn load() -> (Settings, bool) {
     match std::fs::read_to_string(settings_path()) {
         Ok(s) => (
-            serde_json::from_str::<Settings>(&s).unwrap_or_default().sanitized(),
+            serde_json::from_str::<Settings>(s.trim_start_matches('\u{feff}')).unwrap_or_default().sanitized(),
             true,
         ),
         Err(_) => (Settings::default(), false),

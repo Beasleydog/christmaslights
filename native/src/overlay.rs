@@ -195,6 +195,11 @@ fn monitors() -> Vec<MonitorInfo> {
     v
 }
 
+/// Radius of the "get out of the way" circle, in physical pixels.
+fn fade_radius(dpi: u32) -> f32 {
+    120.0 * dpi as f32 / 96.0
+}
+
 /// Normalised catenary swag: 0 at the hang points, 1 at the lowest point.
 fn swag(t: f32) -> f32 {
     let a = 1.25f32;
@@ -222,6 +227,7 @@ pub struct App {
     tray_icon: HICON,
     tray_added: bool,
     restart: bool,
+    hole_drawn: bool,
 }
 
 impl App {
@@ -488,7 +494,7 @@ impl App {
     }
 
     fn cursor_near(&self) -> bool {
-        if !self.settings.physics {
+        if !self.settings.physics && !self.settings.fade_near_cursor {
             return false;
         }
         let mut pt = POINT::default();
@@ -496,7 +502,8 @@ impl App {
             return false;
         }
         self.strips.iter().any(|st| {
-            pt.x >= st.x - 40 && pt.x < st.x + st.w as i32 + 40 && pt.y >= st.y - 40 && pt.y < st.y + st.h as i32 + 40
+            let m = if self.settings.fade_near_cursor { (fade_radius(st.dpi) as i32) + 8 } else { 40 };
+            pt.x >= st.x - m && pt.x < st.x + st.w as i32 + m && pt.y >= st.y - m && pt.y < st.y + st.h as i32 + m
         })
     }
 
@@ -526,6 +533,9 @@ impl App {
         let gpu = self.gpu.as_ref().unwrap();
         let dc = &gpu.dc;
         let brush = &gpu.brush;
+        let mut cursor = POINT::default();
+        let have_cursor = s.fade_near_cursor && unsafe { GetCursorPos(&mut cursor).is_ok() };
+        let mut any_hole = false;
         unsafe {
             for strip in &self.strips {
                 let Some(surf) = strip.surface.as_ref() else { continue };
@@ -534,6 +544,32 @@ impl App {
                 dc.BeginDraw();
                 dc.Clear(Some(&gfx::color(0.0, 0.0, 0.0, 0.0)));
                 dc.SetTransform(&gfx::identity());
+                // "get out of the way": everything near the cursor fades out in a soft circle
+                let mut hole = false;
+                if have_cursor {
+                    let r = fade_radius(strip.dpi);
+                    let (cx, cy) = ((cursor.x - strip.x) as f32, (cursor.y - strip.y) as f32);
+                    let (w, h) = (strip.w as f32, strip.h as f32);
+                    let dx = (cx.clamp(0.0, w) - cx).abs();
+                    let dy = (cy.clamp(0.0, h) - cy).abs();
+                    if dx * dx + dy * dy < r * r {
+                        if let Some(mask) = gpu.hole_brush(cx, cy, r) {
+                            let mut params = D2D1_LAYER_PARAMETERS1 {
+                                contentBounds: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: -1e6, top: -1e6, right: 1e6, bottom: 1e6 },
+                                geometricMask: std::mem::ManuallyDrop::new(None),
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: gfx::identity(),
+                                opacity: 1.0,
+                                opacityBrush: std::mem::ManuallyDrop::new(Some(mask)),
+                                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                            };
+                            dc.PushLayer(&params, None);
+                            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+                            hole = true;
+                            any_hole = true;
+                        }
+                    }
+                }
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -606,6 +642,10 @@ impl App {
                     dc.DrawBitmap(&sp.socket.bmp, Some(&sp.socket.rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
                 }
 
+                if hole {
+                    dc.SetTransform(&gfx::identity());
+                    dc.PopLayer();
+                }
                 if dc.EndDraw(None, None).is_err() {
                     failed = true;
                 }
@@ -615,6 +655,7 @@ impl App {
             }
             dc.SetTarget(None);
         }
+        self.hole_drawn = any_hole;
         if failed {
             self.gpu_lost = true;
         }
@@ -926,19 +967,23 @@ pub fn run() {
             tray_icon,
             tray_added: false,
             restart: false,
+            hole_drawn: false,
         };
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
         app.add_tray();
         app.housekeeping();
         app.rebuild();
         crate::updater::start(controller, || AUTO_UPDATE.load(Ordering::Relaxed));
-        if updated {
+        if std::env::args().any(|a| a == "--installed") {
+            app.balloon("Holiday Lights is installed", "Find it any time in your Start menu. Click the bulb in your tray to change the look.");
+            app.show_settings();
+        } else if updated {
             app.balloon(
                 "Holiday Lights updated",
                 &format!("You're on version {} now. Same cozy glow, a little better.", env!("CARGO_PKG_VERSION")),
             );
         }
-        if !existed {
+        if !existed && !std::env::args().any(|a| a == "--installed") {
             app.balloon(
                 "Holiday Lights is glowing",
                 "Click the bulb in your tray any time to change colors, patterns and placement.",
@@ -994,7 +1039,7 @@ pub fn run() {
             }
 
             let showing = app.settings.enabled && !app.hidden_for_fullscreen && !app.strips.is_empty();
-            let physics_live = showing && (app.physics_awake() || app.cursor_near());
+            let physics_live = showing && (app.physics_awake() || app.cursor_near() || app.hole_drawn);
             let animating = showing && (!app.settings.is_static() || physics_live);
             let interval = Duration::from_micros(if app.settings.smooth { 16_667 } else { 33_333 });
             if animating {
@@ -1024,7 +1069,7 @@ pub fn run() {
                 wake = next_frame;
             }
             // watch for the cursor approaching the string a few times a second
-            if showing && app.settings.physics && !animating {
+            if showing && (app.settings.physics || app.settings.fade_near_cursor) && !animating {
                 let soon = Instant::now() + Duration::from_millis(80);
                 if soon < wake {
                     wake = soon;
