@@ -130,7 +130,7 @@ pub fn start(controller: HWND, enabled: impl Fn() -> bool + Send + 'static) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        std::thread::sleep(std::time::Duration::from_secs(45));
+        std::thread::sleep(std::time::Duration::from_secs(if std::env::var_os("HOLIDAYLIGHTS_QUICKUPDATE").is_some() { 3 } else { 45 }));
         loop {
             if enabled() && check_and_apply(ctl).is_some() {
                 return;

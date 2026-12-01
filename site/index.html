@@ -349,10 +349,6 @@
       <button class="share" id="share" type="button">Send this link to myself</button>
       <a class="anyway" href="https://github.com/Beasleydog/christmaslights/releases/latest/download/HolidayLights.exe">or download the Windows version anyway</a>
     </div>
-    <div class="fine">
-      <div class="meta"><b>Free</b> · about 5&nbsp;MB · no installer, just run it</div>
-      <div class="note">The first time you open it, Windows may show a blue "Windows protected your PC" box because the app is new. Click <b>More info</b>, then <b>Run anyway</b>.</div>
-    </div>
   </main>
 
   <section class="cards">
@@ -876,9 +872,12 @@
         case "cursor": {
           this.goTo(pointer.px, pointer.py + 16);
           const d = Math.hypot(this.tx - this.x, this.ty - this.py);
-          const far = Math.hypot(pointer.px - this.x, pointer.py - this.py) > 520;
-          this.farTime = far ? (this.farTime || 0) + dt : 0;
-          if (this.farTime > 1.2) { this.farTime = 0; this.chaseUntil = 0; this.boredUntil = now + 6000; this.setState("sit", rand(1.5, 3)); break; }
+          // caught it! then he's done until you leave and come back
+          this.caughtT = d < 16 ? (this.caughtT || 0) + dt : 0;
+          if (this.caughtT > .35) {
+            this.caughtT = 0; this.chaseMode = "bored"; this.chaseUntil = 0;
+            this.hv = 240; this.hop = .01; this.setState("sit", rand(2, 4)); break;
+          }
           speed = clamp(d * 3, 0, base * 5); this.gallop = d > 40; this.wag = 1; turnRate = 8; this.headT = -14;
           if (d < 20) { this.yawT = lookAtYou; }
           if (d < 26 && this.hop === 0 && Math.random() < dt * 2.5) { this.hv = 260; this.hop = .01; }
@@ -1320,11 +1319,13 @@
     pointer.cx = e.clientX; pointer.cy = e.clientY;
     pointer.px = e.clientX; pointer.py = e.clientY + scrollY;
     const now = performance.now();
-    // he follows your mouse by default; after getting bored he re-engages when it comes close again
-    const near = Math.hypot(pointer.px - blackDog.x, pointer.py - blackDog.py) < 360;
-    if ((overDog(e.clientX, e.clientY) || blackDog.state === "cursor" || (near || !blackDog.everChased)) && now > blackDog.boredUntil) {
-      blackDog.chaseUntil = now + 3500; blackDog.everChased = true;
-    }
+    // he chases your mouse from the start until he catches it; then he's bored until
+    // the mouse wanders off and you hover him again
+    const bd = blackDog, away = Math.hypot(pointer.px - bd.x, pointer.py - bd.py) > 170;
+    if (!bd.chaseMode) bd.chaseMode = "chasing";
+    if (bd.chaseMode === "bored" && away) bd.chaseMode = "armed";
+    if (bd.chaseMode === "armed" && overDog(e.clientX, e.clientY)) bd.chaseMode = "chasing";
+    if (bd.chaseMode === "chasing") bd.chaseUntil = Infinity;
   };
   addEventListener("pointermove", onPointer, { passive: true });
   addEventListener("pointerdown", onPointer, { passive: true });
