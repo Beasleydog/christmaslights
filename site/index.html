@@ -47,7 +47,7 @@
   .scene { position: absolute; top: 0; left: 0; right: 0; height: 100vh; height: 100svh; min-height: 620px; z-index: 0; }
   #yard { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; overflow: visible; }
   .scene svg { width: 100%; height: 100%; display: block; }
-  #critters { position: fixed; top: 0; left: 0; z-index: 1; pointer-events: none; }
+  #critters { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; }
   #snow { position: fixed; inset: 0; z-index: 2; pointer-events: none; }
   .star { animation: twinkle 3.6s ease-in-out infinite; }
   @keyframes twinkle { 0%, 100% { opacity: .9 } 50% { opacity: .25 } }
@@ -645,7 +645,7 @@
   const yardDecor = el("g", {}, yard), yardStains = el("g", {}, yard);
   const cvs = document.getElementById("critters");       // dogs + snowmen (viewport coords)
   const c2 = cvs.getContext("2d");
-  let CW = innerWidth, CH = innerHeight, CDPR = 1;
+  let CW = innerWidth, CH = innerHeight, CDPR = 1, BT = 0;   // canvas covers a band of the page starting at BT
   let YW = innerWidth, YH = innerHeight, heroGround = new Float32Array(1).fill(innerHeight * .9), heroBottom = innerHeight;
   const groundTopAt = (x) => heroGround[clamp(Math.round(x / 8), 0, heroGround.length - 1)];
   const depthScale = (x, y) => clamp(.62 + (y - groundTopAt(x)) / 760 * .5, .62, 1.12);
@@ -687,9 +687,11 @@
 
   /* ---------- dog models (local units: x forward, y up, z to the dog's right) ---------- */
   const DOGS = {
-    cavapoo: { fur: "#1b1b1f", curl: "#2a2a30", dark: "#101013", snout: "#232328", nose: "#060607", eye: "#4a3020", ear: "#141417", chin: "#f3f1ec",
+    cavapoo: { fur: "#1d1d22", curl: "#2a2a30", dark: "#121215", snout: "#26262c", nose: "#050506", eye: "#5a3a22", ear: "#16161a", chin: "#f4f2ee",
+      outline: "#07070a", light: "rgba(150,160,200,.26)", curlInk: "rgba(140,145,170,.32)", eyeLine: "#8a8a96",
       L: 19, W: 8.6, H: 9.6, bodyY: 23, hipY: 17, legLen: 17, legR: 3.1, headR: 8.6, curlR: 4, size: 1 },
-    cockapoo: { fur: "#f6f1e8", curl: "#ece2d3", dark: "#d4c6b2", snout: "#efe5d7", nose: "#1b1410", eye: "#1e1712", ear: "#e3cfb2", chin: null, tongue: "#ef8b97",
+    cockapoo: { fur: "#f7f2ea", curl: "#ece2d3", dark: "#ddd0bd", snout: "#f7f2ea", nose: "#1b1410", eye: "#1e1712", ear: "#e6d2b3", chin: null, tongue: "#ef8b97",
+      outline: "#8f7f69", light: "rgba(255,255,255,.35)", curlInk: "rgba(160,140,112,.45)", eyeLine: "#3b2f26",
       L: 24, W: 12.5, H: 13.2, bodyY: 25, hipY: 15, legLen: 14, legR: 3.7, headR: 10, curlR: 4.8, size: 1 },
   };
   // fixed fluff layout, generated once per dog type
@@ -700,11 +702,11 @@
     for (let i = 0; i < 78; i++) {
       const u = r() * 6.283, v = (r() * 2 - 1);
       const sv = Math.sqrt(1 - v * v);
-      body.push({ p: [v * m.L * .9, Math.sin(u) * sv * m.H * .86, Math.cos(u) * sv * m.W * .9], r: m.curlR * (.62 + r() * .34), c: r() < .55 ? m.curl : m.fur });
+      body.push({ p: [v * m.L * .9, Math.sin(u) * sv * m.H * .86, Math.cos(u) * sv * m.W * .9], r: m.curlR * (.62 + r() * .34), c: r() < .55 ? m.curl : m.fur, ca: r() * 6.283 });
     }
     for (let i = 0; i < 24; i++) {
       const u = r() * 6.283, v = r() * 1.6 - .9; const sv = Math.sqrt(Math.max(0, 1 - v * v));
-      head.push({ p: [v * m.headR * .7 - m.headR * .15, Math.abs(Math.sin(u)) * sv * m.headR * .9 + m.headR * .1, Math.cos(u) * sv * m.headR * .85], r: m.curlR * .7 * (.8 + r() * .4), c: r() < .5 ? m.curl : m.fur });
+      head.push({ p: [v * m.headR * .7 - m.headR * .15, Math.abs(Math.sin(u)) * sv * m.headR * .9 + m.headR * .1, Math.cos(u) * sv * m.headR * .85], r: m.curlR * .7 * (.8 + r() * .4), c: r() < .5 ? m.curl : m.fur, ca: r() * 6.283 });
     }
     for (let i = 0; i < 7; i++) ear.push({ t: i / 6, r: m.headR * (.42 - i * .025), c: i % 2 ? m.ear : m.curl });
     for (let i = 0; i < 4; i++) tail.push({ t: (i + 1) / 4, r: m.curlR * (1.05 - i * .1), c: i % 2 ? m.curl : m.fur });
@@ -917,7 +919,7 @@
     }
     turnTo(a, dt) { if (a == null) return; const d = wrapA(a - this.theta); this.theta = wrapA(this.theta + clamp(d, -3 * dt, 3 * dt)); if (Math.abs(d) > .2) this.phase += dt * 6; }
 
-    /** Pose the model in 3D and project it to a list of screen-space balls. */
+    /** Pose the model in 3D and project every part to screen space. */
     build() {
       const m = this.m, f = m.fluff, s = this.s;
       const out = this.balls; out.length = 0;
@@ -926,21 +928,21 @@
       const amp = (this.gallop ? 34 : 26) * Math.PI / 180 * Math.min(1, Math.max(spd, .0001)) * (1 - sl);
       const ph = this.phase;
       const bob = Math.abs(Math.sin(ph)) * 1.4 * Math.min(1, spd);
-      // body pitch (nose up positive) around the hips
       const pitch = (sit * 22 + cr * 14 - bw * 16) * Math.PI / 180;
       const rearDrop = sit * m.legLen * .62 + cr * m.legLen * .45;
       const frontDrop = bw * m.legLen * .5;
       const lower = sl * (m.hipY - m.H * .55);
       const lift = this.hop + bob * (1 - sl);
-      const bodyC = [0, m.bodyY - lower + lift, 0];
-      // place a body-local point: pitch + per-end drops
+      const bodyY = m.bodyY - lower + lift;
       const bodyPt = (p) => {
-        const tt = clamp((p[0] / m.L + 1) / 2, 0, 1); // 0 rear .. 1 front
+        const tt = clamp((p[0] / m.L + 1) / 2, 0, 1);
         const drop = rearDrop * (1 - tt) + frontDrop * tt;
         const q = rotZ([p[0], p[1], p[2]], pitch, [-m.L * .7, 0, 0]);
-        return [q[0], q[1] + bodyC[1] - drop, q[2]];
+        return [q[0], q[1] + bodyY - drop, q[2]];
       };
-      const push = (p, r, c) => out.push({ p, r, c });
+      const push = (p, r, g, extra) => { const o = { p, r, g }; if (extra) Object.assign(o, extra); out.push(o); return o; };
+      // reference points for front/back layering
+      this.refBody = push(bodyPt([0, 0, 0]), 0, "ref");
       // legs
       const legs = [
         { x: m.L * .62, z: -m.W * .55, off: 0, front: true },
@@ -949,95 +951,158 @@
         { x: -m.L * .62, z: m.W * .55, off: 0, front: false },
       ];
       if (this.gallop) { legs[1].off = .5; legs[2].off = Math.PI; legs[3].off = Math.PI + .5; }
-      for (const lg of legs) {
+      legs.forEach((lg, k) => {
         const hip = bodyPt([lg.x, -(m.bodyY - m.hipY), lg.z]);
         let a = amp * Math.sin(ph + lg.off), len = m.legLen, side = 0;
         if (!lg.front) { a += (sit * 1.25 + cr * .7); len *= 1 - sit * .45 - cr * .25; }
         if (lg.front) { a -= bw * .7; a -= sit * .12; }
         if (!lg.front && lg.z > 0 && this.liftLeg > .01) { side = this.liftLeg * 1.25; a -= this.liftLeg * .4; }
-        // asleep: legs tucked under
         a = a * (1 - sl) + sl * (lg.front ? 1.45 : 1.3);
         len *= 1 - sl * .35;
         const dir = [Math.sin(a) * Math.cos(side), -Math.cos(a) * Math.cos(side), Math.sin(side) * Math.sign(lg.z)];
-        const col = lg.z < 0 ? m.dark : m.fur;
         const foot = [hip[0] + dir[0] * len, hip[1] + dir[1] * len, hip[2] + dir[2] * len];
-        out.push({ cap: true, p: [(hip[0] + foot[0]) / 2, (hip[1] + foot[1]) / 2, (hip[2] + foot[2]) / 2], a: hip, b: foot, r: m.legR, c: col });
-        push(foot, m.legR * 1.22, lg.z < 0 ? m.dark : m.curl);
-      }
-      // body + fluff
-      for (const b of f.body) push(bodyPt(b.p), b.r, b.c);
-      // tail: a little curl that wags side to side
+        push([(hip[0] + foot[0]) / 2, (hip[1] + foot[1]) / 2, (hip[2] + foot[2]) / 2], m.legR, "leg", { cap: true, a: hip, b: foot, id: k });
+        push(foot, m.legR * 1.25, "leg", { id: k, paw: true });
+      });
+      // body + head form one fluffy silhouette
+      for (const b of f.body) push(bodyPt(b.p), b.r, "body", { curl: !b.core, ca: b.ca });
       const tb = bodyPt([-m.L * .95, m.H * .55, 0]);
       const wagA = Math.sin(this.tailPh) * (.35 + .9 * this.wag) * (1 - sl);
+      const tailParts = [];
       for (const tbl of f.tail) {
-        let p = [-tbl.t * m.curlR * 1.6, tbl.t * m.curlR * 2.2 * (1 - sl * .8), 0];
+        let p = [-tbl.t * m.curlR * 2.1, tbl.t * m.curlR * 1.6 * (1 - sl * .8), 0];
         p = rotY(p, wagA + sl * 1.3, [0, 0, 0]);
-        push(add(tb, p), tbl.r, tbl.c);
+        tailParts.push(push(add(tb, p), tbl.r, "tail"));
       }
-      // head
       const neck = bodyPt([m.L * .78, m.H * .45, 0]);
       const hp = this.headA * Math.PI / 180 * (1 - sl) + sl * .6;
       const hy = this.yaw * (1 - sl) + sl * .5;
-      const headPt = (p) => {
-        let q = rotZ(p, -hp, [0, 0, 0]);
-        q = rotY(q, hy, [0, 0, 0]);
-        return add(neck, q);
-      };
+      const headPt = (p) => add(neck, rotY(rotZ(p, -hp, [0, 0, 0]), hy, [0, 0, 0]));
       const hr = m.headR, hc = [hr * .55, hr * .75 - sl * hr * .9, 0];
-      push(headPt(hc), hr, m.fur);
-      for (const b of f.head) push(headPt(add(hc, b.p)), b.r, b.c);
-      push(headPt(add(hc, [hr * .95, -hr * .35, 0])), hr * .58, m.snout);
-      if (m.chin) push(headPt(add(hc, [hr * .72, -hr * .82, 0])), hr * .42, m.chin);
-      push(headPt(add(hc, [hr * 1.5, -hr * .22, 0])), hr * .22, m.nose);
-      if (m.tongue && this.wag > .4 && sl < .5) push(headPt(add(hc, [hr * 1.15, -hr * .78, 0])), hr * .2, m.tongue);
-      if (sl < .5) for (const z of [-1, 1]) push(headPt(add(hc, [hr * .78, hr * .2, z * hr * .45])), hr * .17, m.eye);
+      this.refHead = push(headPt(hc), hr, "body");
+      for (const b of f.head) push(headPt(add(hc, b.p)), b.r, "body", { curl: true, ca: b.ca });
+      push(headPt(add(hc, [hr * .95, -hr * .35, 0])), hr * .58, "body", { snout: true });
+      if (m.chin) push(headPt(add(hc, [hr * .72, -hr * .8, 0])), hr * .42, "body", { chin: true });
+      push(headPt(add(hc, [hr * 1.5, -hr * .22, 0])), hr * .22, "face", { kind: "nose" });
+      if (m.tongue && this.wag > .4 && sl < .5) push(headPt(add(hc, [hr * 1.15, -hr * .78, 0])), hr * .2, "face", { kind: "tongue" });
+      for (const z of [-1, 1]) push(headPt(add(hc, [hr * .8, hr * .2, z * hr * .46])), hr * .16, "face", { kind: sl > .5 ? "eyeShut" : "eye" });
       for (const z of [-1, 1]) {
         for (const e of f.ear) {
           const swing = Math.sin(this.phase) * .08 * spd;
-          push(headPt(add(hc, [-hr * .05 + e.t * hr * .15, hr * .35 - e.t * hr * 1.15, z * (hr * .78 + e.t * hr * .12 + swing * hr)])), e.r, e.c);
+          push(headPt(add(hc, [-hr * .32 + e.t * hr * .1, hr * .35 - e.t * hr * 1.1, z * (hr * .82 + e.t * hr * .14 + swing * hr)])), e.r, "ear", { id: z });
         }
       }
-      // rotate to heading and project through the camera
+      // rotate to heading and project
       const c = Math.cos(this.theta), sn = Math.sin(this.theta);
       let l = 1e9, r = -1e9, t = 1e9, b = -1e9;
+      const proj = (q) => { const gx = q[0] * c - q[2] * sn, gd = q[0] * sn + q[2] * c; return [this.x + gx * s, this.py + (gd * SE - q[1] * CE) * s, gd * CE + q[1] * SE]; };
       for (const o of out) {
-        const [lx, ly, lz] = o.p;
-        const gx = lx * c - lz * sn, gd = lx * sn + lz * c;   // ground: right, toward viewer
-        o.sx = this.x + gx * s;
-        o.sy = this.py + (gd * SE - ly * CE) * s;
-        o.d = gd * CE + ly * SE;
+        [o.sx, o.sy, o.d] = proj(o.p);
         o.sr = o.r * s;
-        if (o.cap) {
-          for (const k of ["a", "b"]) {
-            const q = o[k], qx = q[0] * c - q[2] * sn, qd = q[0] * sn + q[2] * c;
-            o[k + "x"] = this.x + qx * s; o[k + "y"] = this.py + (qd * SE - q[1] * CE) * s;
-          }
-        }
+        if (o.cap) { [o.ax, o.ay] = proj(o.a); [o.bx, o.by] = proj(o.b); }
+        if (o.g === "ref") continue;
         l = Math.min(l, o.sx - o.sr); r = Math.max(r, o.sx + o.sr); t = Math.min(t, o.sy - o.sr); b = Math.max(b, o.sy + o.sr);
       }
-      out.sort((a, b2) => a.d - b2.d);
+      this.tailD = tailParts.reduce((a, o) => a + o.d, 0) / Math.max(1, tailParts.length);
       this.bbox = { l, r, t, b };
       this.shadow = { rx: (m.L * .95 * Math.abs(c) + m.W * 1.15 * Math.abs(sn) + 3) * s, ry: (m.L * .95 * Math.abs(sn) + m.W * 1.15 * Math.abs(c) + 3) * s * SE };
     }
+
+    /** Toon render: each part is one outlined silhouette, shaded as a whole. */
     draw(ctx, oy) {
-      if (this.bbox.b - oy < -40 || this.bbox.t - oy > CH + 40) return;
+      const bb = this.bbox;
+      if (bb.b - oy < -40 || bb.t - oy > CH + 40) return;
+      const m = this.m, s = this.s;
       ctx.globalAlpha = .22; ctx.fillStyle = "#6f7db8";
       ctx.beginPath(); ctx.ellipse(this.x, this.py - oy + 1, this.shadow.rx, Math.max(2, this.shadow.ry), 0, 0, 6.283); ctx.fill();
       ctx.globalAlpha = 1;
-      ctx.lineCap = "round";
-      for (const o of this.balls) {
-        if (o.cap) {
-          // a shaded limb: dark rim, body colour, soft highlight
-          ctx.strokeStyle = shadeHex(o.c, -.3); ctx.lineWidth = o.sr * 2;
-          ctx.beginPath(); ctx.moveTo(o.ax, o.ay - oy); ctx.lineTo(o.bx, o.by - oy); ctx.stroke();
-          ctx.strokeStyle = o.c; ctx.lineWidth = o.sr * 1.55;
-          ctx.beginPath(); ctx.moveTo(o.ax - o.sr * .12, o.ay - oy); ctx.lineTo(o.bx - o.sr * .12, o.by - oy); ctx.stroke();
-          ctx.strokeStyle = shadeHex(o.c, .22); ctx.lineWidth = o.sr * .5;
-          ctx.beginPath(); ctx.moveTo(o.ax - o.sr * .45, o.ay - oy); ctx.lineTo(o.bx - o.sr * .45, o.by - oy); ctx.stroke();
-          continue;
+
+      // private buffer so shading only lands on the dog
+      const pad = 4, L = Math.floor(bb.l - pad), T = Math.floor(bb.t - pad);
+      const w = Math.ceil(bb.r - bb.l + pad * 2), h = Math.ceil(bb.b - bb.t + pad * 2);
+      if (!this.buf) { this.buf = document.createElement("canvas"); this.bctx = this.buf.getContext("2d"); }
+      const pw = Math.ceil(w * CDPR), ph = Math.ceil(h * CDPR);
+      if (this.buf.width < pw || this.buf.height < ph) { this.buf.width = Math.max(pw, this.buf.width); this.buf.height = Math.max(ph, this.buf.height); }
+      const g = this.bctx;
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.clearRect(0, 0, pw + 2, ph + 2);
+      g.setTransform(CDPR, 0, 0, CDPR, -L * CDPR, -T * CDPR);
+      g.lineCap = "round";
+      const OW = Math.max(1.1, 1.05 * s);
+      const outline = m.outline;
+      const balls = this.balls;
+      const bodyD = this.refBody.d, headD = this.refHead.d;
+
+      const sil = (items, fillFor) => {
+        // 1) outline pass: every piece a little fatter, in the outline colour
+        g.fillStyle = outline; g.strokeStyle = outline;
+        for (const o of items) {
+          if (o.cap) { g.lineWidth = o.sr * 2 + OW * 2; g.beginPath(); g.moveTo(o.ax, o.ay); g.lineTo(o.bx, o.by); g.stroke(); }
+          else { g.beginPath(); g.arc(o.sx, o.sy, o.sr + OW, 0, 6.283); g.fill(); }
         }
-        ctx.drawImage(sphere(o.c), o.sx - o.sr, o.sy - oy - o.sr, o.sr * 2, o.sr * 2);
+        // 2) fill pass: the union shape, flat colour (inner circle edges vanish)
+        for (const o of items) {
+          const col = fillFor(o);
+          if (o.cap) { g.strokeStyle = col; g.lineWidth = o.sr * 2; g.beginPath(); g.moveTo(o.ax, o.ay); g.lineTo(o.bx, o.by); g.stroke(); }
+          else { g.fillStyle = col; g.beginPath(); g.arc(o.sx, o.sy, o.sr, 0, 6.283); g.fill(); }
+        }
+      };
+      const legItems = (id) => balls.filter(o => o.g === "leg" && o.id === id);
+      const legD = (id) => balls.find(o => o.g === "leg" && o.id === id && o.cap).d;
+      const farLegs = [0, 1, 2, 3].filter(k => legD(k) < bodyD).sort((a, b) => legD(a) - legD(b));
+      const nearLegs = [0, 1, 2, 3].filter(k => legD(k) >= bodyD).sort((a, b) => legD(a) - legD(b));
+      const ears = [-1, 1].map(id => ({ id, items: balls.filter(o => o.g === "ear" && o.id === id) }))
+        .map(e => ({ ...e, d: e.items.reduce((a, o) => a + o.d, 0) / e.items.length }));
+      const tail = balls.filter(o => o.g === "tail");
+      const body = balls.filter(o => o.g === "body").sort((a, b) => a.d - b.d);
+
+      for (const k of farLegs) sil(legItems(k), () => m.dark);
+      if (this.tailD < bodyD) sil(tail, () => m.fur);
+      for (const e of ears) if (e.d < headD) sil(e.items, () => shadeHex(m.ear, -.12));
+      sil(body, () => m.fur);
+      // markings that sit on the silhouette
+      for (const o of body) {
+        if (o.snout && m.snout !== m.fur && o.d > headD - m.headR * .3 * s) { g.fillStyle = m.snout; g.beginPath(); g.arc(o.sx, o.sy, o.sr * .92, 0, 6.283); g.fill(); }
+        if (o.chin && o.d > headD - m.headR * .2 * s) { g.fillStyle = m.chin; g.beginPath(); g.arc(o.sx, o.sy, o.sr * .9, 0, 6.283); g.fill(); }
       }
+      for (const e of ears) if (e.d >= headD) sil(e.items, () => m.ear);
+      if (this.tailD >= bodyD) sil(tail, () => m.fur);
+      for (const k of nearLegs) sil(legItems(k), () => m.fur);
+
+      // one soft light over the whole dog (top lit, darker belly)
+      g.globalCompositeOperation = "source-atop";
+      const grad = g.createLinearGradient(0, bb.t, 0, bb.b);
+      grad.addColorStop(0, m.light); grad.addColorStop(.45, "rgba(0,0,0,0)"); grad.addColorStop(1, "rgba(0,0,0,.24)");
+      g.fillStyle = grad; g.fillRect(L, T, w, h);
+      g.globalCompositeOperation = "source-over";
+
+      // curly texture: little arcs instead of circle outlines, front-facing only
+      g.strokeStyle = m.curlInk; g.lineWidth = Math.max(.8, .55 * s);
+      let n = 0;
+      for (let i = body.length - 1; i >= 0 && n < 46; i--) {
+        const o = body[i];
+        if (!o.curl) continue;
+        n++;
+        g.beginPath(); g.arc(o.sx, o.sy, o.sr * .55, o.ca, o.ca + 3.4); g.stroke();
+      }
+
+      // face details, only when that side of the head faces us
+      for (const o of balls) {
+        if (o.g !== "face" || o.d < headD - m.headR * .15 * s) continue;
+        if (o.kind === "nose") {
+          g.fillStyle = m.nose; g.beginPath(); g.ellipse(o.sx, o.sy, o.sr * 1.15, o.sr * .9, 0, 0, 6.283); g.fill();
+          g.fillStyle = "rgba(255,255,255,.55)"; g.beginPath(); g.arc(o.sx - o.sr * .35, o.sy - o.sr * .35, o.sr * .3, 0, 6.283); g.fill();
+        } else if (o.kind === "eye") {
+          g.fillStyle = m.eye; g.beginPath(); g.arc(o.sx, o.sy, o.sr * 1.05, 0, 6.283); g.fill();
+          g.fillStyle = "rgba(255,255,255,.85)"; g.beginPath(); g.arc(o.sx - o.sr * .35, o.sy - o.sr * .35, o.sr * .38, 0, 6.283); g.fill();
+        } else if (o.kind === "eyeShut") {
+          g.strokeStyle = m.eyeLine; g.lineWidth = Math.max(.9, .6 * s);
+          g.beginPath(); g.arc(o.sx, o.sy - o.sr * .4, o.sr, .3, 2.84); g.stroke();
+        } else if (o.kind === "tongue") {
+          g.fillStyle = m.tongue; g.beginPath(); g.ellipse(o.sx, o.sy + o.sr * .4, o.sr * .8, o.sr * 1.2, 0, 0, 6.283); g.fill();
+        }
+      }
+      ctx.drawImage(this.buf, 0, 0, pw, ph, L, T - oy, pw / CDPR, ph / CDPR);
     }
   }
 
@@ -1135,11 +1200,23 @@
       }
     }
   };
+  // The critter canvas lives in the page (so it scrolls natively, no lag) and covers
+  // a band around the viewport; it only hops when you scroll out of the band.
   const sizeCanvas = () => {
-    CDPR = Math.min(window.devicePixelRatio || 1, 1.5);
-    CW = innerWidth; CH = innerHeight;
+    CDPR = Math.min(window.devicePixelRatio || 1, 1.25);
+    CW = document.documentElement.clientWidth; CH = Math.round(innerHeight * 2);
     cvs.width = Math.round(CW * CDPR); cvs.height = Math.round(CH * CDPR);
     cvs.style.width = CW + "px"; cvs.style.height = CH + "px";
+    BT = -1e9; placeBand();
+  };
+  const placeBand = () => {
+    const vh = innerHeight, margin = vh * .12;
+    if (scrollY < BT + margin || scrollY + vh > BT + CH - margin) {
+      BT = Math.max(0, Math.min(scrollY - vh * .5, YH - CH));
+      cvs.style.transform = `translateY(${BT}px)`;
+      return true;
+    }
+    return false;
   };
   const layoutYard = () => {
     YW = document.documentElement.clientWidth;
@@ -1185,7 +1262,7 @@
   const drawCritters = (dt) => {
     c2.setTransform(CDPR, 0, 0, CDPR, 0, 0);
     c2.clearRect(0, 0, CW, CH);
-    const oy = scrollY;
+    const oy = BT;
     const items = [...snowmen, ...actors3d].sort((a, b) => a.footY() - b.footY());
     for (const it of items) it.draw(c2, oy);
     // sleepy z's
@@ -1213,12 +1290,18 @@
     pointer.cx = e.clientX; pointer.cy = e.clientY;
     pointer.px = e.clientX; pointer.py = e.clientY + scrollY;
     const now = performance.now();
-    if (overDog(e.clientX, e.clientY) && now > blackDog.boredUntil) blackDog.chaseUntil = now + 4000;
-    else if (blackDog.state === "cursor") blackDog.chaseUntil = now + 3500;
+    // he follows your mouse by default; after getting bored he re-engages when it comes close again
+    const near = Math.hypot(pointer.px - blackDog.x, pointer.py - blackDog.py) < 360;
+    if ((overDog(e.clientX, e.clientY) || blackDog.state === "cursor" || (near || !blackDog.everChased)) && now > blackDog.boredUntil) {
+      blackDog.chaseUntil = now + 3500; blackDog.everChased = true;
+    }
   };
   addEventListener("pointermove", onPointer, { passive: true });
   addEventListener("pointerdown", onPointer, { passive: true });
-  addEventListener("scroll", () => { if (pointer.active) pointer.py = pointer.cy + scrollY; }, { passive: true });
+  addEventListener("scroll", () => {
+    if (pointer.active) pointer.py = pointer.cy + scrollY;
+    if (placeBand()) drawCritters(0);   // hop the band and redraw in the same frame
+  }, { passive: true });
   document.addEventListener("pointerleave", () => { pointer.active = false; });
 
   /* ---------- snowfall ---------- */
