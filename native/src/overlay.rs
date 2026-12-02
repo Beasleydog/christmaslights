@@ -415,7 +415,7 @@ impl App {
             self.snow.clear();
             return;
         };
-        if !s.snow.enabled {
+        if !s.snow.enabled && !s.yard.enabled {
             self.snow.clear();
             return;
         }
@@ -424,7 +424,8 @@ impl App {
             .filter(|m| s.all_monitors || m.primary)
             .map(|m| snow::Monitor { rect: m.full, dpi: m.dpi })
             .collect();
-        if !self.snow.rebuild(gpu, &s.snow, &mons, self.hinst, OVERLAY_CLASS, !self.hidden_for_fullscreen) {
+        let cfg = self.settings.snow_layer();
+        if !self.snow.rebuild(gpu, &cfg, &mons, self.hinst, OVERLAY_CLASS, !self.hidden_for_fullscreen) {
             self.gpu_lost = true;
         }
         // lights stay in front of the snow
@@ -950,7 +951,8 @@ impl App {
             return;
         }
         let Some(gpu) = self.gpu.as_ref() else { return };
-        if !self.snow.render(gpu, &self.settings.snow) {
+        let cfg = self.settings.snow_layer();
+        if !self.snow.render(gpu, &cfg) {
             self.gpu_lost = true;
         }
     }
@@ -1003,8 +1005,13 @@ impl App {
             || old.swag_width != new.swag_width
             || old.wire_color != new.wire_color
             || old.physics != new.physics
-            || old.snow.enabled != new.snow.enabled;
-        self.snow.apply(&new.snow);
+            || old.snow.enabled != new.snow.enabled
+            || old.yard.enabled != new.yard.enabled;
+        if old.snow.enabled && !new.snow.enabled {
+            self.snow.clear_snow();
+        }
+        self.snow.apply(&new.snow_layer());
+        self.snow.set_yard(new.yard.enabled);
         self.snow.yard.set_palette(&new.palette.colors(&new.custom_colors));
         if layout {
             self.rebuild();
@@ -1086,7 +1093,6 @@ impl App {
         const ID_SETTINGS: usize = 1;
         const ID_TOGGLE: usize = 2;
         const ID_SNOW: usize = 3;
-        const ID_SLEIGH: usize = 4;
         const ID_QUIT: usize = 9;
         const ID_PATTERN: usize = 100;
         const ID_PALETTE: usize = 200;
@@ -1110,9 +1116,6 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, toggle);
             let snow = if self.settings.snow.enabled { w!("Stop the snow") } else { w!("Let it snow") };
             let _ = AppendMenuW(menu, MF_STRING, ID_SNOW, snow);
-            if self.settings.snow.enabled {
-                let _ = AppendMenuW(menu, MF_STRING, ID_SLEIGH, w!("Call the sleigh"));
-            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_POPUP, pat.0 as usize, w!("Pattern"));
             let _ = AppendMenuW(menu, MF_POPUP, pal.0 as usize, w!("Colors"));
@@ -1139,10 +1142,6 @@ impl App {
                 ID_SETTINGS => self.show_settings(),
                 ID_TOGGLE => s.enabled = !s.enabled,
                 ID_SNOW => s.snow.enabled = !s.snow.enabled,
-                ID_SLEIGH => {
-                    self.snow.call_sleigh();
-                    return true;
-                }
                 ID_QUIT => return false,
                 c if (ID_PATTERN..ID_PATTERN + 50).contains(&c) => s.pattern = config::Pattern::ALL[c - ID_PATTERN],
                 c if (ID_PALETTE..ID_PALETTE + 50).contains(&c) => s.palette = config::PaletteId::ALL[c - ID_PALETTE],
@@ -1170,7 +1169,13 @@ impl App {
                 }
             }
             Ev::Copy(COPY_QUIT, _) => return false,
-            Ev::Copy(COPY_SLEIGH, _) => self.snow.call_sleigh(),
+            Ev::Copy(COPY_CLEAR_YARD, _) => self.snow.clear_yard(),
+            Ev::Copy(COPY_DRESS, bytes) => {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                    self.snow.dress(n("uid") as u32, n("hat").min(255) as u8, n("extra").min(255) as u8);
+                }
+            }
             Ev::Copy(..) => {}
             Ev::Display => self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400)),
             Ev::ShowSettings => self.show_settings(),
@@ -1289,6 +1294,7 @@ pub fn run() {
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
         let pal = app.settings.palette.colors(&app.settings.custom_colors);
         app.snow.yard.set_palette(&pal);
+        app.snow.set_yard(app.settings.yard.enabled);
         app.add_tray();
         app.housekeeping();
         app.rebuild();
@@ -1328,6 +1334,7 @@ pub fn run() {
             // drain the Windows message queue
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
+                    app.snow.save_yard();
                     break 'main;
                 }
                 let _ = TranslateMessage(&msg);
@@ -1335,6 +1342,7 @@ pub fn run() {
             }
             while let Some(ev) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
                 if !app.handle(ev) {
+                    app.snow.save_yard();
                     break 'main;
                 }
             }
@@ -1353,7 +1361,7 @@ pub fn run() {
                     app.rebuild();
                 }
             }
-            let snowing = app.settings.snow.enabled && !app.hidden_for_fullscreen && !app.snow.is_empty();
+            let snowing = (app.settings.snow.enabled || app.settings.yard.enabled) && !app.hidden_for_fullscreen && !app.snow.is_empty();
             if now >= next_house {
                 app.housekeeping();
                 // snow covers the taskbar, so reclaim the top spot more eagerly
@@ -1396,7 +1404,7 @@ pub fn run() {
                     last_snow = now;
                     let mut pt = POINT::default();
                     let cursor = if GetCursorPos(&mut pt).is_ok() { Some(pt) } else { None };
-                    let snow_settings = app.settings.snow.clone();
+                    let snow_settings = app.settings.snow_layer();
                     app.snow.step(&snow_settings, dt, cursor);
                     app.render_snow();
                     next_snow += snow_interval;

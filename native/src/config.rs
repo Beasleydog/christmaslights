@@ -195,6 +195,22 @@ pub struct Settings {
     pub twinkle: Twinkle,
     pub sparkles: Sparkles,
     pub snow: Snow,
+    pub yard: Yard,
+}
+
+/// The yard along the bottom of the screen: snowballs to push into snowmen, a sleigh
+/// that drops presents now and then, and the animals found in them. It works with or
+/// without the snow, and what's in it is kept (in yard.json) while it's off.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Yard {
+    pub enabled: bool,
+}
+
+impl Default for Yard {
+    fn default() -> Self {
+        Yard { enabled: false }
+    }
 }
 
 impl Default for Settings {
@@ -225,11 +241,22 @@ impl Default for Settings {
             twinkle: Twinkle::default(),
             sparkles: Sparkles::default(),
             snow: Snow::default(),
+            yard: Yard::default(),
         }
     }
 }
 
 impl Settings {
+    /// What the snow windows run with. They're there for the snow, the yard or both;
+    /// with only the yard on there's no snowfall, just the ground for it to stand on
+    /// (the taskbar, and whatever snow the yard itself throws up).
+    pub fn snow_layer(&self) -> Snow {
+        if self.snow.enabled || !self.yard.enabled {
+            return self.snow.clone();
+        }
+        Snow { enabled: true, amount: 0.0, pile: true, cutouts: true, settle_on_windows: false, cursor_push: false, cursor_sweep: false, ..self.snow.clone() }
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.bulb_size = self.bulb_size.clamp(0.5, 2.0);
         self.spacing = self.spacing.clamp(20.0, 120.0);
@@ -430,13 +457,6 @@ pub struct Snow {
     pub edge: bool,
     /// How dark that edge is (0..1).
     pub edge_strength: f32,
-    // -- the snow yard
-    /// Now and then a snowball drops into the drift; push them together to build snowmen.
-    pub snowballs: bool,
-    /// A sleigh flies over now and then and drops presents into the snow.
-    pub sleigh: bool,
-    /// Average minutes between sleigh visits.
-    pub sleigh_minutes: f32,
 }
 
 impl Default for Snow {
@@ -469,9 +489,6 @@ impl Default for Snow {
             cursor_sweep: true,
             edge: true,
             edge_strength: 0.6,
-            snowballs: true,
-            sleigh: true,
-            sleigh_minutes: 25.0,
         };
         SNOW_PRESETS[1].apply(&mut s);
         s
@@ -496,7 +513,6 @@ impl Snow {
         self.pile_rate = self.pile_rate.clamp(0.1, 10.0);
         self.melt = self.melt.clamp(0.0, 4.0);
         self.settle_time = self.settle_time.clamp(1.0, 60.0);
-        self.sleigh_minutes = self.sleigh_minutes.clamp(2.0, 240.0);
         self
     }
 }

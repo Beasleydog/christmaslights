@@ -54,6 +54,40 @@ struct Saved {
     critters: Vec<SavedPet>,
     snowmen: Vec<SavedMan>,
     gifts: Vec<SavedGift>,
+    balls: Vec<SavedBall>,
+    /// when the sleigh comes next (seconds since 1970), so restarts don't reset it
+    next_sleigh: u64,
+    /// everything ever found in a present (`snowman::COSMETICS` and `FRIENDS` names)
+    found: Vec<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedBall {
+    mon: usize,
+    x: f32,
+    /// radius and any stacked on top, in DIPs
+    r: f32,
+    stack: Vec<f32>,
+}
+
+/// The animals a present can hold, in the order the collection shows them.
+pub const FRIENDS: [(&str, Breed); 3] = [("reindeer", Breed::Reindeer), ("conepup", Breed::ConePup), ("blackdog", Breed::BlackDog)];
+
+/// What the settings window shows: everything found so far, and every snowman.
+pub struct Album {
+    pub found: Vec<String>,
+    /// (id, ball radii in DIPs, what it looks like and wears)
+    pub snowmen: Vec<(u32, [f32; 3], Parts)>,
+}
+
+pub fn album() -> Album {
+    let s = load_saved();
+    Album { found: s.found, snowmen: s.snowmen.iter().map(|m| (m.uid, m.r, m.parts)).collect() }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -66,6 +100,8 @@ struct SavedPet {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SavedMan {
+    /// lasting id, so the settings window can dress this one
+    uid: u32,
     mon: usize,
     /// across the monitor, 0..1
     x: f32,
@@ -125,10 +161,11 @@ pub struct Shared {
     pub palette: Vec<Rgba>,
     ball_in: f32,
     sleigh_in: f32,
-    /// someone asked for the sleigh (tray menu, settings window)
-    pub call_sleigh: bool,
     saved: Saved,
     save_due: bool,
+    /// the last thing written to yard.json, so an unchanged yard isn't rewritten
+    last_json: String,
+    save_check: f32,
     fast: bool,
     ink: Ink,
     next_id: u32,
@@ -145,21 +182,51 @@ impl Shared {
             palette: vec![hex(0xc23a2f), hex(0x2f8f5b), hex(0xe3b34c), hex(0x2446a8)],
             ball_in: 0.0,
             sleigh_in: 0.0,
-            call_sleigh: false,
             saved: load_saved(),
             save_due: false,
+            last_json: String::new(),
+            save_check: 0.0,
             fast,
             ink: Ink::new(),
             next_id: 1,
         };
         sh.ball_in = sh.next_ball();
-        sh.sleigh_in = if fast { 8.0 } else { 60.0 * 6.0 + sh.rng.next() * 60.0 * 10.0 };
+        let now = unix_now();
+        let due = sh.saved.next_sleigh;
+        sh.sleigh_in = if fast {
+            8.0
+        } else if due > now {
+            (due - now) as f32
+        } else if due == 0 {
+            sh.sleigh_gap()
+        } else {
+            // it came by while the yard was off: soon, but not the moment it starts
+            60.0 * (2.0 + 13.0 * sh.rng.next())
+        };
+        sh.saved.next_sleigh = now + sh.sleigh_in as u64;
         sh
     }
 
     fn id(&mut self) -> u32 {
         self.next_id = self.next_id.wrapping_add(1);
         self.next_id
+    }
+
+    /// Seconds until the sleigh comes again: about five hours, give or take two.
+    fn sleigh_gap(&mut self) -> f32 {
+        if self.fast {
+            30.0
+        } else {
+            3600.0 * (3.0 + 4.0 * self.rng.next())
+        }
+    }
+
+    /// Note something found in a present, for the collection.
+    fn discover(&mut self, what: &str) {
+        if !self.saved.found.iter().any(|f| f == what) {
+            self.saved.found.push(what.to_string());
+            self.save_due = true;
+        }
     }
 
     fn next_ball(&mut self) -> f32 {
@@ -175,7 +242,7 @@ impl Shared {
     }
 
     /// Advance the yard's clocks. Returns which window gets a snowball and which gets the sleigh.
-    pub fn tick(&mut self, s: &Snow, dt: f32, widths: &[f32], busy_sleigh: bool) -> (Option<usize>, Option<usize>) {
+    pub fn tick(&mut self, dt: f32, widths: &[f32], busy_sleigh: bool) -> (Option<usize>, Option<usize>) {
         let pick = |rng: &mut Rng| -> Option<usize> {
             let total: f32 = widths.iter().sum();
             if total <= 0.0 {
@@ -191,22 +258,20 @@ impl Shared {
             Some(widths.len() - 1)
         };
         let mut ball = None;
-        if s.snowballs {
-            self.ball_in -= dt;
-            if self.ball_in <= 0.0 {
-                self.ball_in = self.next_ball();
-                ball = pick(&mut self.rng);
-            }
+        self.ball_in -= dt;
+        if self.ball_in <= 0.0 {
+            self.ball_in = self.next_ball();
+            ball = pick(&mut self.rng);
         }
         let mut sleigh = None;
-        if s.sleigh && !busy_sleigh {
+        if !busy_sleigh {
             self.sleigh_in -= dt;
-        }
-        if (self.call_sleigh || (s.sleigh && self.sleigh_in <= 0.0)) && !busy_sleigh {
-            self.call_sleigh = false;
-            let mean = if self.fast { 30.0 } else { s.sleigh_minutes * 60.0 };
-            self.sleigh_in = mean * (0.4 + -(1.0 - self.rng.next()).max(1e-4).ln() * 0.6);
-            sleigh = pick(&mut self.rng);
+            if self.sleigh_in <= 0.0 {
+                self.sleigh_in = self.sleigh_gap();
+                self.saved.next_sleigh = unix_now() + self.sleigh_in as u64;
+                self.save_due = true;
+                sleigh = pick(&mut self.rng);
+            }
         }
         (ball, sleigh)
     }
@@ -228,7 +293,7 @@ pub struct Win {
     gifts: Vec<Gift>,
     pets: Vec<Pet>,
     bits: Vec<Bit>,
-    hats: Vec<FlyHat>,
+    unwraps: Vec<Unwrap>,
     rays: Vec<Ray>,
     sleigh: Option<Sleigh>,
     cur: Option<(f32, f32)>,
@@ -252,7 +317,7 @@ impl Win {
             gifts: vec![],
             pets: vec![],
             bits: vec![],
-            hats: vec![],
+            unwraps: vec![],
             rays: vec![],
             sleigh: None,
             cur: None,
@@ -339,6 +404,7 @@ struct Hop {
 
 struct Man {
     id: u32,
+    uid: u32,
     x: f32,
     y: f32,
     placed: bool,
@@ -384,6 +450,7 @@ impl Man {
     fn new(id: u32, x: f32, r: [f32; 3], parts: Parts, rng: &mut Rng) -> Man {
         Man {
             id,
+            uid: ((rng.next() * 4.0e9) as u32).max(1),
             x,
             y: 0.0,
             placed: false,
@@ -588,46 +655,43 @@ struct Bit {
     k: BitK,
 }
 
-/// A new hat (or a string of lights) out of a present: it rises out of the box, is
-/// shown off big in the middle of the screen, then shrinks and flies onto a snowman.
-struct FlyHat {
-    kind: u8,
-    lights: bool,
+/// Something to wear out of a present: it rises out of the box, is shown off big in
+/// the middle of the screen (on a little snowman), then shrinks away into the
+/// collection, ready to put on any snowman from the settings window.
+struct Unwrap {
+    /// which of `snowman::COSMETICS`
+    item: usize,
     from: (f32, f32),
     t: f32,
-    onto: u32,
-    c0: u8,
-    c1: u8,
+    /// its first time out of a present
+    new: bool,
 }
 
-/// When a shown-off accessory rises to the middle, stops being shown, and lands, s.
+/// When a shown-off find reaches the middle, stops being shown, and is gone, s.
 const SHOW_RISE: f32 = 0.55;
-const SHOW_HOLD: f32 = 1.6;
-const SHOW_END: f32 = 2.45;
+const SHOW_HOLD: f32 = 1.7;
+const SHOW_END: f32 = 2.5;
 
-/// Where a shown-off accessory is at its time `h.t`: (x, y, size multiple, spin, how
-/// much it is on show 0..1). Out of the box up to the middle of the screen, growing;
-/// a moment there, bobbing; then shrinking down onto the snowman's head.
-fn show_path(h: &FlyHat, m: &Man, w: f32, hgt: f32, sc: f32) -> (f32, f32, f32, f32, f32) {
-    let big = (70.0 * sc / m.r[2]).clamp(2.5, 5.0);
-    let mid = (w * 0.5, hgt * 0.42);
-    let head = m.head();
-    let to = (head.0, head.1 - m.r[2] * 0.8);
-    let t = h.t;
+/// Where a shown-off find is at its time `u.t`: (x, y, size multiple, spin, how much
+/// it is on show 0..1, fade). Out of the box up to the middle of the screen, growing;
+/// a moment there, bobbing; then it shrinks and floats up and away, twinkling out.
+fn show_path(u: &Unwrap, w: f32, hgt: f32, sc: f32) -> (f32, f32, f32, f32, f32, f32) {
+    let big = 3.2;
+    let mid = (w * 0.5, hgt * 0.5);
+    let t = u.t;
+    let _ = sc;
     if t < SHOW_RISE {
-        let u = smoothstep(0.0, SHOW_RISE, t);
-        let x = lerp(h.from.0, mid.0, u);
-        let y = lerp(h.from.1, mid.1, u) - (u * PI).sin() * 40.0 * sc;
-        (x, y, lerp(1.0, big, u), (1.0 - u) * 6.0, u)
+        let k = smoothstep(0.0, SHOW_RISE, t);
+        let x = lerp(u.from.0, mid.0, k);
+        let y = lerp(u.from.1, mid.1, k) - (k * PI).sin() * 40.0 * sc;
+        (x, y, lerp(0.6, big, k), (1.0 - k) * 6.0, k, 1.0)
     } else if t < SHOW_HOLD {
         let s = t - SHOW_RISE;
         let bob = (s * 3.2).sin() * 5.0 * sc;
-        (mid.0, mid.1 + bob, big * (1.0 + 0.03 * (s * 4.0).sin()), (s * 2.0).sin() * 0.08, 1.0)
+        (mid.0, mid.1 + bob, big * (1.0 + 0.03 * (s * 4.0).sin()), (s * 2.0).sin() * 0.06, 1.0, 1.0)
     } else {
-        let u = smoothstep(SHOW_HOLD, SHOW_END, t);
-        let x = lerp(mid.0, to.0, u);
-        let y = lerp(mid.1, to.1, u) - (u * PI).sin() * 60.0 * sc;
-        (x, y, lerp(big, 1.0, u), -(u * PI).sin() * 0.4, 1.0 - u)
+        let k = smoothstep(SHOW_HOLD, SHOW_END, t);
+        (mid.0, mid.1 - k * 90.0 * sc, lerp(big, 0.4, k), 0.0, 1.0 - k, 1.0 - smoothstep(0.5, 1.0, k))
     }
 }
 
@@ -680,6 +744,9 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
         let (w, sc) = dims[wi];
         let id = sh.id();
         let mut man = Man::new(id, (m.x * w).clamp(30.0 * sc, w - 30.0 * sc), [m.r[0] * sc, m.r[1] * sc, m.r[2] * sc], m.parts, &mut sh.rng);
+        if m.uid != 0 {
+            man.uid = m.uid;
+        }
         man.born = 1.0;
         man.age = 1.0;
         yards[wi].men.push(man);
@@ -692,6 +759,16 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
         gift.state = GState::Land;
         gift.cap = g.cap;
         yards[wi].gifts.push(gift);
+    }
+    for b in &saved.balls {
+        let wi = b.mon.min(last);
+        let (w, sc) = dims[wi];
+        let id = sh.id();
+        let r = b.r.max(4.0) * sc;
+        let mut ball = Ball::new(id, (b.x * w).clamp(r, w - r), -r, r, 0.0);
+        ball.stack = b.stack.iter().map(|s| s * sc).collect();
+        ball.vy = 0.0;
+        yards[wi].balls.push(ball);
     }
     let pw = primary.min(last);
     let (w, sc) = dims[pw];
@@ -709,13 +786,17 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
 pub fn snapshot(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
     let mut snowmen = Vec::new();
     let mut gifts = Vec::new();
+    let mut balls = Vec::new();
     for (wi, y) in yards.iter().enumerate() {
         let (w, sc) = dims[wi];
+        for b in &y.balls {
+            balls.push(SavedBall { mon: wi, x: b.x / w, r: b.r / sc, stack: b.stack.iter().map(|s| s / sc).collect() });
+        }
         for m in &y.men {
             if m.melting {
                 continue;
             }
-            snowmen.push(SavedMan { mon: wi, x: m.x / w, r: [m.r[0] / sc, m.r[1] / sc, m.r[2] / sc], parts: m.parts });
+            snowmen.push(SavedMan { uid: m.uid, mon: wi, x: m.x / w, r: [m.r[0] / sc, m.r[1] / sc, m.r[2] / sc], parts: m.parts });
         }
         for g in &y.gifts {
             if g.state == GState::Open {
@@ -726,23 +807,95 @@ pub fn snapshot(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
     }
     sh.saved.snowmen = snowmen;
     sh.saved.gifts = gifts;
+    sh.saved.balls = balls;
 }
 
-/// Write the yard to disk if something worth keeping changed.
-pub fn save_if_due(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
+/// Write the yard to disk now and then (and right away after something big), but only
+/// when it actually changed.
+pub fn save_if_due(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)], dt: f32) {
+    sh.save_check -= dt;
+    if sh.save_check <= 0.0 {
+        sh.save_check = 15.0;
+        sh.save_due = true;
+    }
     if !sh.save_due {
         return;
     }
     sh.save_due = false;
     snapshot(sh, yards, dims);
+    write_saved(sh);
+}
+
+fn write_saved(sh: &mut Shared) {
+    let Ok(json) = serde_json::to_string_pretty(&sh.saved) else { return };
+    if json == sh.last_json {
+        return;
+    }
     let dir = crate::config::config_dir();
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_string_pretty(&sh.saved) {
-        let tmp = dir.join("yard.json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, save_path());
-        }
+    let tmp = dir.join("yard.json.tmp");
+    if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, save_path()).is_ok() {
+        sh.last_json = json;
     }
+}
+
+/// Save everything now (the yard is being turned off, or the app is closing).
+pub fn save_now(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
+    snapshot(sh, yards, dims);
+    write_saved(sh);
+}
+
+/// Put a hat and an extra (0 for none) on the snowman with lasting id `uid`, as
+/// chosen in the settings window. Only things already found can be worn (or what it
+/// had on already).
+pub fn dress(sh: &mut Shared, yards: &mut [&mut Win], uid: u32, hat: u8, extra: u8) {
+    let have = |n: Option<&str>| n.map_or(true, |n| sh.saved.found.iter().any(|f| f == n));
+    let (hat_ok, extra_ok) = (hat == 0 || have(snowman::hat_name(hat)), extra == 0 || have(snowman::extra_name(extra)));
+    // the yard is off (nothing loaded): change what's saved
+    if !yards.iter().any(|y| y.men.iter().any(|m| m.uid == uid)) {
+        if let Some(m) = sh.saved.snowmen.iter_mut().find(|m| m.uid == uid) {
+            if hat_ok {
+                m.parts.hat = hat;
+            }
+            if extra_ok {
+                m.parts.extra = extra;
+            }
+            write_saved(sh);
+        }
+        return;
+    }
+    for y in yards.iter_mut() {
+        let t = y.t;
+        let Some(m) = y.men.iter_mut().find(|m| m.uid == uid) else { continue };
+        let sc = m.r[0] / 16.0;
+        if hat != m.parts.hat && hat_ok {
+            m.parts.hat = hat;
+            m.hat_lift.kick(-150.0 * sc);
+        }
+        if extra != m.parts.extra && extra_ok {
+            m.parts.extra = extra;
+            m.pop.kick(-120.0 * sc);
+        }
+        let head = m.head();
+        let r2 = m.r[2];
+        sparkle(&mut y.bits, &mut Rng(uid ^ (t * 1000.0) as u32), head.0, head.1 - r2, 8, r2, &sh.palette, sc);
+        y.lively = true;
+        sh.save_due = true;
+    }
+}
+
+/// Start over: no snowballs, snowmen, presents or animals. What's been found stays
+/// in the collection.
+pub fn clear_all(sh: &mut Shared, yards: &mut [&mut Win], hwnds: &[isize]) {
+    for (y, &h) in yards.iter_mut().zip(hwnds) {
+        release(y, h);
+        **y = Win::new();
+    }
+    sh.saved.critters.clear();
+    sh.saved.snowmen.clear();
+    sh.saved.gifts.clear();
+    sh.saved.balls.clear();
+    write_saved(sh);
 }
 
 fn new_gift(id: u32, x: f32, y: f32, rarity: u8, seed: u32, w: f32) -> Gift {
@@ -1348,7 +1501,7 @@ fn stack_onto(sh: &mut Shared, y: &mut Win, ti: usize, r: f32, puffs: &mut Vec<P
         r.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         let id = sh.id();
         let seed = (rng.next() * 4e9) as u32;
-        let mut man = Man::new(id, b.x, r, Parts::random(seed), rng);
+        let mut man = Man::new(id, b.x, r, Parts::bare(seed), rng);
         man.y = b.y + b.r;
         man.placed = true;
         let head = man.head();
@@ -1692,35 +1845,22 @@ fn give_reward(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx, x: f32, top
     let sc = c.sc;
     match rarity {
         0 => {
-            // a snowman kit, or something new for a snowman who's already here
-            let alive: Vec<u32> = y.men.iter().filter(|m| m.alive() && m.born >= 1.0).map(|m| m.id).collect();
-            if !alive.is_empty() && rng.next() < 0.5 {
-                let onto = alive[(rng.next() * alive.len() as f32) as usize % alive.len()];
-                let lights = rng.next() < 0.3;
-                let kind = 1 + ((rng.next() * (snowman::HATS - 1) as f32) as u8).min(snowman::HATS - 2);
-                y.hats.push(FlyHat { kind, lights, from: (x, top), t: 0.0, onto, c0: (rng.next() * 16.0) as u8, c1: (rng.next() * 16.0) as u8 });
-            } else {
-                let r0 = (14.0 + 4.0 * rng.next()) * sc;
-                let r = [r0, r0 * (0.72 + 0.06 * rng.next()), r0 * (0.54 + 0.05 * rng.next())];
-                let seed = (rng.next() * 4e9) as u32;
-                let mut parts = Parts::random(seed);
-                // kits always come with something fancy
-                if parts.hat == 0 {
-                    parts.hat = 1;
+            // something to wear, more likely one not found yet
+            let have = |n: &str| sh.saved.found.iter().any(|f| f == n);
+            let weights: Vec<f32> = snowman::COSMETICS.iter().map(|c| if have(c.0) { 1.0 } else { 3.0 }).collect();
+            let mut v = rng.next() * weights.iter().sum::<f32>();
+            let mut item = 0;
+            for (k, wt) in weights.iter().enumerate() {
+                if v < *wt {
+                    item = k;
+                    break;
                 }
-                if parts.extra == 0 {
-                    parts.extra = 4;
-                }
-                let id = sh.id();
-                // stand it beside the box, never inside another snowman
-                let mut mx = (x + w * 0.9 * if rng.next() < 0.5 { -1.0 } else { 1.0 }).clamp(r0 * 2.0, c.w - r0 * 2.0);
-                if y.men.iter().any(|m| (m.x - mx).abs() < m.r[0] + r0) {
-                    mx = x;
-                }
-                let mut man = Man::new(id, mx, r, parts, rng);
-                man.assemble = 0.0;
-                add_man(sh, y, man);
+                v -= wt;
             }
+            let new = !have(snowman::COSMETICS[item].0);
+            sh.discover(snowman::COSMETICS[item].0);
+            y.unwraps.push(Unwrap { item, from: (x, top), t: 0.0, new });
+            let _ = (c, w);
         }
         _ => {
             let breed = match rarity {
@@ -1739,6 +1879,11 @@ fn give_reward(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx, x: f32, top
             p.happy = 1.0;
             y.pets.push(p);
             sh.saved.critters.push(SavedPet { breed: breed.to_u8(), seed });
+            sh.discover(match breed {
+                Breed::Reindeer => "reindeer",
+                Breed::ConePup => "conepup",
+                Breed::BlackDog => "blackdog",
+            });
         }
     }
 }
@@ -2063,35 +2208,17 @@ fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &C
         *lively = true;
     }
 
-    // hats flying out of presents onto a snowman's head
-    let mut i = 0;
-    while i < y.hats.len() {
+    // finds out of presents being shown off
+    for u in y.unwraps.iter_mut() {
+        u.t += dt;
         *lively = true;
-        let h = &mut y.hats[i];
-        h.t += dt;
-        let Some(m) = y.men.iter_mut().find(|m| m.id == h.onto && m.alive()) else {
-            y.hats.remove(i);
-            continue;
-        };
-        if h.t >= SHOW_END {
-            if h.lights {
-                m.parts.extra = 4;
-            } else {
-                m.parts.hat = h.kind;
-                m.parts.c0 = h.c0;
-                m.parts.c1 = h.c1;
-            }
-            m.hat_lift.v = 120.0 * sc;
-            m.wave_for = 1.5;
-            let head = m.head();
-            let r2 = m.r[2];
-            sparkle(&mut y.bits, &mut Rng(h.c0 as u32 * 7919 + 13), head.0, head.1 - r2, 10, r2, &sh.palette, sc);
-            y.hats.remove(i);
-            sh.save_due = true;
-            continue;
+        if u.t >= SHOW_END {
+            // twinkles away into the collection
+            let (x, yy, _, _, _, _) = show_path(u, c.w, c.h, sc);
+            sparkle(&mut y.bits, &mut Rng(u.item as u32 * 7919 + 13), x, yy, if u.new { 16 } else { 8 }, 14.0 * sc, &sh.palette, sc);
         }
-        i += 1;
     }
+    y.unwraps.retain(|u| u.t < SHOW_END);
 }
 
 fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
@@ -2354,35 +2481,28 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
         let yy = lerp(h.from.1, land.1, e) - arc;
         draw_ball(ink, gpu, x, yy, h.r, h.rot, 0.0, &[], line);
     }
-    for h in &y.hats {
-        let Some(m) = y.men.iter().find(|m| m.id == h.onto) else { continue };
-        let (x, yy, k, spin, show) = show_path(h, m, c.w, c.h, sc);
-        let col = |i: u8| if pal.is_empty() { hex(0xc23a2f) } else { pal[i as usize % pal.len()] };
-        // a soft halo behind it while it's on show
+    for u in &y.unwraps {
+        let (x, yy, k, spin, show, fade) = show_path(u, c.w, c.h, sc);
+        let col = |i: usize| if pal.is_empty() { hex(0xc23a2f) } else { pal[i % pal.len()] };
+        let r0 = 12.0 * sc;
+        let r = [r0 * k, r0 * 0.74 * k, r0 * 0.56 * k];
+        let tall = snowman::height(r, &snowman::model(u.item));
+        // a soft halo behind it while it's on show, brighter the first time
         if show > 0.01 {
+            let warm = if u.new { 0.7 } else { 0.45 };
             ink.begin(Xf { x, y: yy, ..Xf::ID }, hex(snowman::INK), 0.0, show);
-            ink.glow(0.0, -m.r[2] * k * 0.3, m.r[2] * k * 1.6, hex(0xfff3c4), 0.55);
+            ink.glow(0.0, 0.0, tall * 0.9, hex(0xfff3c4), warm);
             for i in 0..6 {
-                let a = i as f32 / 6.0 * TAU + h.t * 0.9;
-                let d = m.r[2] * k * (1.15 + 0.08 * (h.t * 5.0 + i as f32).sin());
-                let tw = 0.5 + 0.5 * (h.t * 7.0 + i as f32 * 1.7).sin();
-                ink.glow(a.cos() * d, -m.r[2] * k * 0.3 + a.sin() * d, 3.5 * sc * (0.6 + tw), col(i), 0.9 * tw);
+                let a = i as f32 / 6.0 * TAU + u.t * 0.9;
+                let d = tall * (0.62 + 0.04 * (u.t * 5.0 + i as f32).sin());
+                let tw = 0.5 + 0.5 * (u.t * 7.0 + i as f32 * 1.7).sin();
+                ink.glow(a.cos() * d, a.sin() * d, 3.5 * sc * (0.6 + tw), col(i), 0.9 * tw);
             }
             ink.flush(gpu);
         }
-        ink.begin(Xf { x, y: yy, ..Xf::ID }, hex(snowman::INK), line * k.sqrt(), 1.0);
-        ink.rotate(spin);
-        if h.lights {
-            let rr = 8.0 * sc * k;
-            for i in 0..5 {
-                let a = i as f32 / 5.0 * TAU + h.t * 2.0;
-                ink.glow(a.cos() * rr, a.sin() * rr, rr, col(i), 1.0);
-                ink.circle(a.cos() * rr, a.sin() * rr, 1.6 * sc * k, col(i));
-            }
-            ink.flush(gpu);
-        } else {
-            snowman::draw_hat(ink, gpu, h.kind, m.r[2] * k, col(h.c0), col(h.c1));
-        }
+        // standing on nothing in mid-air: feet half its height below the middle
+        let _ = spin;
+        snowman::draw_still(ink, gpu, x, yy + tall * 0.5, r, &snowman::model(u.item), pal, line * k.sqrt(), fade, y.t);
     }
     if let Some(s) = &y.sleigh {
         sleigh::draw(ink, gpu, s.xf(sc), line, s.t, s.phase, s.wave.x, pal);

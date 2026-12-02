@@ -9,6 +9,7 @@ use crate::anim::{self, hash, Quirks};
 use crate::config::{self, BulbStyle, PaletteId, Pattern, Placement, Settings, Snow, SnowTint, WireColor, SNOW_PRESETS};
 use crate::flakes::{self, Seg};
 use crate::platform;
+use crate::snowman;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
     Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -171,6 +172,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 enum Page {
     Lights,
     Snow,
+    Yard,
     General,
 }
 
@@ -189,6 +191,25 @@ struct SettingsApp {
     sparkles_advanced: bool,
     snow_advanced: bool,
     titlebar_done: bool,
+    yard: Option<YardView>,
+}
+
+/// The Yard page's pictures and what it last read from yard.json.
+struct YardView {
+    painter: Option<crate::album::Painter>,
+    pics: std::collections::HashMap<String, egui::TextureHandle>,
+    album: crate::yard::Album,
+    read_at: Instant,
+    stamp: Option<std::time::SystemTime>,
+    confirm_clear: bool,
+}
+
+const HAT_NAMES: [&str; 7] = ["No hat", "Top hat", "Bucket", "Beanie", "Earmuffs", "Saucepan", "Crown"];
+const EXTRA_NAMES: [&str; 5] = ["Nothing", "Scarf", "Mittens", "Broom", "String of lights"];
+const FRIEND_NAMES: [&str; 3] = ["Reindeer", "Cone pup", "Black dog"];
+
+fn yard_stamp() -> Option<std::time::SystemTime> {
+    std::fs::metadata(config::config_dir().join("yard.json")).and_then(|m| m.modified()).ok()
 }
 
 fn load_font(path: &str) -> Option<Vec<u8>> {
@@ -273,6 +294,7 @@ impl SettingsApp {
             twinkle_advanced: false,
             sparkles_advanced: false,
             snow_advanced: false,
+            yard: None,
             titlebar_done: false,
         }
     }
@@ -340,9 +362,11 @@ impl SettingsApp {
 
         let lights_sub = if self.s.enabled { "On" } else { "Off" };
         let snow_sub = if self.s.snow.enabled { "On" } else { "Off" };
+        let yard_sub = if self.s.yard.enabled { "On" } else { "Off" };
         for (page, label, sub, icon) in [
             (Page::Lights, "Lights", Some(lights_sub), Icon::Bulb),
             (Page::Snow, "Snow", Some(snow_sub), Icon::Flake),
+            (Page::Yard, "Yard", Some(yard_sub), Icon::Snowman),
             (Page::General, "General", None, Icon::Gear),
         ] {
             if nav_item(ui, label, sub, icon, self.page == page) {
@@ -356,6 +380,7 @@ impl SettingsApp {
             ui.add_space(4.0);
             ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(11.0).color(FAINT));
             ui.add_space(6.0);
+            quick_switch(ui, "Yard", &mut self.s.yard.enabled);
             quick_switch(ui, "Snow", &mut self.s.snow.enabled);
             quick_switch(ui, "Lights", &mut self.s.enabled);
             ui.add_space(2.0);
@@ -789,22 +814,6 @@ impl SettingsApp {
             setting_row(ui, "Sweep the snow", "Drag through the pile to plough it aside", &mut sn.cursor_sweep);
         });
 
-        section(ui, "Snow yard", "Little surprises in the drift along the bottom");
-        card(ui, |ui| {
-            setting_row(ui, "Snowballs", "Now and then a snowball drops into the snow. Push a small one into a bigger one to stack them; three high makes a snowman", &mut sn.snowballs);
-            divider(ui);
-            setting_row(ui, "Sleigh visits", "A sleigh flies over now and then and drops presents. Click one to see what's inside", &mut sn.sleigh);
-            if sn.sleigh {
-                sub_panel(ui, |ui| {
-                    slider(ui, "About every", &mut sn.sleigh_minutes, 2.0..=240.0, true, |v| format!("{:.0} min", v));
-                });
-            }
-            ui.add_space(4.0);
-            if ui.button("Call the sleigh now").clicked() {
-                platform::send_copydata(platform::COPY_SLEIGH, &[]);
-            }
-        });
-
         section(ui, "Advanced", "");
         card(ui, |ui| {
             if advanced_toggle(ui, "Fine-tune the look", &mut self.snow_advanced) {
@@ -870,6 +879,188 @@ impl SettingsApp {
         if let Some(p) = clicked {
             p.apply(&mut self.s.snow);
         }
+    }
+
+    fn yard_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        if let Some(on) = self.page_header(ui, "Yard", "Snowballs, snowmen, a sleigh with presents, and the animals you find", Some(self.s.yard.enabled)) {
+            self.s.yard.enabled = on;
+        }
+        if !self.s.yard.enabled {
+            note(ui, "The yard is off. Everything in it is kept for when you turn it back on.");
+        }
+
+        // what's in the yard, re-read whenever it changes on disk
+        let view = self.yard.get_or_insert_with(|| YardView {
+            painter: None,
+            pics: Default::default(),
+            album: crate::yard::album(),
+            read_at: Instant::now(),
+            stamp: yard_stamp(),
+            confirm_clear: false,
+        });
+        if view.read_at.elapsed() > Duration::from_millis(800) {
+            view.read_at = Instant::now();
+            let st = yard_stamp();
+            if st != view.stamp {
+                view.stamp = st;
+                view.album = crate::yard::album();
+            }
+        }
+        if view.painter.is_none() {
+            view.painter = crate::album::Painter::new(&self.s.palette.colors(&self.s.custom_colors));
+        }
+        let ppp = ctx.pixels_per_point();
+        let mut pic = |key: String, pts: f32, make: &mut dyn FnMut(&mut crate::album::Painter, u32) -> Option<crate::album::Pic>| -> Option<egui::TextureHandle> {
+            if let Some(t) = view.pics.get(&key) {
+                return Some(t.clone());
+            }
+            let px = (pts * ppp).round() as u32;
+            let p = make(view.painter.as_mut()?, px)?;
+            let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
+            let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+            view.pics.insert(key, t.clone());
+            Some(t)
+        };
+        let found = view.album.found.clone();
+        let have = |n: &str| found.iter().any(|f| f == n);
+
+        section(ui, "How it works", "");
+        card(ui, |ui| {
+            hint(ui, "Snowballs drop into the snow now and then. Push two about the same size together and they make a bigger one; push a small one hard into a bigger one and it hops on top. Three high comes alive.");
+            hint(ui, "Every few hours a sleigh flies over and drops presents. Click one to open it.");
+            hint(ui, "Drag snowmen and animals to move them.");
+        });
+
+        // ---- the snowmen, to dress
+        let men = view.album.snowmen.clone();
+        section(ui, "Your snowmen", if men.is_empty() { "" } else { "Dress them in anything you've found" });
+        let mut dress: Option<(u32, u8, u8)> = None;
+        if men.is_empty() {
+            card(ui, |ui| hint(ui, "No snowmen yet. Stack three snowballs to build one."));
+        } else {
+            let hats: Vec<u8> = (0..snowman::HATS).filter(|&h| h == 0 || snowman::hat_name(h).is_some_and(|n| have(n))).collect();
+            let extras: Vec<u8> = (0..snowman::EXTRAS).filter(|&e| e == 0 || snowman::extra_name(e).is_some_and(|n| have(n))).collect();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                for (uid, r, parts) in &men {
+                    let key = format!("man{}-{}-{}-{}-{}", uid, parts.hat, parts.extra, parts.body, parts.seed);
+                    let tex = pic(key, 110.0, &mut |p, px| p.snowman(px, *r, parts));
+                    egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(170.0);
+                        ui.vertical_centered(|ui| {
+                            if let Some(t) = &tex {
+                                ui.add(egui::Image::new((t.id(), vec2(110.0, 110.0))));
+                            } else {
+                                ui.add_space(110.0);
+                            }
+                        });
+                        // step through what's been found (and whatever it's wearing now)
+                        let cycle = |ui: &mut Ui, list: &[u8], cur: u8, names: &[&str]| -> Option<u8> {
+                            let mut opts = list.to_vec();
+                            if !opts.contains(&cur) {
+                                opts.push(cur);
+                                opts.sort();
+                            }
+                            let at = opts.iter().position(|&o| o == cur).unwrap_or(0);
+                            let mut out = None;
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(opts.len() > 1, egui::Button::new("<").min_size(vec2(24.0, 22.0))).clicked() {
+                                    out = Some(opts[(at + opts.len() - 1) % opts.len()]);
+                                }
+                                let name = names.get(cur as usize).copied().unwrap_or("");
+                                ui.add_sized(vec2(102.0, 22.0), egui::Label::new(RichText::new(name).size(12.5)));
+                                if ui.add_enabled(opts.len() > 1, egui::Button::new(">").min_size(vec2(24.0, 22.0))).clicked() {
+                                    out = Some(opts[(at + 1) % opts.len()]);
+                                }
+                            });
+                            out
+                        };
+                        if let Some(h) = cycle(ui, &hats, parts.hat, &HAT_NAMES) {
+                            dress = Some((*uid, h, parts.extra));
+                        }
+                        if let Some(e) = cycle(ui, &extras, parts.extra, &EXTRA_NAMES) {
+                            dress = Some((*uid, parts.hat, e));
+                        }
+                    });
+                }
+            });
+        }
+        if let Some((uid, hat, extra)) = dress {
+            let json = format!("{{\"uid\":{uid},\"hat\":{hat},\"extra\":{extra}}}");
+            platform::send_copydata(platform::COPY_DRESS, json.as_bytes());
+            // show it straight away; the yard writes it down a moment later
+            if let Some(m) = view.album.snowmen.iter_mut().find(|m| m.0 == uid) {
+                m.2.hat = hat;
+                m.2.extra = extra;
+            }
+        }
+
+        // ---- the collection: found ones in full, the rest as soft shadows
+        let grid = |ui: &mut Ui, items: Vec<(String, String, bool)>, pic: &mut dyn FnMut(&str, bool) -> Option<egui::TextureHandle>| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for (key, name, got) in items {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
+                    ui.painter().rect_filled(rect, CornerRadius::same(12), if got { SURFACE } else { SURFACE2 });
+                    ui.painter().rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+                    if let Some(t) = pic(&key, got) {
+                        ui.painter().image(t.id(), rect.shrink(6.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    resp.on_hover_text(if got { name } else { "Not found yet".to_string() });
+                }
+            });
+        };
+        let n_things = snowman::COSMETICS.iter().filter(|c| have(c.0)).count();
+        section(ui, "Snowman things", &format!("{} of {} found", n_things, snowman::COSMETICS.len()));
+        let things: Vec<(String, String, bool)> = snowman::COSMETICS
+            .iter()
+            .map(|c| {
+                let name = if c.1 != 0 { HAT_NAMES[c.1 as usize] } else { EXTRA_NAMES[c.2 as usize] };
+                (c.0.to_string(), name.to_string(), have(c.0))
+            })
+            .collect();
+        grid(ui, things, &mut |key, got| {
+            let i = snowman::COSMETICS.iter().position(|c| c.0 == key)?;
+            let k = format!("thing-{key}-{got}");
+            pic(k, 72.0, &mut |p, px| {
+                let full = p.cosmetic(px, i)?;
+                Some(if got { full } else { crate::album::shadow(&full, 120, 0.55) })
+            })
+        });
+        let n_friends = crate::yard::FRIENDS.iter().filter(|f| have(f.0)).count();
+        section(ui, "Animals", &format!("{} of {} found", n_friends, crate::yard::FRIENDS.len()));
+        let friends: Vec<(String, String, bool)> = crate::yard::FRIENDS.iter().enumerate().map(|(i, f)| (f.0.to_string(), FRIEND_NAMES[i].to_string(), have(f.0))).collect();
+        grid(ui, friends, &mut |key, got| {
+            let breed = crate::yard::FRIENDS.iter().find(|f| f.0 == key)?.1;
+            let k = format!("friend-{key}-{got}");
+            pic(k, 72.0, &mut |p, px| {
+                let full = p.animal(px, breed)?;
+                Some(if got { full } else { crate::album::shadow(&full, 120, 0.55) })
+            })
+        });
+
+        // ---- start over
+        section(ui, "Start over", "");
+        card(ui, |ui| {
+            if !view.confirm_clear {
+                hint(ui, "Clear away every snowball, snowman, present and animal. What you've found stays in your collection.");
+                if ui.button("Clear the yard").clicked() {
+                    view.confirm_clear = true;
+                }
+            } else {
+                ui.label(RichText::new("Clear the whole yard? This can't be undone.").size(13.0));
+                ui.horizontal(|ui| {
+                    if ui.button("Clear it").clicked() {
+                        platform::send_copydata(platform::COPY_CLEAR_YARD, &[]);
+                        view.confirm_clear = false;
+                        view.album.snowmen.clear();
+                    }
+                    if ui.button("Keep it").clicked() {
+                        view.confirm_clear = false;
+                    }
+                });
+            }
+        });
     }
 
     fn general_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -1180,6 +1371,7 @@ fn draw_snow(p: &egui::Painter, rect: Rect, s: &Snow, t: f32, designs: &[Vec<Seg
 enum Icon {
     Bulb,
     Flake,
+    Snowman,
     Gear,
 }
 
@@ -1204,6 +1396,10 @@ fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, col: Color32) {
                     p.line_segment([tip - back - perp, tip - back * 0.2], Stroke::new(1.2_f32, col));
                 }
             }
+        }
+        Icon::Snowman => {
+            p.circle_stroke(c + vec2(0.0, 3.4), 4.4, st);
+            p.circle_stroke(c + vec2(0.0, -4.4), 3.2, st);
         }
         Icon::Gear => {
             p.circle_stroke(c, 4.6, st);
@@ -1582,6 +1778,7 @@ impl eframe::App for SettingsApp {
                                 match self.page {
                                     Page::Lights => self.lights_page(ui),
                                     Page::Snow => self.snow_page(ui),
+                                    Page::Yard => self.yard_page(ui, ctx),
                                     Page::General => self.general_page(ui, ctx),
                                 }
                                 ui.add_space(30.0);

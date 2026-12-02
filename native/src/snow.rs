@@ -582,6 +582,8 @@ pub struct SnowLayer {
     /// (0, design, bucket) crystals, (1, 0, bucket) dots, (2, 0, 0) glints, (3, 0, 0) pile glints
     lists: HashMap<(u8, u8, u8), gfx::SpriteList>,
     pub yard: yard::Shared,
+    /// the yard is switched on (its contents are kept in yard.json while it's off)
+    yard_on: bool,
     puffs: Vec<yard::Puff>,
 }
 
@@ -605,6 +607,7 @@ impl SnowLayer {
             prev: None,
             lists: HashMap::new(),
             yard: yard::Shared::new(),
+            yard_on: false,
             puffs: Vec::new(),
         }
     }
@@ -689,12 +692,71 @@ impl SnowLayer {
             self.wins.push(win);
         }
         // the snowmen, presents and animals come back where they were
+        if self.yard_on {
+            self.restore_yard();
+        }
+        self.prev = Some(s.clone());
+        ok
+    }
+
+    fn restore_yard(&mut self) {
         let dims = self.yard_dims();
         let primary = self.wins.iter().position(|w| w.rect.left <= 0 && w.rect.right > 0 && w.rect.top <= 0 && w.rect.bottom > 0).unwrap_or(0);
         let mut yards: Vec<&mut yard::Win> = self.wins.iter_mut().map(|w| &mut w.yard).collect();
         yard::restore(&mut self.yard, &mut yards, &dims, primary);
-        self.prev = Some(s.clone());
-        ok
+    }
+
+    /// Turn the yard on or off. Off, everything in it is saved and put away (nothing
+    /// runs or draws); on, it all comes back where it was.
+    pub fn set_yard(&mut self, on: bool) {
+        if on == self.yard_on {
+            return;
+        }
+        if on {
+            self.yard_on = true;
+            if !self.wins.is_empty() {
+                self.restore_yard();
+            }
+        } else {
+            self.save_yard();
+            for w in &mut self.wins {
+                yard::release(&mut w.yard, w.hwnd.0 as isize);
+                w.yard = yard::Win::new();
+            }
+            self.yard_on = false;
+        }
+    }
+
+    /// Write the yard to disk now.
+    pub fn save_yard(&mut self) {
+        if !self.yard_on || self.wins.is_empty() {
+            return;
+        }
+        let dims = self.yard_dims();
+        let yards: Vec<&yard::Win> = self.wins.iter().map(|w| &w.yard).collect();
+        yard::save_now(&mut self.yard, &yards, &dims);
+    }
+
+    /// Dress a snowman, as chosen in the settings window.
+    pub fn dress(&mut self, uid: u32, hat: u8, extra: u8) {
+        let mut yards: Vec<&mut yard::Win> = self.wins.iter_mut().map(|w| &mut w.yard).collect();
+        yard::dress(&mut self.yard, &mut yards, uid, hat, extra);
+        self.save_yard();
+    }
+
+    /// Empty the yard (the collection of finds stays).
+    pub fn clear_yard(&mut self) {
+        let hwnds: Vec<isize> = self.wins.iter().map(|w| w.hwnd.0 as isize).collect();
+        let mut yards: Vec<&mut yard::Win> = self.wins.iter_mut().map(|w| &mut w.yard).collect();
+        yard::clear_all(&mut self.yard, &mut yards, &hwnds);
+    }
+
+    /// The snow itself was turned off (the yard may stay): clear the drift and flakes.
+    pub fn clear_snow(&mut self) {
+        for w in &mut self.wins {
+            w.pile.clear();
+            w.flakes.clear();
+        }
     }
 
     fn yard_dims(&self) -> Vec<(f32, f32)> {
@@ -703,7 +765,7 @@ impl SnowLayer {
 
     /// Remember the yard before its windows go away.
     fn keep_yard(&mut self) {
-        if self.wins.is_empty() {
+        if self.wins.is_empty() || !self.yard_on {
             return;
         }
         let dims = self.yard_dims();
@@ -713,11 +775,7 @@ impl SnowLayer {
 
     /// Something in the yard is moving, so frames should come at full rate.
     pub fn lively(&self) -> bool {
-        self.wins.iter().any(|w| w.yard.lively)
-    }
-
-    pub fn call_sleigh(&mut self) {
-        self.yard.call_sleigh = true;
+        self.yard_on && self.wins.iter().any(|w| w.yard.lively)
     }
 
     fn ensure_taskbar_thread(&mut self, s: &Snow) {
@@ -951,13 +1009,15 @@ impl SnowLayer {
             }
         }
         self.rng = rng;
-        self.step_yard(s, dt, cursor);
+        if self.yard_on {
+            self.step_yard(s, dt, cursor);
+        }
     }
 
     fn step_yard(&mut self, s: &Snow, dt: f32, cursor: Option<POINT>) {
         let widths: Vec<f32> = self.wins.iter().map(|w| w.w()).collect();
         let busy = self.wins.iter().any(|w| w.yard.has_sleigh());
-        let (ball, sleigh) = self.yard.tick(s, dt, &widths, busy);
+        let (ball, sleigh) = self.yard.tick(dt, &widths, busy);
         for wi in 0..self.wins.len() {
             let wind = self.wind(s, 1.0, self.wins[wi].scale());
             let win = &mut self.wins[wi];
@@ -985,7 +1045,7 @@ impl SnowLayer {
         yard::CLICKED.store(false, Ordering::Relaxed);
         let dims = self.yard_dims();
         let yards: Vec<&yard::Win> = self.wins.iter().map(|w| &w.yard).collect();
-        yard::save_if_due(&mut self.yard, &yards, &dims);
+        yard::save_if_due(&mut self.yard, &yards, &dims, dt);
     }
 
     fn update_ledges(&mut self) {

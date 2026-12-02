@@ -8,6 +8,7 @@ mod physics;
 mod platform;
 mod settings_ui;
 mod snow;
+mod album;
 mod ground;
 mod ink;
 mod critter;
