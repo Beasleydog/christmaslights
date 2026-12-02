@@ -351,6 +351,8 @@ struct Man {
     melting: bool,
     age: f32,
     lean: Spring,
+    /// hardest a ball hit it this frame (signed, px/s): one wobble per hit
+    bump: f32,
     pop: Spring,
     tilt: Spring,
     hat_lift: Spring,
@@ -393,6 +395,7 @@ impl Man {
             melting: false,
             age: 0.0,
             lean: Spring::default(),
+            bump: 0.0,
             pop: Spring::default(),
             tilt: Spring::default(),
             hat_lift: Spring::default(),
@@ -585,6 +588,8 @@ struct Bit {
     k: BitK,
 }
 
+/// A new hat (or a string of lights) out of a present: it rises out of the box, is
+/// shown off big in the middle of the screen, then shrinks and flies onto a snowman.
 struct FlyHat {
     kind: u8,
     lights: bool,
@@ -593,6 +598,37 @@ struct FlyHat {
     onto: u32,
     c0: u8,
     c1: u8,
+}
+
+/// When a shown-off accessory rises to the middle, stops being shown, and lands, s.
+const SHOW_RISE: f32 = 0.55;
+const SHOW_HOLD: f32 = 1.6;
+const SHOW_END: f32 = 2.45;
+
+/// Where a shown-off accessory is at its time `h.t`: (x, y, size multiple, spin, how
+/// much it is on show 0..1). Out of the box up to the middle of the screen, growing;
+/// a moment there, bobbing; then shrinking down onto the snowman's head.
+fn show_path(h: &FlyHat, m: &Man, w: f32, hgt: f32, sc: f32) -> (f32, f32, f32, f32, f32) {
+    let big = (70.0 * sc / m.r[2]).clamp(2.5, 5.0);
+    let mid = (w * 0.5, hgt * 0.42);
+    let head = m.head();
+    let to = (head.0, head.1 - m.r[2] * 0.8);
+    let t = h.t;
+    if t < SHOW_RISE {
+        let u = smoothstep(0.0, SHOW_RISE, t);
+        let x = lerp(h.from.0, mid.0, u);
+        let y = lerp(h.from.1, mid.1, u) - (u * PI).sin() * 40.0 * sc;
+        (x, y, lerp(1.0, big, u), (1.0 - u) * 6.0, u)
+    } else if t < SHOW_HOLD {
+        let s = t - SHOW_RISE;
+        let bob = (s * 3.2).sin() * 5.0 * sc;
+        (mid.0, mid.1 + bob, big * (1.0 + 0.03 * (s * 4.0).sin()), (s * 2.0).sin() * 0.08, 1.0)
+    } else {
+        let u = smoothstep(SHOW_HOLD, SHOW_END, t);
+        let x = lerp(mid.0, to.0, u);
+        let y = lerp(mid.1, to.1, u) - (u * PI).sin() * 60.0 * sc;
+        (x, y, lerp(big, 1.0, u), -(u * PI).sin() * 0.4, 1.0 - u)
+    }
 }
 
 struct Ray {
@@ -1061,8 +1097,10 @@ fn step_balls(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                         for (bx, by, br) in b.circles() {
                             if let Some(hm) = hit_circle(bx, by, br, mx, my, mr) {
                                 let vn = -(b.vx * hm.nx + b.vy * hm.ny);
-                                if vn > 30.0 * sc {
-                                    m.lean.kick(-hm.nx * (vn / sc * 0.004).min(2.0));
+                                // remember the hardest hit; it wobbles once, after the physics
+                                let v = -hm.nx * vn;
+                                if vn > 30.0 * sc && v.abs() > m.bump.abs() {
+                                    m.bump = v;
                                 }
                                 let v = collide_solid(b, hm, sc, h);
                                 b.impact = b.impact.max(v * 0.5);
@@ -1151,6 +1189,16 @@ fn step_balls(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                 meet(sh, y, m, puffs, rng, sc, max_r);
             }
             *lively = true;
+        }
+    }
+
+    // snowmen that were hit rock once, a little, however long a ball pressed on them
+    for m in y.men.iter_mut() {
+        if m.bump != 0.0 {
+            if m.lean.v.abs() < 1.0 {
+                m.lean.kick(m.bump.signum() * (m.bump.abs() / sc * 0.0015).min(0.9));
+            }
+            m.bump = 0.0;
         }
     }
 
@@ -1479,7 +1527,13 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
         m.cross.step(if m.cross_for > 0.4 { 1.0 } else { 0.0 }, 14.0, 1.0, dt);
         m.oh.step(oh, 16.0, 1.0, dt);
         m.wave.step(if m.wave_for > 0.0 { 1.0 } else { 0.0 }, 9.0, 0.75, dt);
-        m.lean.step(0.0, 7.0, 0.2, dt);
+        m.lean.step(0.0, 7.0, 0.35, dt);
+        // a snowman rocks, it never tips over
+        let lim = 0.3;
+        if m.lean.x.abs() > lim {
+            m.lean.x = m.lean.x.clamp(-lim, lim);
+            m.lean.v *= -0.3;
+        }
         m.pop.step(0.0, 18.0, 0.32, dt);
         m.tilt.step(tilt, 8.0, 0.5, dt);
         m.hat_lift.step(0.0, 15.0, 0.38, dt);
@@ -2014,12 +2068,12 @@ fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &C
     while i < y.hats.len() {
         *lively = true;
         let h = &mut y.hats[i];
-        h.t += dt / 0.9;
+        h.t += dt;
         let Some(m) = y.men.iter_mut().find(|m| m.id == h.onto && m.alive()) else {
             y.hats.remove(i);
             continue;
         };
-        if h.t >= 1.0 {
+        if h.t >= SHOW_END {
             if h.lights {
                 m.parts.extra = 4;
             } else {
@@ -2302,24 +2356,32 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     }
     for h in &y.hats {
         let Some(m) = y.men.iter().find(|m| m.id == h.onto) else { continue };
-        let head = m.head();
-        let to = (head.0, head.1 - m.r[2] * 0.8);
-        let u = h.t.clamp(0.0, 1.0);
-        let e = u * u * (3.0 - 2.0 * u);
-        let x = lerp(h.from.0, to.0, e);
-        let yy = lerp(h.from.1, to.1, e) - (u * PI).sin() * 120.0 * sc;
+        let (x, yy, k, spin, show) = show_path(h, m, c.w, c.h, sc);
         let col = |i: u8| if pal.is_empty() { hex(0xc23a2f) } else { pal[i as usize % pal.len()] };
-        ink.begin(Xf { x, y: yy, ..Xf::ID }, hex(snowman::INK), line, 1.0);
-        ink.rotate((1.0 - u) * 6.0);
+        // a soft halo behind it while it's on show
+        if show > 0.01 {
+            ink.begin(Xf { x, y: yy, ..Xf::ID }, hex(snowman::INK), 0.0, show);
+            ink.glow(0.0, -m.r[2] * k * 0.3, m.r[2] * k * 1.6, hex(0xfff3c4), 0.55);
+            for i in 0..6 {
+                let a = i as f32 / 6.0 * TAU + h.t * 0.9;
+                let d = m.r[2] * k * (1.15 + 0.08 * (h.t * 5.0 + i as f32).sin());
+                let tw = 0.5 + 0.5 * (h.t * 7.0 + i as f32 * 1.7).sin();
+                ink.glow(a.cos() * d, -m.r[2] * k * 0.3 + a.sin() * d, 3.5 * sc * (0.6 + tw), col(i), 0.9 * tw);
+            }
+            ink.flush(gpu);
+        }
+        ink.begin(Xf { x, y: yy, ..Xf::ID }, hex(snowman::INK), line * k.sqrt(), 1.0);
+        ink.rotate(spin);
         if h.lights {
+            let rr = 8.0 * sc * k;
             for i in 0..5 {
-                let a = i as f32 / 5.0 * TAU + u * 8.0;
-                ink.glow(a.cos() * 8.0 * sc, a.sin() * 8.0 * sc, 8.0 * sc, col(i), 1.0);
-                ink.circle(a.cos() * 8.0 * sc, a.sin() * 8.0 * sc, 1.6 * sc, col(i));
+                let a = i as f32 / 5.0 * TAU + h.t * 2.0;
+                ink.glow(a.cos() * rr, a.sin() * rr, rr, col(i), 1.0);
+                ink.circle(a.cos() * rr, a.sin() * rr, 1.6 * sc * k, col(i));
             }
             ink.flush(gpu);
         } else {
-            snowman::draw_hat(ink, gpu, h.kind, m.r[2], col(h.c0), col(h.c1));
+            snowman::draw_hat(ink, gpu, h.kind, m.r[2] * k, col(h.c0), col(h.c1));
         }
     }
     if let Some(s) = &y.sleigh {
