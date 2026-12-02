@@ -1,8 +1,6 @@
 #![windows_subsystem = "windows"]
 
 mod anim;
-mod artwork;
-mod ice;
 mod config;
 mod gfx;
 mod overlay;

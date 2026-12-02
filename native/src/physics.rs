@@ -89,8 +89,6 @@ impl Sim {
         self.pin + self.sag * swag(t)
     }
 
-    pub fn last_cursor(&self) -> Option<(f32,f32)> { self.last_cursor }
-
     pub fn is_awake(&self) -> bool {
         self.awake
     }
