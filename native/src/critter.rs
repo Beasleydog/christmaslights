@@ -97,6 +97,12 @@ pub struct Pose {
     pub blink: bool,
     /// a little vertical hop, local units (negative is up)
     pub hop: f32,
+    /// 0..1 crouched, gathering itself to jump
+    pub crouch: f32,
+    /// 0..1 mid-jump: front legs tucked up, hind legs stretched back
+    pub leap: f32,
+    /// -1 falling .. 1 rising, tips the nose up or down mid-jump
+    pub climb: f32,
     /// seconds, for small idle motions
     pub t: f32,
     /// per-animal variety
@@ -225,8 +231,8 @@ fn body_frame(b: Breed, p: &Pose) -> Xf {
     let pitch_run = p.amp * p.run * 0.07 * (tau + 2.2).sin();
     // sitting tips the front up around the hind hips; a play bow tips it down
     let pivot = if dog { (-7.5, -9.0) } else { (-10.0, -20.0) };
-    let pitch = pitch_run - 0.5 * p.sit + 0.36 * p.bow;
-    let drop = (if dog { 4.0 } else { 6.0 }) * p.sit + 2.0 * p.bow;
+    let pitch = pitch_run - 0.5 * p.sit + 0.36 * p.bow - 0.32 * p.climb * p.leap + 0.08 * p.crouch;
+    let drop = (if dog { 4.0 } else { 6.0 }) * p.sit + 2.0 * p.bow + (if dog { 3.5 } else { 6.5 }) * p.crouch;
     let mut xf = Xf { x: pivot.0, y: pivot.1 + bob + drop + p.hop, ..Xf::ID };
     let (s, c) = pitch.sin_cos();
     xf = xf.then(&Xf { a: c, b: s, c: -s, d: c, x: 0.0, y: 0.0 });
@@ -264,6 +270,12 @@ pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool)
             // flying: legs reach and tuck around a virtual ground under the hips
             let reach = (l.l1 + l.l2) * 0.86;
             target = (rest_x + fx * 1.1, hip.1 + reach - fy * 1.2);
+        }
+        if p.leap > 0.0 {
+            // mid-jump: front legs fold up under the chest, hind legs push out behind
+            let reach = l.l1 + l.l2;
+            let tuck = if l.front { (hip.0 + reach * 0.3, hip.1 + reach * 0.55) } else { (hip.0 - reach * 0.45, hip.1 + reach * 0.8) };
+            target = (lerp(target.0, tuck.0, p.leap), lerp(target.1, tuck.1, p.leap));
         }
         if !l.front && p.sit > 0.0 {
             let sit_t = (hip.0 + 4.5, 0.0);

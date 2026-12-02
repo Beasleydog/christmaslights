@@ -18,6 +18,7 @@ use crate::critter::{self, Breed};
 use crate::gfx::Gpu;
 use crate::ink::{alpha, hex, lerp, mix, pop, shade, smoothstep, Ink, Rgba, Spring, Xf};
 use crate::sleigh;
+use crate::ground::{Event, Feet, Legs};
 use crate::snow::{Pile, Rng};
 use crate::snowman::{self, Parts};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 pub static HOVER_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOVER_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 pub static CLICKED: AtomicBool = AtomicBool::new(false);
+/// The button is down after a press on something in the yard (cleared on release).
+pub static HELD: AtomicBool = AtomicBool::new(false);
 
 /// Is screen point (x, y) over something clickable in window `hwnd`?
 pub fn hit_test(hwnd: isize, x: i32, y: i32) -> bool {
@@ -232,6 +235,8 @@ pub struct Win {
     prev: Option<(f32, f32)>,
     cv: (f32, f32),
     hover: Option<Target>,
+    /// a snowman or an animal picked up with the mouse
+    drag: Option<Drag>,
     click_through: bool,
     /// something is moving: the snow clock should run at full rate
     pub lively: bool,
@@ -254,6 +259,7 @@ impl Win {
             prev: None,
             cv: (0.0, 0.0),
             hover: None,
+            drag: None,
             click_through: true,
             lively: false,
             t: 0.0,
@@ -262,6 +268,17 @@ impl Win {
     pub fn has_sleigh(&self) -> bool {
         self.sleigh.is_some()
     }
+}
+
+/// Something picked up with the mouse. Until the cursor moves a few pixels it is
+/// still just a click.
+#[derive(Clone, Copy)]
+struct Drag {
+    target: Target,
+    /// where it is relative to the cursor
+    off: (f32, f32),
+    from: (f32, f32),
+    moved: bool,
 }
 
 struct Ball {
@@ -273,7 +290,11 @@ struct Ball {
     r: f32,
     rot: f32,
     spin: f32,
-    falling: bool,
+    /// resting on something this frame (snow, the taskbar, a present, another ball)
+    ground: bool,
+    was_ground: bool,
+    /// fastest it hit anything this frame, px/s
+    impact: f32,
     /// smaller balls stacked on this one, bottom up
     stack: Vec<f32>,
     squash: Spring,
@@ -281,6 +302,9 @@ struct Ball {
 }
 
 impl Ball {
+    fn new(id: u32, x: f32, y: f32, r: f32, rot: f32) -> Ball {
+        Ball { id, x, y, vx: 0.0, vy: 0.0, r, rot, spin: 1.0, ground: false, was_ground: false, impact: 0.0, stack: vec![], squash: Spring::default(), idle: 0.0 }
+    }
     fn mass(&self) -> f32 {
         self.r * self.r + self.stack.iter().map(|r| r * r).sum::<f32>()
     }
@@ -300,7 +324,8 @@ impl Ball {
         *self.circles().last().unwrap()
     }
     fn can_take(&self, r: f32) -> bool {
-        self.stack.len() < 2 && r < self.top().2 * 0.97
+        // a clearly smaller ball stacks; one about the same size merges instead
+        self.stack.len() < 2 && r < self.top().2 * MERGE_RATIO
     }
 }
 
@@ -346,6 +371,11 @@ struct Man {
     look_at: (f32, f32),
     cross_for: f32,
     sneeze: f32,
+    /// being carried by the mouse
+    held: bool,
+    /// let go of: falling back to the snow
+    vy: f32,
+    air: bool,
 }
 
 impl Man {
@@ -383,7 +413,13 @@ impl Man {
             look_at: (0.0, 0.0),
             cross_for: 0.0,
             sneeze: -1.0,
+            held: false,
+            vy: 0.0,
+            air: false,
         }
+    }
+    fn rect(&self) -> [f32; 4] {
+        [self.x - self.r[0], self.y - snowman::height(self.r, &self.parts), self.x + self.r[0], self.y]
     }
     fn head(&self) -> (f32, f32) {
         let c = snowman::centres(self.r, &self.parts, self.melt);
@@ -454,8 +490,7 @@ struct Pet {
     seed: u32,
     x: f32,
     y: f32,
-    gy: Spring,
-    placed: bool,
+    feet: Feet,
     vx: f32,
     dir: f32,
     turn: Spring,
@@ -475,11 +510,12 @@ struct Pet {
     next_blink: f32,
     wag: f32,
     wag_amp: Spring,
-    jump: Option<(f32, f32)>,
     happy: f32,
     chase_seen: f32,
     glance: f32,
     glance_at: f32,
+    /// being carried by the mouse
+    held: bool,
 }
 
 impl Pet {
@@ -490,8 +526,7 @@ impl Pet {
             seed,
             x,
             y: 0.0,
-            gy: Spring::default(),
-            placed: false,
+            feet: Feet::default(),
             vx: 0.0,
             dir: if rng.next() < 0.5 { -1.0 } else { 1.0 },
             turn: Spring::new(1.0),
@@ -511,12 +546,19 @@ impl Pet {
             next_blink: 1.0 + rng.next() * 3.0,
             wag: 0.0,
             wag_amp: Spring::new(0.2),
-            jump: None,
             happy: 0.0,
             chase_seen: 0.0,
             glance: 0.0,
             glance_at: 2.0,
+            held: false,
         }
+    }
+    /// What its legs can do, at this monitor's scale.
+    fn legs(&self, sc: f32) -> Legs {
+        let unit = sc * self.size();
+        let tall = self.breed.height() * unit;
+        // gentle drifts are walked over; only a real step (the taskbar's edge) is jumped
+        Legs { half: self.breed.half_len() * unit, step: tall * 0.45, jump: (tall * 2.2).max(70.0 * sc), sink: 1.5 * unit, top_speed: self.breed.run_speed() * unit * 1.3 }
     }
     fn size(&self) -> f32 {
         if self.breed.is_dog() {
@@ -695,20 +737,12 @@ fn new_gift(id: u32, x: f32, y: f32, rarity: u8, seed: u32, w: f32) -> Gift {
 
 // ---- simulation ---------------------------------------------------------------------------------
 
-fn toward(v: f32, target: f32, step: f32) -> f32 {
-    if v < target {
-        (v + step).min(target)
-    } else {
-        (v - step).max(target)
-    }
-}
-
 /// A ball, a present or anything else hitting the snow: dig a crater, bank the rims,
 /// and throw powder and clumps.
 #[allow(clippy::too_many_arguments)]
 fn thump(pile: &mut Pile, puffs: &mut Vec<Puff>, bits: &mut Vec<Bit>, rng: &mut Rng, c: &Ctx, x: f32, half: f32, dig: f32, force: f32) {
     let sc = c.sc;
-    let surf = pile.drift_y(x);
+    let surf = pile.support_y(x - half, x + half);
     let reach = half * 1.4;
     let area = pile.carve(x - reach, x + reach, |cx| {
         let d = (cx - x) / reach;
@@ -716,7 +750,7 @@ fn thump(pile: &mut Pile, puffs: &mut Vec<Puff>, bits: &mut Vec<Bit>, rng: &mut 
     });
     let cap = c.s.pile_depth * sc * 1.4;
     for side in [-1.0f32, 1.0] {
-        pile.yard_heap(x + side * reach * 1.2, area * 0.32, half * 0.8, cap);
+        pile.heap(x + side * reach * 1.2, area * 0.32, half * 0.8, cap);
     }
     let n = (10.0 + 18.0 * force + half / sc * 0.6) as usize;
     for _ in 0..n.min(48) {
@@ -844,112 +878,285 @@ fn spawn_ball(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx)
         }
     }
     let _ = pile;
-    y.balls.push(Ball {
-        id: sh.id(),
-        x,
-        y: -r - 8.0 * sc,
-        vx: 0.0,
-        vy: 120.0 * sc,
-        r,
-        rot: rng.next() * TAU,
-        spin: (rng.next() - 0.5) * 5.0,
-        falling: true,
-        stack: vec![],
-        squash: Spring::default(),
-        idle: 0.0,
-    });
+    let mut b = Ball::new(sh.id(), x, -r - 8.0 * sc, r, rng.next() * TAU);
+    b.vy = 120.0 * sc;
+    b.spin = (rng.next() - 0.5) * 5.0;
+    y.balls.push(b);
 }
 
-/// Where a snowball rests: sunk a little into the snow under it.
-fn ball_rest_y(pile: &Pile, x: f32, r: f32) -> f32 {
-    let surf = pile.drift_y(x);
-    let d = pile.depth_at(x);
-    surf + (d * 0.5).min(r * 0.3) - r
+/// Balls of about the same size merge when pushed together; a clearly smaller one
+/// hops on top of a bigger one instead.
+const MERGE_RATIO: f32 = 0.85;
+/// Physics step for the balls, seconds: small enough that nothing tunnels.
+const SUBSTEP: f32 = 1.0 / 240.0;
+
+/// Where something solid overlaps a circle: normal out of the obstacle toward the
+/// circle's centre, and how deep.
+#[derive(Clone, Copy)]
+struct Hit {
+    nx: f32,
+    ny: f32,
+    depth: f32,
+}
+
+fn hit_circle(x: f32, y: f32, r: f32, ox: f32, oy: f32, or: f32) -> Option<Hit> {
+    let (dx, dy) = (x - ox, y - oy);
+    let d2 = dx * dx + dy * dy;
+    let rr = r + or;
+    if d2 >= rr * rr {
+        return None;
+    }
+    let d = d2.sqrt();
+    if d < 1e-4 {
+        return Some(Hit { nx: 0.0, ny: -1.0, depth: rr });
+    }
+    Some(Hit { nx: dx / d, ny: dy / d, depth: rr - d })
+}
+
+/// A circle against an axis-aligned box (x0, y0)-(x1, y1).
+fn hit_box(x: f32, y: f32, r: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<Hit> {
+    let (px, py) = (x.clamp(x0, x1), y.clamp(y0, y1));
+    if px == x && py == y {
+        // centre inside: out through the nearest side
+        let opts = [(x - x0, -1.0, 0.0), (x1 - x, 1.0, 0.0), (y - y0, 0.0, -1.0), (y1 - y, 0.0, 1.0)];
+        let (d, nx, ny) = opts.iter().cloned().fold((f32::MAX, 0.0, -1.0), |a, o| if o.0 < a.0 { o } else { a });
+        return Some(Hit { nx, ny, depth: d + r });
+    }
+    let (dx, dy) = (x - px, y - py);
+    let d2 = dx * dx + dy * dy;
+    if d2 >= r * r {
+        return None;
+    }
+    let d = d2.sqrt().max(1e-4);
+    Some(Hit { nx: dx / d, ny: dy / d, depth: r - d })
+}
+
+/// Push a ball out of something solid and take away the speed going into it.
+///
+/// The ground (snow, taskbar, presents, snowmen) is solid and doesn't move. Hitting
+/// something mostly from above, the ball stops (with a small bounce if it came in
+/// fast); against a wall, the push into it turns into lift instead, so a ball shoved
+/// against a step rides up its face and keeps its sideways speed over the top.
+/// Returns how fast it was going into the surface.
+fn collide_solid(b: &mut Ball, h: Hit, sc: f32, dt: f32) -> f32 {
+    b.x += h.nx * h.depth;
+    b.y += h.ny * h.depth;
+    if h.ny < -0.5 {
+        b.ground = true;
+    }
+    let vn = b.vx * h.nx + b.vy * h.ny;
+    if vn >= 0.0 {
+        return 0.0;
+    }
+    if h.ny > -0.5 && h.ny < 0.5 {
+        // a wall: lift, while the sideways push bleeds away against it
+        let lift = -vn * 0.9;
+        if b.vy > -lift {
+            b.vy = -lift;
+        }
+        let keep = (-5.0 * dt).exp();
+        b.vx -= h.nx * vn * (1.0 - keep);
+    } else {
+        let e = if -vn > 160.0 * sc { 0.18 } else { 0.0 };
+        b.vx -= h.nx * vn * (1.0 + e);
+        b.vy -= h.ny * vn * (1.0 + e);
+    }
+    -vn
+}
+
+#[derive(Clone, Copy)]
+enum Meet {
+    /// two about the same size pressed together: one bigger ball
+    Merge(u32, u32),
+    /// `small` came down onto `big`'s top: it settles there
+    Land(u32, u32),
+    /// `small` shoved hard into `big`'s side: it hops up on top
+    Hop(u32, u32),
+}
+
+impl Meet {
+    fn involves(&self, id: u32) -> bool {
+        let (Meet::Merge(p, q) | Meet::Land(p, q) | Meet::Hop(p, q)) = *self;
+        p == id || q == id
+    }
 }
 
 fn step_balls(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
     let (dt, sc) = (c.dt, c.sc);
-    let g = 1300.0 * sc;
-    let max_r = 26.0 * sc;
+    let g = crate::ground::GRAVITY * sc;
+    let max_r = 30.0 * sc;
+    let vmax = 1600.0 * sc;
 
-    // falling
-    let mut landed_on: Vec<(usize, usize)> = Vec::new();
-    for i in 0..y.balls.len() {
-        if !y.balls[i].falling {
-            continue;
+    // the cursor sweeps from where it was to where it is over the frame
+    let cur = y.cur.map(|cp| (y.prev.unwrap_or(cp), cp));
+    let cv = y.cv;
+    let cr = 6.0 * sc;
+    let sweep = cur.map_or(0.0, |(a, b)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt());
+    let n_sub = ((dt / SUBSTEP).ceil() as usize).max((sweep / (6.0 * sc)).ceil() as usize).clamp(1, 24);
+    let h = dt / n_sub as f32;
+
+    for b in y.balls.iter_mut() {
+        b.impact = 0.0;
+        b.was_ground = b.ground;
+    }
+    let mut meets: Vec<Meet> = Vec::new();
+    for sub in 0..n_sub {
+        for b in y.balls.iter_mut() {
+            b.vy = (b.vy + g * h).min(vmax);
+            b.vx = b.vx.clamp(-vmax, vmax);
+            b.x += b.vx * h;
+            b.y += b.vy * h;
+            b.ground = false;
         }
-        *lively = true;
-        let b = &mut y.balls[i];
-        b.vy = (b.vy + g * dt).min(1300.0 * sc);
-        b.x += c.wind * 0.12 * dt;
-        b.y += b.vy * dt;
-        b.rot += b.spin * dt;
-        // dropping straight onto another ball: a smaller one sits on top, a bigger one rolls off
-        let (bx, by, br) = (b.x, b.y, b.r);
-        let mut hit = None;
-        for (j, o) in y.balls.iter().enumerate() {
-            if j == i || o.falling {
-                continue;
-            }
-            let (tx, ty, tr) = o.top();
-            let (dx, dy) = (bx - tx, by - ty);
-            if dx * dx + dy * dy < (br + tr) * (br + tr) * 0.9 {
-                hit = Some((j, tx, tr));
-                break;
+
+        // the cursor pushes (sideways and down: it never scoops a ball up into the air)
+        if let Some((p0, p1)) = cur {
+            let t = (sub + 1) as f32 / n_sub as f32;
+            let (qx, qy) = (p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
+            for b in y.balls.iter_mut() {
+                for (bx, by, br) in b.circles() {
+                    let Some(mut hc) = hit_circle(bx, by, br, qx, qy, cr) else { continue };
+                    if hc.ny < 0.0 {
+                        let l = hc.nx.abs();
+                        if l < 0.15 {
+                            break;
+                        }
+                        hc.ny = 0.0;
+                        hc.nx = hc.nx.signum();
+                        hc.depth *= l;
+                    }
+                    b.x += hc.nx * hc.depth;
+                    b.y += hc.ny * hc.depth;
+                    let rel = (b.vx - cv.0) * hc.nx + (b.vy - cv.1) * hc.ny;
+                    if rel < 0.0 {
+                        b.vx -= rel * hc.nx;
+                        b.vy -= rel * hc.ny;
+                    }
+                    b.idle = 0.0;
+                    *lively = true;
+                    break;
+                }
             }
         }
-        if let Some((j, tx, tr)) = hit {
-            if y.balls[j].can_take(br) {
-                landed_on.push((i, j));
-            } else {
-                let b = &mut y.balls[i];
-                let side = if b.x >= tx { 1.0 } else { -1.0 };
-                b.x = tx + side * (tr + b.r) * 0.95;
-                b.vx = side * 60.0 * sc;
+
+        for _ in 0..2 {
+            // the ground, presents and snowmen
+            for b in y.balls.iter_mut() {
+                if let Some((nx, ny, depth)) = pile.circle_contact(b.x, b.y, b.r, 0.5) {
+                    let v = collide_solid(b, Hit { nx, ny, depth }, sc, h);
+                    b.impact = b.impact.max(v);
+                }
+                for gf in y.gifts.iter().filter(|g| g.state != GState::Fall) {
+                    let (bot, half) = (gf.bottom(), gf.w * 0.5);
+                    if let Some(hb) = hit_box(b.x, b.y, b.r, gf.x - half, bot - gf.h(), gf.x + half, bot) {
+                        let v = collide_solid(b, hb, sc, h);
+                        b.impact = b.impact.max(v * 0.5);
+                    }
+                }
+                for m in y.men.iter_mut().filter(|m| m.alive()) {
+                    let cs = snowman::centres(m.r, &m.parts, m.melt);
+                    for (k, (ox, oy)) in cs.iter().enumerate() {
+                        let (mx, my, mr) = (m.x + ox, m.y + oy, m.r[k] * 0.95);
+                        // any ball of the stack against any ball of the snowman
+                        for (bx, by, br) in b.circles() {
+                            if let Some(hm) = hit_circle(bx, by, br, mx, my, mr) {
+                                let vn = -(b.vx * hm.nx + b.vy * hm.ny);
+                                if vn > 30.0 * sc {
+                                    m.lean.kick(-hm.nx * (vn / sc * 0.004).min(2.0));
+                                }
+                                let v = collide_solid(b, hm, sc, h);
+                                b.impact = b.impact.max(v * 0.5);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            continue;
+
+            // balls against each other
+            let n = y.balls.len();
+            for i in 0..n {
+                for j in i + 1..n {
+                    let (l, r) = y.balls.split_at_mut(j);
+                    let (a, b) = (&mut l[i], &mut r[0]);
+                    let (ca, cb) = (a.circles(), b.circles());
+                    let mut hit: Option<(Hit, usize, usize)> = None;
+                    for (ia, &(ax, ay, ar)) in ca.iter().enumerate() {
+                        for (ib, &(bx, by, br)) in cb.iter().enumerate() {
+                            if let Some(hb) = hit_circle(bx, by, br, ax, ay, ar) {
+                                if hit.map_or(true, |(h0, _, _)| hb.depth > h0.depth) {
+                                    hit = Some((hb, ia, ib));
+                                }
+                            }
+                        }
+                    }
+                    // the normal points from a toward b
+                    let Some((hb, ia, ib)) = hit else { continue };
+                    let vn = (b.vx - a.vx) * hb.nx + (b.vy - a.vy) * hb.ny;
+                    let (ra, rb) = (ca[ia].2, cb[ib].2);
+                    if !meets.iter().any(|m| m.involves(a.id) || m.involves(b.id)) {
+                        let single = a.stack.is_empty() && b.stack.is_empty();
+                        if single && ra.min(rb) >= ra.max(rb) * MERGE_RATIO && -vn > 15.0 * sc && ra.max(rb) < max_r * 0.97 {
+                            meets.push(Meet::Merge(a.id, b.id));
+                            continue;
+                        }
+                        // a lone ball coming down onto the top of another's stack settles there
+                        if b.stack.is_empty() && ia + 1 == ca.len() && hb.ny < -0.6 && a.can_take(rb) {
+                            meets.push(Meet::Land(b.id, a.id));
+                            continue;
+                        }
+                        if a.stack.is_empty() && ib + 1 == cb.len() && hb.ny > 0.6 && b.can_take(ra) {
+                            meets.push(Meet::Land(a.id, b.id));
+                            continue;
+                        }
+                        // shoved hard into the side of a bigger one: it hops up on top
+                        if -vn > 70.0 * sc && hb.ny.abs() < 0.6 {
+                            if a.stack.is_empty() && b.can_take(ra) {
+                                meets.push(Meet::Hop(a.id, b.id));
+                                continue;
+                            }
+                            if b.stack.is_empty() && a.can_take(rb) {
+                                meets.push(Meet::Hop(b.id, a.id));
+                                continue;
+                            }
+                        }
+                    }
+                    let (ma, mb) = (a.mass(), b.mass());
+                    let (wa, wb) = (mb / (ma + mb), ma / (ma + mb));
+                    a.x -= hb.nx * hb.depth * wa;
+                    a.y -= hb.ny * hb.depth * wa;
+                    b.x += hb.nx * hb.depth * wb;
+                    b.y += hb.ny * hb.depth * wb;
+                    if vn < 0.0 {
+                        let e = if -vn > 60.0 * sc { 0.25 } else { 0.0 };
+                        let jimp = -(1.0 + e) * vn / (1.0 / ma + 1.0 / mb);
+                        a.vx -= jimp / ma * hb.nx;
+                        a.vy -= jimp / ma * hb.ny;
+                        b.vx += jimp / mb * hb.nx;
+                        b.vy += jimp / mb * hb.ny;
+                        a.idle = 0.0;
+                        b.idle = 0.0;
+                    }
+                    // resting on another ball counts as standing on something
+                    if hb.ny > 0.5 {
+                        a.ground = true;
+                    } else if hb.ny < -0.5 {
+                        b.ground = true;
+                    }
+                }
+            }
         }
-        let b = &mut y.balls[i];
-        let rest = ball_rest_y(pile, b.x, b.r);
-        if b.y >= rest {
-            let force = (b.vy / (1100.0 * sc)).clamp(0.3, 1.2);
-            let (x, r) = (b.x, b.r);
-            b.y = ball_rest_y(pile, x, r);
-            b.falling = false;
-            b.vy = 0.0;
-            b.squash.v = -6.0 * force;
-            thump(pile, puffs, &mut y.bits, rng, c, x, r, r * 0.45 * force, force);
-            let b = &mut y.balls[i];
-            b.y = ball_rest_y(pile, b.x, b.r);
+        if !meets.is_empty() {
+            for m in std::mem::take(&mut meets) {
+                meet(sh, y, m, puffs, rng, sc, max_r);
+            }
+            *lively = true;
         }
     }
-    for (i, j) in landed_on.into_iter().rev() {
-        let r = y.balls[i].r;
-        let id = y.balls[j].id;
-        let (x, yy) = (y.balls[i].x, y.balls[i].y);
-        y.hops.push(Hop { r, from: (x, yy), rot: y.balls[i].rot, t: 0.75, onto: id });
-        y.balls.remove(i);
-    }
 
-    // rolling on the ground
+    // once a frame: rolling, packing snow on, landing, settling
     let w = c.w;
-    for b in y.balls.iter_mut().filter(|b| !b.falling) {
-        b.idle += dt;
-        let d = pile.depth_at(b.x);
-        let slope = ((pile.drift_y(b.x + b.r * 0.6) - pile.drift_y(b.x - b.r * 0.6)) / (b.r * 1.2)).clamp(-0.7, 0.7);
-        b.vx += g * 0.45 * slope * dt;
-        // deeper snow drags more
-        let res = (160.0 + 620.0 * (d / b.r).min(1.2)) * sc;
-        if b.vx.abs() <= res * dt && slope.abs() < 0.06 {
-            b.vx = 0.0;
-        } else {
-            b.vx -= b.vx.signum() * res * dt;
-        }
-        b.vx *= (-0.6 * dt).exp();
-        b.vx = b.vx.clamp(-1600.0 * sc, 1600.0 * sc);
-        let dx = b.vx * dt;
-        b.x += dx;
-        b.rot += dx / b.r;
+    for b in y.balls.iter_mut() {
         if b.x < b.r {
             b.x = b.r;
             b.vx = b.vx.abs() * 0.3;
@@ -957,165 +1164,49 @@ fn step_balls(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
             b.x = w - b.r;
             b.vx = -b.vx.abs() * 0.3;
         }
-        // rolling through snow packs it on, leaving a groove behind
-        if dx.abs() > 0.05 && d > 0.3 && b.r < max_r {
-            let half = b.r * 0.55;
-            let x0 = b.x;
-            let k = dx.abs() * 0.22;
-            let area = pile.carve(x0 - half, x0 + half, |cx| {
-                let u = (cx - x0) / half;
-                k * (1.0 - u * u).max(0.0)
-            });
-            b.r = (b.r * b.r + area * 0.4 / PI).sqrt().min(max_r);
-        }
-        let rest = ball_rest_y(pile, b.x, b.r);
-        b.y += (rest - b.y) * (1.0 - (-dt * 20.0).exp());
         b.squash.step(0.0, 18.0, 0.3, dt);
-        if b.vx.abs() > 1.0 || b.squash.x.abs() > 0.003 || b.squash.v.abs() > 0.01 {
-            *lively = true;
+        if b.ground {
+            // rolling resistance, more in deep snow; a ball on the flat comes to rest
+            let d = pile.depth_at(b.x);
+            let res = (160.0 + 620.0 * (d / b.r).min(1.2)) * sc;
+            b.vx = if b.vx.abs() <= res * dt { 0.0 } else { b.vx - b.vx.signum() * res * dt };
+            b.vx *= (-0.6 * dt).exp();
+            let dx = b.vx * dt;
+            b.rot += dx / b.r;
+            b.spin = b.vx / b.r;
+            // rolling through snow packs it on, leaving a groove behind
+            if dx.abs() > 0.05 && d > 0.3 && b.r < max_r {
+                let half = b.r * 0.55;
+                let x0 = b.x;
+                let k = dx.abs() * 0.22;
+                let area = pile.carve(x0 - half, x0 + half, |cx| {
+                    let u = (cx - x0) / half;
+                    k * (1.0 - u * u).max(0.0)
+                });
+                b.r = (b.r * b.r + area * 0.4 / PI).sqrt().min(max_r);
+            }
+        } else {
+            b.rot += b.spin * dt;
         }
-        // an untouched ball slowly melts back into the drift
+        b.idle += dt;
         if b.idle > 600.0 && b.stack.is_empty() {
+            // an untouched ball slowly melts back into the drift
             b.r -= 0.12 * sc * dt;
         }
-    }
-    y.balls.retain(|b| b.r > 4.0 * sc);
-
-    // pushed by the cursor
-    if let Some(cp) = y.cur {
-        let p0 = y.prev.unwrap_or(cp);
-        let cr = 6.0 * sc;
-        let cv = y.cv;
-        for b in y.balls.iter_mut().filter(|b| !b.falling) {
-            for (bx, by, br) in b.circles() {
-                // closest point on the cursor's path this frame (fast swipes can't skip through)
-                let (sx, sy) = (cp.0 - p0.0, cp.1 - p0.1);
-                let l2 = sx * sx + sy * sy;
-                let u = if l2 > 0.0 { (((bx - p0.0) * sx + (by - p0.1) * sy) / l2).clamp(0.0, 1.0) } else { 1.0 };
-                let (qx, qy) = (p0.0 + sx * u, p0.1 + sy * u);
-                let (dx, dy) = (bx - qx, by - qy);
-                let d = (dx * dx + dy * dy).sqrt();
-                if d >= br + cr {
-                    continue;
-                }
-                let swept = u < 1.0 && ((cp.0 - bx) * sx + (cp.1 - by) * sy) > 0.0;
-                let (nx, ny) = if swept || d < 0.5 {
-                    let m = (cv.0 * cv.0 + cv.1 * cv.1).sqrt().max(1e-3);
-                    (cv.0 / m, cv.1 / m)
-                } else {
-                    (dx / d, dy / d)
-                };
-                // only sideways pushes move a ball along the ground
-                if nx.abs() < 0.15 {
-                    break;
-                }
-                let vn = (b.vx - cv.0) * nx + (0.0 - cv.1) * ny;
-                if vn < 0.0 {
-                    b.vx -= vn * 1.12 * nx;
-                }
-                // keep it just ahead of the cursor
-                let (ex, ey) = (bx - cp.0, by - cp.1);
-                let de = (ex * ex + ey * ey).sqrt();
-                if swept {
-                    b.x = cp.0 + nx.signum() * (br + cr) * nx.abs().max(0.6);
-                } else if de < br + cr {
-                    b.x += nx.signum() * (br + cr - de) * nx.abs();
-                }
-                b.vx = b.vx.clamp(-1600.0 * sc, 1600.0 * sc);
-                b.idle = 0.0;
-                *lively = true;
-                break;
-            }
+        if !b.ground || b.vx.abs() > 1.0 || b.vy.abs() > 1.0 || b.squash.x.abs() > 0.003 || b.squash.v.abs() > 0.01 {
+            *lively = true;
         }
     }
-
-    // balls against snowmen and presents
-    for b in y.balls.iter_mut().filter(|b| !b.falling) {
-        for m in y.men.iter_mut().filter(|m| m.alive()) {
-            let reach = b.r + m.r[0] * 0.92;
-            let dx = b.x - m.x;
-            if dx.abs() < reach {
-                let n = if dx >= 0.0 { 1.0 } else { -1.0 };
-                let vin = -b.vx * n;
-                if vin > 0.0 {
-                    m.lean.kick(-n * (vin / sc * 0.004).min(2.0));
-                    b.vx = n * vin * 0.3;
-                }
-                b.x = m.x + n * reach;
-            }
-        }
-        for gft in y.gifts.iter().filter(|g| g.state != GState::Fall) {
-            let reach = b.r * 0.85 + gft.w * 0.5;
-            let dx = b.x - gft.x;
-            if dx.abs() < reach {
-                let n = if dx >= 0.0 { 1.0 } else { -1.0 };
-                if -b.vx * n > 0.0 {
-                    b.vx = -b.vx * 0.3;
-                }
-                b.x = gft.x + n * reach;
-            }
-        }
+    // hitting the snow hard: a crater, banked rims and a burst of powder
+    let landings: Vec<(f32, f32, f32)> = y.balls.iter().filter(|b| !b.was_ground && b.impact > 220.0 * sc).map(|b| (b.x, b.r, b.impact)).collect();
+    for (x, r, v) in landings {
+        let force = (v / (1100.0 * sc)).clamp(0.3, 1.2);
+        thump(pile, puffs, &mut y.bits, rng, c, x, r, r * 0.45 * force, force);
     }
-
-    // balls against each other: bounce, or hop on top when pushed in hard
-    let mut hop: Option<(usize, usize)> = None;
-    let n = y.balls.len();
-    for i in 0..n {
-        for j in i + 1..n {
-            if y.balls[i].falling || y.balls[j].falling {
-                continue;
-            }
-            let (a, b) = {
-                let (l, r) = y.balls.split_at_mut(j);
-                (&mut l[i], &mut r[0])
-            };
-            let dy = a.y - b.y;
-            let rr = a.r + b.r;
-            let s2 = rr * rr - dy * dy;
-            if s2 <= 0.0 {
-                continue;
-            }
-            let sep = s2.sqrt();
-            let dx = b.x - a.x;
-            if dx.abs() >= sep {
-                continue;
-            }
-            let nrm = if dx >= 0.0 { 1.0 } else { -1.0 };
-            let vrel = (a.vx - b.vx) * nrm;
-            let (ma, mb) = (a.mass(), b.mass());
-            if vrel > 0.0 {
-                if vrel > 70.0 * sc && hop.is_none() {
-                    if a.stack.is_empty() && b.can_take(a.r) {
-                        hop = Some((i, j));
-                    } else if b.stack.is_empty() && a.can_take(b.r) {
-                        hop = Some((j, i));
-                    }
-                }
-                if hop.map_or(true, |(p, q)| !((p == i && q == j) || (p == j && q == i))) {
-                    let e = 0.25;
-                    let jimp = (1.0 + e) * vrel / (1.0 / ma + 1.0 / mb);
-                    a.vx -= jimp / ma * nrm;
-                    b.vx += jimp / mb * nrm;
-                    a.idle = 0.0;
-                    b.idle = 0.0;
-                }
-            }
-            if hop.map_or(true, |(p, q)| !((p == i && q == j) || (p == j && q == i))) {
-                let pen = sep - dx.abs();
-                a.x -= nrm * pen * mb / (ma + mb);
-                b.x += nrm * pen * ma / (ma + mb);
-            }
-        }
+    for b in y.balls.iter_mut().filter(|b| !b.was_ground && b.impact > 120.0 * sc) {
+        b.squash.v = -6.0 * (b.impact / (1100.0 * sc)).clamp(0.3, 1.2);
     }
-    if let Some((s, onto)) = hop {
-        let id = y.balls[onto].id;
-        // the big one carries on with a little of the small one's push
-        let (sv, sm) = (y.balls[s].vx, y.balls[s].mass());
-        let om = y.balls[onto].mass();
-        y.balls[onto].vx = (y.balls[onto].vx * om + sv * sm * 0.5) / (om + sm);
-        let b = y.balls.remove(s);
-        y.hops.push(Hop { r: b.r, from: (b.x, b.y), rot: b.rot, t: 0.0, onto: id });
-    }
+    y.balls.retain(|b| b.r > 4.0 * sc && b.y < c.h + 200.0 * sc);
 
     // hops onto stacks
     let mut i = 0;
@@ -1127,7 +1218,8 @@ fn step_balls(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
         let Some(ti) = y.balls.iter().position(|b| b.id == hp.onto) else {
             // what it was hopping onto is gone: just drop
             let hp = y.hops.remove(i);
-            y.balls.push(Ball { id: sh.id(), x: hp.from.0, y: hp.from.1, vx: 0.0, vy: 0.0, r: hp.r, rot: hp.rot, spin: 1.0, falling: true, stack: vec![], squash: Spring::default(), idle: 0.0 });
+            let id = sh.id();
+            y.balls.push(Ball::new(id, hp.from.0, hp.from.1, hp.r, hp.rot));
             continue;
         };
         if hp.t < 1.0 {
@@ -1135,32 +1227,85 @@ fn step_balls(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
             continue;
         }
         let hp = y.hops.remove(i);
-        let b = &mut y.balls[ti];
-        if !b.can_take(hp.r) {
-            let x = b.x + b.r + hp.r;
-            y.balls.push(Ball { id: sh.id(), x, y: hp.from.1, vx: 80.0 * sc, vy: 0.0, r: hp.r, rot: hp.rot, spin: 1.0, falling: true, stack: vec![], squash: Spring::default(), idle: 0.0 });
+        if !y.balls[ti].can_take(hp.r) {
+            let b = &y.balls[ti];
+            let (x, yy) = (b.x + b.r + hp.r, hp.from.1);
+            let id = sh.id();
+            let mut nb = Ball::new(id, x, yy, hp.r, hp.rot);
+            nb.vx = 80.0 * sc;
+            y.balls.push(nb);
             continue;
         }
-        b.stack.push(hp.r);
-        b.squash.v = -3.5;
-        let (tx, ty, tr) = b.top();
-        for _ in 0..8 {
-            puffs.push(Puff { x: tx + (rng.next() - 0.5) * tr * 1.6, y: ty + tr * 0.7, vx: (rng.next() - 0.5) * 160.0 * sc, vy: -(60.0 + 120.0 * rng.next()) * sc, r: (0.8 + 1.2 * rng.next()) * sc });
+        stack_onto(sh, y, ti, hp.r, puffs, rng, sc);
+    }
+}
+
+/// Two balls meet in one of the ways that changes them.
+fn meet(sh: &mut Shared, y: &mut Win, m: Meet, puffs: &mut Vec<Puff>, rng: &mut Rng, sc: f32, max_r: f32) {
+    let find = |y: &Win, id: u32| y.balls.iter().position(|b| b.id == id);
+    match m {
+        Meet::Merge(p, q) => {
+            let (Some(i), Some(j)) = (find(y, p), find(y, q)) else { return };
+            let (keep, gone) = if y.balls[i].r >= y.balls[j].r { (i, j) } else { (j, i) };
+            let o = y.balls.remove(gone);
+            let keep = if gone < keep { keep - 1 } else { keep };
+            let b = &mut y.balls[keep];
+            let (ma, mb) = (b.r * b.r, o.r * o.r);
+            b.x = (b.x * ma + o.x * mb) / (ma + mb);
+            b.y = (b.y * ma + o.y * mb) / (ma + mb);
+            b.vx = (b.vx * ma + o.vx * mb) / (ma + mb);
+            b.vy = (b.vy * ma + o.vy * mb) / (ma + mb);
+            let nr = (ma + mb).sqrt().min(max_r);
+            // it grows up from where it sits
+            b.y -= nr - b.r;
+            b.r = nr;
+            b.squash.v = -5.0;
+            b.idle = 0.0;
+            let (x, yy, r) = (b.x, b.y, b.r);
+            for _ in 0..14 {
+                let a = rng.next() * PI * 2.0;
+                puffs.push(Puff { x: x + a.cos() * r * 0.8, y: yy + a.sin() * r * 0.8, vx: a.cos() * (80.0 + 160.0 * rng.next()) * sc, vy: (a.sin() * 120.0 - 90.0 * rng.next()) * sc, r: (0.8 + 1.4 * rng.next()) * sc });
+            }
         }
-        if b.stack.len() == 2 {
-            // three high: it comes alive
-            let b = y.balls.remove(ti);
-            let mut r = [b.r, b.stack[0], b.stack[1]];
-            r.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-            let id = sh.id();
-            let seed = (rng.next() * 4e9) as u32;
-            let mut man = Man::new(id, b.x, r, Parts::random(seed), rng);
-            man.y = b.y + b.r;
-            man.placed = true;
-            let head = man.head();
-            sparkle(&mut y.bits, rng, head.0, head.1, 14, r[2] * 1.5, &sh.palette, sc);
-            add_man(sh, y, man);
+        Meet::Land(small, big) => {
+            let Some(si) = find(y, small) else { return };
+            let r = y.balls.remove(si).r;
+            let Some(ti) = find(y, big) else { return };
+            stack_onto(sh, y, ti, r, puffs, rng, sc);
         }
+        Meet::Hop(small, big) => {
+            let (Some(si), Some(bi)) = (find(y, small), find(y, big)) else { return };
+            // the big one carries on with a little of the small one's push
+            let (sv, sm) = (y.balls[si].vx, y.balls[si].mass());
+            let om = y.balls[bi].mass();
+            y.balls[bi].vx = (y.balls[bi].vx * om + sv * sm * 0.5) / (om + sm);
+            let b = y.balls.remove(si);
+            y.hops.push(Hop { r: b.r, from: (b.x, b.y), rot: b.rot, t: 0.0, onto: big });
+        }
+    }
+}
+
+/// Put a ball of radius `r` on top of ball `ti`'s stack; three high comes alive.
+fn stack_onto(sh: &mut Shared, y: &mut Win, ti: usize, r: f32, puffs: &mut Vec<Puff>, rng: &mut Rng, sc: f32) {
+    let b = &mut y.balls[ti];
+    b.stack.push(r);
+    b.squash.v = -3.5;
+    let (tx, ty, tr) = b.top();
+    for _ in 0..8 {
+        puffs.push(Puff { x: tx + (rng.next() - 0.5) * tr * 1.6, y: ty + tr * 0.7, vx: (rng.next() - 0.5) * 160.0 * sc, vy: -(60.0 + 120.0 * rng.next()) * sc, r: (0.8 + 1.2 * rng.next()) * sc });
+    }
+    if b.stack.len() == 2 {
+        let b = y.balls.remove(ti);
+        let mut r = [b.r, b.stack[0], b.stack[1]];
+        r.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let id = sh.id();
+        let seed = (rng.next() * 4e9) as u32;
+        let mut man = Man::new(id, b.x, r, Parts::random(seed), rng);
+        man.y = b.y + b.r;
+        man.placed = true;
+        let head = man.head();
+        sparkle(&mut y.bits, rng, head.0, head.1, 14, r[2] * 1.5, &sh.palette, sc);
+        add_man(sh, y, man);
     }
 }
 
@@ -1184,16 +1329,35 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
     let speed = (cv.0 * cv.0 + cv.1 * cv.1).sqrt();
     let ev_scale = if sh.fast { 0.2 } else { 1.0 };
     let mut started_wave: Vec<f32> = Vec::new();
+    let mut thumps: Vec<(f32, f32, f32)> = Vec::new();
     for m in y.men.iter_mut() {
         m.age += dt;
-        let surf = pile.drift_y(m.x);
+        let surf = pile.support_y(m.x - m.r[0] * 0.5, m.x + m.r[0] * 0.5);
         let d = pile.depth_at(m.x);
         let base = surf + (d * 0.5).min(m.r[0] * 0.28);
         if !m.placed {
             m.y = base;
             m.placed = true;
         }
-        m.y += (base - m.y) * (1.0 - (-dt * 6.0).exp());
+        if m.held {
+            *lively = true;
+        } else if m.air {
+            // let go of: it drops and lands with a thud
+            *lively = true;
+            m.vy = (m.vy + crate::ground::GRAVITY * sc * dt).min(1400.0 * sc);
+            m.y += m.vy * dt;
+            if m.y >= base {
+                let force = (m.vy / (900.0 * sc)).clamp(0.2, 1.2);
+                m.y = base;
+                m.air = false;
+                m.pop.kick(m.vy * 0.25);
+                m.hat_lift.kick(-m.vy * 0.3);
+                thumps.push((m.x, m.r[0], force));
+                m.vy = 0.0;
+            }
+        } else {
+            m.y += (base - m.y) * (1.0 - (-dt * 6.0).exp());
+        }
         if m.born < 1.0 {
             m.born = (m.born + dt / 1.7).min(1.0);
             *lively = true;
@@ -1331,8 +1495,11 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
             m.melt = (m.melt + dt / 8.0).min(1.0);
             // the snow goes back into the drift
             let vol = (m.r[0] * m.r[0] + m.r[1] * m.r[1] + m.r[2] * m.r[2]) * 1.6;
-            pile.yard_heap(m.x, vol * (m.melt - before), m.r[0] * 1.4, c.s.pile_depth * sc * 1.2);
+            pile.heap(m.x, vol * (m.melt - before), m.r[0] * 1.4, c.s.pile_depth * sc * 1.2);
         }
+    }
+    for (x, r, force) in thumps {
+        thump(pile, puffs, &mut y.bits, rng, c, x, r * 0.8, r * 0.2 * force, force);
     }
     for x in started_wave {
         for m in y.men.iter_mut() {
@@ -1363,7 +1530,7 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                 g.rot += g.vrot * dt;
                 g.vrot += (-(g.rot - g.settle) * 6.0 - g.vrot * 1.5) * dt;
                 g.x = g.x.clamp(g.w, c.w - g.w);
-                let surf = pile.drift_y(g.x);
+                let surf = pile.support_y(g.x - g.w * 0.45, g.x + g.w * 0.45);
                 if g.y >= surf {
                     // plunge into the powder: no bounce, the snow just swallows the bottom
                     let d = pile.depth_at(g.x);
@@ -1377,14 +1544,14 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                     let (x, half) = (g.x, g.w * 0.5);
                     // the box pushes snow out to both sides
                     let cap = c.s.pile_depth * sc * 1.4;
-                    pile.yard_heap(x - half - 5.0 * sc, sink * g.w * 0.28, 7.0 * sc, cap);
-                    pile.yard_heap(x + half + 5.0 * sc, sink * g.w * 0.28, 7.0 * sc, cap);
+                    pile.heap(x - half - 5.0 * sc, sink * g.w * 0.28, 7.0 * sc, cap);
+                    pile.heap(x + half + 5.0 * sc, sink * g.w * 0.28, 7.0 * sc, cap);
                     thump(pile, puffs, &mut y.bits, rng, c, x, half * 0.8, 0.0, force);
                     sh.save_due = true;
                 }
             }
             GState::Land | GState::Open => {
-                let surf = pile.drift_y(g.x);
+                let surf = pile.support_y(g.x - g.w * 0.45, g.x + g.w * 0.45);
                 // buried deeper than any snow here could explain: the floor moved up under
                 // it (a taskbar appeared, the screen changed), so it sits on the new floor
                 let buried = g.y0 - surf;
@@ -1511,12 +1678,10 @@ fn give_reward(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx, x: f32, top
             let id = sh.id();
             let mut p = Pet::new(id, breed, seed, x, rng);
             p.y = top;
-            p.placed = true;
-            p.gy = Spring::new(top);
             let side = if x < c.w * 0.5 { 1.0 } else { -1.0 };
             p.dir = side;
             p.turn = Spring::new(side);
-            p.jump = Some((side * 110.0 * sc, -420.0 * sc));
+            p.feet.launch(&mut p.vx, side * 110.0 * sc, -420.0 * sc);
             p.happy = 1.0;
             y.pets.push(p);
             sh.saved.critters.push(SavedPet { breed: breed.to_u8(), seed });
@@ -1532,38 +1697,13 @@ fn step_pets(y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, lively: &mut bool
     let cspeed = (cv.0 * cv.0 + cv.1 * cv.1).sqrt();
     for p in y.pets.iter_mut() {
         let unit = sc * p.size();
-        let hl = p.breed.half_len() * unit;
-        // feet sink a touch into the powder; sampled along the body so bumps don't jitter
-        let ground = (pile.drift_y(p.x - hl) + 2.0 * pile.drift_y(p.x) + pile.drift_y(p.x + hl)) * 0.25 + 1.5 * unit;
-        if !p.placed {
-            p.y = ground;
-            p.gy = Spring::new(ground);
-            p.placed = true;
-        }
-        if let Some((jvx, jvy)) = p.jump.as_mut() {
-            *lively = true;
-            *jvy += 1300.0 * sc * dt;
-            p.x = (p.x + *jvx * dt).clamp(30.0 * sc, c.w - 30.0 * sc);
-            p.y += *jvy * dt;
-            if *jvy > 0.0 && p.y >= ground {
-                p.jump = None;
-                p.y = ground;
-                p.gy = Spring::new(ground);
-                p.hop.v = 60.0 * unit;
-                p.state = PState::Idle;
-                p.timer = 0.9;
-            }
-        } else {
-            p.gy.step(ground, 16.0, 1.0, dt);
-            p.y = p.gy.x;
-        }
 
         // what to do next
         p.timer -= dt;
         let wspeed = p.breed.walk_speed() * unit;
         let rspeed = p.breed.run_speed() * unit;
         // the black dog chases a cursor down by the drift
-        if p.breed == Breed::BlackDog && p.jump.is_none() {
+        if p.breed == Breed::BlackDog && !p.feet.busy() {
             if let Some((cx, cy)) = cur {
                 if cy > c.h - 240.0 * sc && cspeed > 40.0 * sc {
                     p.chase_seen = 2.5;
@@ -1612,18 +1752,24 @@ fn step_pets(y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, lively: &mut bool
         if p.state == PState::Bow && p.timer <= 0.0 && p.chase_seen > 0.0 {
             p.state = PState::Chase;
         }
-        // stop for the sleigh
+        // stop for the sleigh, and turn to keep facing it as it goes over
         let watching = sleigh.is_some() && p.state != PState::Chase;
+        if let Some((sx, _)) = sleigh {
+            if watching && !p.feet.busy() && p.vx.abs() < 4.0 * sc && (sx - p.x).abs() > 30.0 * sc {
+                p.dir = if sx > p.x { 1.0 } else { -1.0 };
+            }
+        }
 
         // movement: ease up to speed, brake to arrive, stop to turn around
-        let moving = matches!(p.state, PState::Walk | PState::Chase) && !watching && p.jump.is_none();
+        let moving = matches!(p.state, PState::Walk | PState::Chase) && !watching;
         let mut want = 0.0;
         if moving {
             let to = p.target - p.x;
             let want_dir = if to >= 0.0 { 1.0 } else { -1.0 };
             if to.abs() > 4.0 * sc {
                 if want_dir != p.dir {
-                    if p.vx.abs() < 4.0 * sc {
+                    // never turn round mid-jump or while crouching for one
+                    if p.vx.abs() < 4.0 * sc && !p.feet.busy() {
                         p.dir = want_dir;
                     }
                 } else if (p.turn.x - p.dir).abs() < 0.3 {
@@ -1636,9 +1782,32 @@ fn step_pets(y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, lively: &mut bool
             }
         }
         let acc = if want.abs() > wspeed * 1.1 || p.vx.abs() > wspeed * 1.1 { 260.0 } else { 120.0 } * unit;
-        if p.jump.is_none() {
-            p.vx = toward(p.vx, want, acc * dt);
-            p.x = (p.x + p.vx * dt).clamp(25.0 * sc, c.w - 25.0 * sc);
+        let was_air = p.feet.in_air();
+        let legs = p.legs(sc);
+        let ev = if p.held {
+            *lively = true;
+            Event::None
+        } else {
+            p.feet.step(pile, &legs, &mut p.x, &mut p.y, &mut p.vx, want, p.dir, acc, dt, sc, c.w)
+        };
+        match ev {
+            Event::Land(v) => {
+                // the landing squashes it a little, harder the further it fell
+                p.hop.v = (v * 0.12).min(90.0 * unit);
+                if p.state == PState::Idle || was_air && !moving {
+                    p.state = PState::Idle;
+                    p.timer = p.timer.max(0.6);
+                }
+            }
+            Event::Blocked => {
+                // too tall to jump: go somewhere else
+                p.state = PState::Idle;
+                p.timer = 0.8 + rng.next();
+            }
+            Event::Crouch | Event::None => {}
+        }
+        if p.feet.busy() {
+            *lively = true;
         }
         let speed = p.vx.abs() / unit;
         let run = smoothstep(p.breed.walk_speed() * 1.25, p.breed.run_speed() * 0.85, speed);
@@ -1801,8 +1970,8 @@ fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &C
                 b.vy += 1300.0 * sc * dt;
                 b.x += b.vx * dt;
                 b.y += b.vy * dt;
-                if b.vy > 0.0 && b.y >= pile.drift_y(b.x) {
-                    pile.yard_heap(b.x, PI * *r * *r, *r * 2.0, cap);
+                if b.vy > 0.0 && b.y >= pile.support_y(b.x, b.x) {
+                    pile.heap(b.x, PI * *r * *r, *r * 2.0, cap);
                     b.life = 0.0;
                 }
             }
@@ -1813,9 +1982,9 @@ fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &C
                     b.x += (b.vx + (b.life * 6.0 + *rot).sin() * 28.0 * sc) * dt;
                     b.y += b.vy * dt;
                     *rot += *spin * dt;
-                    if b.vy > 0.0 && b.y >= pile.drift_y(b.x) {
+                    if b.vy > 0.0 && b.y >= pile.support_y(b.x, b.x) {
                         *rest = true;
-                        b.y = pile.drift_y(b.x);
+                        b.y = pile.support_y(b.x, b.x);
                         b.life = b.life.min(2.0);
                     }
                 }
@@ -1884,7 +2053,7 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
             }
         }
         if hov.is_none() {
-            for p in y.pets.iter().filter(|p| p.jump.is_none()) {
+            for p in y.pets.iter().filter(|p| !p.feet.busy()) {
                 let u = sc * p.size();
                 let hl = p.breed.half_len() * u + 6.0 * u;
                 let r = [p.x - hl, p.y - p.breed.height() * u, p.x + hl, p.y];
@@ -1895,7 +2064,7 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
         }
         if hov.is_none() {
             for m in y.men.iter().filter(|m| m.alive() && m.born >= 1.0) {
-                let r = [m.x - m.r[0], m.y - snowman::height(m.r, &m.parts), m.x + m.r[0], m.y];
+                let r = m.rect();
                 if inside(r) {
                     hov = Some((Target::Man(m.id), r));
                 }
@@ -1903,6 +2072,10 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
         }
     }
     y.hover = hov.map(|h| h.0);
+    if let (Some(d), Some((cx, cy))) = (y.drag, y.cur) {
+        // carrying something: keep the mouse whatever's under it
+        hov = Some((d.target, [cx - 40.0 * sc, cy - 40.0 * sc, cx + 40.0 * sc, cy + 40.0 * sc]));
+    }
     let want_clickable = hov.is_some();
     if let Some((_, r)) = hov {
         let (ox, oy) = c.origin;
@@ -1919,9 +2092,11 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
         set_click_through(c.hwnd, y.click_through);
     }
 
-    // a click lands on whatever is under the cursor
-    if let Some((tgt, _)) = hov {
-        if CLICKED.swap(false, Ordering::Relaxed) {
+    // a press on a present opens it; on a snowman or an animal it picks it up, and
+    // letting go without having moved is a click
+    let pressed = CLICKED.swap(false, Ordering::Relaxed);
+    if pressed && y.drag.is_none() {
+        if let (Some((tgt, _)), Some(cp)) = (hov, y.cur) {
             match tgt {
                 Target::Gift(id) => {
                     if let Some(g) = y.gifts.iter_mut().find(|g| g.id == id) {
@@ -1930,27 +2105,104 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                     }
                 }
                 Target::Pet(id) => {
-                    if let Some(p) = y.pets.iter_mut().find(|p| p.id == id) {
-                        p.hop.v = -150.0 * sc * p.size();
-                        p.happy = 1.0;
-                        if p.breed.is_dog() && p.state != PState::Chase {
-                            p.state = PState::Bow;
-                            p.timer = 1.0;
-                        }
+                    if let Some(p) = y.pets.iter().find(|p| p.id == id) {
+                        y.drag = Some(Drag { target: tgt, off: (p.x - cp.0, p.y - cp.1), from: cp, moved: false });
                     }
                 }
                 Target::Man(id) => {
-                    if let Some(m) = y.men.iter_mut().find(|m| m.id == id) {
-                        m.pop.kick(-200.0 * sc);
-                        m.hat_lift.kick(-150.0 * sc);
-                        m.wave_for = 1.5;
-                        let head = m.head();
-                        sparkle(&mut y.bits, rng, head.0, head.1, 6, m.r[2], &sh.palette, sc);
+                    if let Some(m) = y.men.iter().find(|m| m.id == id) {
+                        y.drag = Some(Drag { target: tgt, off: (m.x - cp.0, m.y - cp.1), from: cp, moved: false });
                     }
                 }
             }
         }
     }
+    let Some(mut d) = y.drag else { return };
+    let held = HELD.load(Ordering::Relaxed);
+    if let Some(cp) = y.cur {
+        if !d.moved && ((cp.0 - d.from.0).powi(2) + (cp.1 - d.from.1).powi(2)).sqrt() > 6.0 * sc {
+            d.moved = true;
+        }
+    }
+    let k = 1.0 - (-c.dt * 30.0).exp();
+    let cv = y.cv;
+    match d.target {
+        Target::Man(id) => {
+            let Some(m) = y.men.iter_mut().find(|m| m.id == id) else {
+                y.drag = None;
+                return;
+            };
+            if held && d.moved {
+                if let Some(cp) = y.cur {
+                    let h = snowman::height(m.r, &m.parts);
+                    let tx = (cp.0 + d.off.0).clamp(m.r[0], c.w - m.r[0]);
+                    let ty = (cp.1 + d.off.1).clamp(h, c.h);
+                    m.x += (tx - m.x) * k;
+                    m.y += (ty - m.y) * k;
+                }
+                m.held = true;
+                // it swings as it's carried
+                m.lean.step((-cv.0 / (sc * 900.0)).clamp(-0.5, 0.5), 9.0, 0.45, c.dt);
+            } else if !held {
+                if d.moved {
+                    m.held = false;
+                    m.air = true;
+                    m.vy = cv.1.clamp(-500.0 * sc, 500.0 * sc).max(0.0);
+                } else {
+                    m.pop.kick(-200.0 * sc);
+                    m.hat_lift.kick(-150.0 * sc);
+                    m.wave_for = 1.5;
+                    let head = m.head();
+                    sparkle(&mut y.bits, rng, head.0, head.1, 6, m.r[2], &sh.palette, sc);
+                }
+                y.drag = None;
+                sh.save_due = true;
+                return;
+            }
+        }
+        Target::Pet(id) => {
+            let Some(p) = y.pets.iter_mut().find(|p| p.id == id) else {
+                y.drag = None;
+                return;
+            };
+            if held && d.moved {
+                if let Some(cp) = y.cur {
+                    let half = p.breed.half_len() * sc * p.size();
+                    let tx = (cp.0 + d.off.0).clamp(half, c.w - half);
+                    let ty = (cp.1 + d.off.1).clamp(0.0, c.h);
+                    p.x += (tx - p.x) * k;
+                    p.y += (ty - p.y) * k;
+                }
+                p.held = true;
+                p.happy = 1.0;
+                p.vx = 0.0;
+                p.phase += c.dt * 2.2;
+            } else if !held {
+                if d.moved {
+                    // let go: it drops (a flick throws it a little) and lands on its feet
+                    p.held = false;
+                    let (vx, vy) = ((cv.0 * 0.4).clamp(-400.0 * sc, 400.0 * sc), (cv.1 * 0.4).clamp(-400.0 * sc, 400.0 * sc));
+                    p.feet.launch(&mut p.vx, vx, vy);
+                    p.state = PState::Idle;
+                    p.timer = 1.0;
+                } else {
+                    p.hop.v = -150.0 * sc * p.size();
+                    p.happy = 1.0;
+                    if p.breed.is_dog() && p.state != PState::Chase {
+                        p.state = PState::Bow;
+                        p.timer = 1.0;
+                    }
+                }
+                y.drag = None;
+                return;
+            }
+        }
+        Target::Gift(_) => {
+            y.drag = None;
+            return;
+        }
+    }
+    y.drag = Some(d);
 }
 
 /// Snow windows ignore the mouse except while the cursor is over something clickable.
@@ -2023,7 +2275,7 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
         let r = [m.r[0] * k(0.0).max(0.05), m.r[1] * k(0.8).max(0.05), m.r[2] * k(1.6).max(0.05)];
         snowman::draw(ink, gpu, r, &m.parts, &pose, pal);
     }
-    for b in y.balls.iter().filter(|b| !b.falling) {
+    for b in y.balls.iter() {
         draw_ball(ink, gpu, b.x, b.y, b.r, b.rot, b.squash.x, &b.stack, line);
     }
     for p in &y.pets {
@@ -2037,9 +2289,6 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     let ink = &mut sh.ink;
     let pal = &sh.palette;
     let line = 1.25 * sc;
-    for b in y.balls.iter().filter(|b| b.falling) {
-        draw_ball(ink, gpu, b.x, b.y, b.r, b.rot, 0.0, &[], line);
-    }
     for h in &y.hops {
         let Some(t) = y.balls.iter().find(|b| b.id == h.onto) else { continue };
         let (tx, ty, tr) = t.top();
@@ -2160,7 +2409,11 @@ fn draw_pet(ink: &mut Ink, gpu: &Gpu, p: &Pet, t: f32, line: f32, sc: f32) {
         phase: p.phase,
         run,
         amp,
-        air: p.jump.is_some(),
+        // dangling from the cursor: paws paddle in the air
+        air: p.held,
+        crouch: p.feet.crouch,
+        leap: if p.feet.in_air() { 1.0 } else { 0.0 },
+        climb: (-p.feet.vy() / (500.0 * sc)).clamp(-1.0, 1.0),
         sit: p.sit.x.clamp(0.0, 1.0),
         graze: p.graze.x.clamp(0.0, 1.0),
         bow: p.bow.x.clamp(0.0, 1.2),

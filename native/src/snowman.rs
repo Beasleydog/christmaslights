@@ -351,7 +351,8 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
             for i in 0..5 {
                 let u = i as f32 / 4.0 * 2.0 - 1.0;
                 let x = u * rh * 0.34 + lx * 0.5;
-                let y = rh * 0.44 - rh * 0.14 * (1.0 - u * u) * smile + ly - rh * 0.04;
+                // corners up, middle down: always a smile, never a frown
+                let y = rh * 0.31 + rh * 0.15 * (1.0 - u * u) * smile + ly;
                 ink.circle(x, y, rh * 0.055 * mk * smile.max(0.4), hex(COAL));
             }
         }

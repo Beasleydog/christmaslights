@@ -115,8 +115,20 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_LBUTTONDOWN => {
             if over() {
+                // keep the mouse until the button comes up, so things can be dragged
                 crate::yard::CLICKED.store(true, Ordering::Relaxed);
+                crate::yard::HELD.store(true, Ordering::Relaxed);
+                windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            crate::yard::HELD.store(false, Ordering::Relaxed);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            crate::yard::HELD.store(false, Ordering::Relaxed);
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
