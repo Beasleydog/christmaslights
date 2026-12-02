@@ -396,6 +396,15 @@ impl SettingsApp {
         if self.s.snow.enabled || snow_first {
             let sn = if self.s.snow.enabled { self.s.snow.clone() } else { Snow { opacity: self.s.snow.opacity * 0.35, ..self.s.snow.clone() } };
             draw_snow(&p, rect, &sn, t, &self.designs, &bar);
+            if sn.pile && sn.snowman {
+                let c=self.s.palette.colors(&self.s.custom_colors)[0];
+                let x=(20..(rect.width() as i32-20)).map(|v|rect.left()+v as f32).find(|x|
+                    bar.as_ref().is_none_or(|(_,items)|items.iter().all(|r| *x+14.<r.left() || *x-14.>r.right())));
+                if let Some(x)=x {
+                    let art=crate::artwork::Art{target:crate::artwork::Target::Preview(&p),x,y:rect.bottom()-(sn.pile_depth*0.4).clamp(2.,22.),scale:0.85};
+                    crate::snowman::draw(&art,42,1.,None,false,[c[0] as f32/255.,c[1] as f32/255.,c[2] as f32/255.,1.]);
+                }
+            }
         }
         if self.s.enabled || !snow_first {
             let mut ls = self.s.clone();
@@ -719,6 +728,7 @@ impl SettingsApp {
         self.snow_presets(ui);
 
         let sn = &mut self.s.snow;
+        card(ui, |ui| setting_row(ui,"Build a snowman","When a deep drift has settled",&mut sn.snowman));
         section(ui, "Flakes", "");
         card(ui, |ui| {
             slider(ui, "Amount", &mut sn.amount, 2.0..=600.0, true, |v| format!("{:.0}", v));

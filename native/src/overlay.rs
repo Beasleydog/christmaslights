@@ -296,6 +296,7 @@ pub struct App {
     lists: Vec<gfx::SpriteList>,
     /// whether the last drawn frame had any sparkles (so they get cleared when they end)
     glints_drawn: bool,
+    scarf: [f32;4],
     snow: SnowLayer,
 }
 
@@ -392,7 +393,7 @@ impl App {
         let mons: Vec<snow::Monitor> = monitors()
             .iter()
             .filter(|m| s.all_monitors || m.primary)
-            .map(|m| snow::Monitor { rect: m.full, dpi: m.dpi })
+            .map(|m| snow::Monitor { rect: m.full, work: m.work, dpi: m.dpi })
             .collect();
         if !self.snow.rebuild(gpu, &s.snow, &mons, self.hinst, OVERLAY_CLASS, !self.hidden_for_fullscreen) {
             self.gpu_lost = true;
@@ -406,6 +407,7 @@ impl App {
     }
 
     fn rebuild(&mut self) {
+        self.update_scarf();
         self.pending_rebuild = None;
         self.dirty = true;
         self.rebuild_snow();
@@ -918,12 +920,17 @@ impl App {
         self.snow.set_visible(vis);
     }
 
+    fn update_scarf(&mut self) {
+        let c=self.settings.palette.colors(&self.settings.custom_colors)[0];
+        self.scarf=[c[0] as f32/255.,c[1] as f32/255.,c[2] as f32/255.,1.];
+    }
+
     fn render_snow(&mut self) {
         if self.hidden_for_fullscreen || self.snow.is_empty() {
             return;
         }
         let Some(gpu) = self.gpu.as_ref() else { return };
-        if !self.snow.render(gpu, &self.settings.snow) {
+        if !self.snow.render(gpu, &self.settings.snow,self.scarf) {
             self.gpu_lost = true;
         }
     }
@@ -978,6 +985,7 @@ impl App {
             || old.icicles != new.icicles || old.ice_length != new.ice_length || old.ice_minutes != new.ice_minutes
             || old.physics != new.physics
             || old.snow.enabled != new.snow.enabled;
+        self.update_scarf();
         self.snow.apply(&new.snow);
         if layout {
             self.rebuild();
@@ -1248,6 +1256,7 @@ pub fn run() {
             last_state: Vec::new(),
             lists: Vec::new(),
             glints_drawn: false,
+            scarf: [0.8,0.1,0.15,1.],
             snow: SnowLayer::new(),
         };
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
