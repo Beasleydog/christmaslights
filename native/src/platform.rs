@@ -17,6 +17,8 @@ pub const WM_APP_SHOW_SETTINGS: u32 = WM_APP + 2;
 
 pub const COPY_SETTINGS: usize = 1;
 pub const COPY_QUIT: usize = 2;
+/// Send the sleigh over right now.
+pub const COPY_SLEIGH: usize = 3;
 
 pub fn controller_hwnd() -> Option<HWND> {
     unsafe { FindWindowW(MSG_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }

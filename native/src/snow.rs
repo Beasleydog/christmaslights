@@ -13,6 +13,7 @@ use crate::config::Snow;
 use crate::flakes;
 use crate::gfx::{self, Gpu, GpuImg, Surface};
 use crate::sprites::Img;
+use crate::yard;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,9 +71,9 @@ struct Flake {
     transient: bool,
 }
 
-struct Rng(u32);
+pub(crate) struct Rng(pub u32);
 impl Rng {
-    fn next(&mut self) -> f32 {
+    pub fn next(&mut self) -> f32 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 17;
@@ -129,7 +130,7 @@ struct Cut {
     top: f32,
 }
 
-struct Pile {
+pub(crate) struct Pile {
     col_w: f32,
     /// y where snow sits in each column (bottom of the screen, or the top of a taskbar item)
     ground: Vec<f32>,
@@ -275,6 +276,134 @@ impl Pile {
         }
     }
 
+    /// y of the floor the yard stands on at `x`. With a taskbar along the bottom that is
+    /// the taskbar's top edge (and the snow capping its icons), bridged across the gaps
+    /// between icons, so snowmen, presents and animals never cover a taskbar button.
+    /// Without one it is the top of the drift.
+    pub(crate) fn drift_y(&self, x: f32) -> f32 {
+        let n = self.h.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let fx = (x / self.col_w - 0.5).clamp(0.0, (n - 1) as f32);
+        let i = fx.floor() as usize;
+        let f = fx - i as f32;
+        let a = self.open_y(i);
+        let b = self.open_y((i + 1).min(n - 1));
+        a + (b - a) * f
+    }
+
+    fn bottom(&self) -> f32 {
+        self.ground.iter().cloned().fold(0.0f32, f32::max)
+    }
+
+    fn open_y(&self, i: usize) -> f32 {
+        if self.cuts.is_empty() || self.seg[i] != 0 {
+            return self.ground[i] - self.h[i];
+        }
+        let n = self.h.len();
+        let mut l = i;
+        while l > 0 && self.seg[l] == 0 {
+            l -= 1;
+        }
+        let mut r = i;
+        while r + 1 < n && self.seg[r] == 0 {
+            r += 1;
+        }
+        let yl = (self.seg[l] != 0).then(|| self.ground[l] - self.h[l]);
+        let yr = (self.seg[r] != 0).then(|| self.ground[r] - self.h[r]);
+        match (yl, yr) {
+            (Some(a), Some(b)) => a + (b - a) * (i - l) as f32 / (r - l).max(1) as f32,
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            _ => self.bottom(),
+        }
+    }
+
+    /// Snow depth under the yard at `x` (0 when the yard stands on a taskbar).
+    pub(crate) fn depth_at(&self, x: f32) -> f32 {
+        if !self.cuts.is_empty() {
+            return 0.0;
+        }
+        match self.col(x) {
+            Some(c) if self.seg[c] == 0 => self.h[c],
+            _ => 0.0,
+        }
+    }
+
+    /// Dig into open ground between x0 and x1, at most `depth(x)` deep at each column.
+    /// Returns the snow removed as an area (px^2).
+    pub(crate) fn carve(&mut self, x0: f32, x1: f32, depth: impl Fn(f32) -> f32) -> f32 {
+        if !self.cuts.is_empty() {
+            return 0.0;
+        }
+        let n = self.h.len();
+        let a = ((x0 / self.col_w).floor().max(0.0) as usize).min(n);
+        let b = ((x1 / self.col_w).ceil().max(0.0) as usize).min(n);
+        let mut got = 0.0;
+        for c in a..b {
+            if self.seg[c] != 0 {
+                continue;
+            }
+            let x = (c as f32 + 0.5) * self.col_w;
+            let d = depth(x).min(self.h[c]);
+            if d > 0.0 {
+                self.h[c] -= d;
+                got += d;
+            }
+        }
+        if got > 0.0 {
+            self.dirty = true;
+        }
+        got * self.col_w
+    }
+
+    /// Heap `area` (px^2) of snow onto open ground around `x`, `spread` either side,
+    /// no column taller than `cap`. Returns what didn't fit.
+    pub(crate) fn heap(&mut self, x: f32, area: f32, spread: f32, cap: f32) -> f32 {
+        let n = self.h.len();
+        if n == 0 || area <= 0.0 {
+            return area;
+        }
+        let spread = spread.max(self.col_w);
+        let a = (((x - spread) / self.col_w).floor().max(0.0) as usize).min(n);
+        let b = (((x + spread) / self.col_w).ceil().max(0.0) as usize).min(n);
+        let mut wsum = 0.0;
+        for c in a..b {
+            if self.seg[c] == 0 {
+                let d = ((c as f32 + 0.5) * self.col_w - x).abs() / spread;
+                wsum += (1.0 - d).max(0.0);
+            }
+        }
+        if wsum <= 0.0 {
+            return area;
+        }
+        let total = area / self.col_w;
+        let mut left = 0.0;
+        for c in a..b {
+            if self.seg[c] != 0 {
+                continue;
+            }
+            let d = ((c as f32 + 0.5) * self.col_w - x).abs() / spread;
+            let add = total * (1.0 - d).max(0.0) / wsum;
+            let room = (cap - self.h[c]).max(0.0);
+            let put = add.min(room);
+            self.h[c] += put;
+            left += add - put;
+        }
+        self.dirty = true;
+        left * self.col_w
+    }
+
+    /// `heap` for the yard: nothing to pile onto while the yard stands on a taskbar.
+    pub(crate) fn yard_heap(&mut self, x: f32, area: f32, spread: f32, cap: f32) -> f32 {
+        if self.cuts.is_empty() {
+            self.heap(x, area, spread, cap)
+        } else {
+            area
+        }
+    }
+
     fn clear(&mut self) {
         for h in &mut self.h {
             *h = 0.0;
@@ -407,6 +536,8 @@ struct SnowWin {
     ledges: Vec<(f32, f32, f32)>,
     /// fractional new flakes owed (see `step`)
     spawn_acc: f32,
+    /// snowballs, snowmen, presents and animals living in this monitor's drift
+    yard: yard::Win,
 }
 
 impl SnowWin {
@@ -428,6 +559,7 @@ impl SnowWin {
 
 impl Drop for SnowWin {
     fn drop(&mut self) {
+        yard::release(&mut self.yard, self.hwnd.0 as isize);
         self.surface = None;
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -457,6 +589,8 @@ pub struct SnowLayer {
     /// sprite lists keyed by image, reused every frame for batched drawing:
     /// (0, design, bucket) crystals, (1, 0, bucket) dots, (2, 0, 0) glints, (3, 0, 0) pile glints
     lists: HashMap<(u8, u8, u8), gfx::SpriteList>,
+    pub yard: yard::Shared,
+    puffs: Vec<yard::Puff>,
 }
 
 impl SnowLayer {
@@ -478,6 +612,8 @@ impl SnowLayer {
             last_cursor: None,
             prev: None,
             lists: HashMap::new(),
+            yard: yard::Shared::new(),
+            puffs: Vec::new(),
         }
     }
 
@@ -487,6 +623,7 @@ impl SnowLayer {
 
     /// Forget every GPU resource (device lost or snow turned off).
     pub fn clear(&mut self) {
+        self.keep_yard();
         self.wins.clear();
         self.crystal_imgs.clear();
         self.dot_imgs.clear();
@@ -517,6 +654,7 @@ impl SnowLayer {
         if same {
             return true;
         }
+        self.keep_yard();
         self.wins.clear();
         let mut ok = true;
         for m in mons {
@@ -545,7 +683,7 @@ impl SnowLayer {
                 }
             };
             let scale = m.dpi as f32 / 96.0;
-            let mut win = SnowWin { hwnd, surface, rect: m.rect, dpi: m.dpi, flakes: Vec::new(), pile: Pile::new(w as f32, h as f32, scale), ledges: vec![], spawn_acc: 0.0 };
+            let mut win = SnowWin { hwnd, surface, rect: m.rect, dpi: m.dpi, flakes: Vec::new(), pile: Pile::new(w as f32, h as f32, scale), ledges: vec![], spawn_acc: 0.0, yard: yard::Win::new() };
             let n = win.target(s);
             for _ in 0..n {
                 let f = spawn(&mut self.rng, s, w as f32, h as f32, scale, false);
@@ -558,8 +696,36 @@ impl SnowLayer {
             }
             self.wins.push(win);
         }
+        // the snowmen, presents and animals come back where they were
+        let dims = self.yard_dims();
+        let primary = self.wins.iter().position(|w| w.rect.left <= 0 && w.rect.right > 0 && w.rect.top <= 0 && w.rect.bottom > 0).unwrap_or(0);
+        let mut yards: Vec<&mut yard::Win> = self.wins.iter_mut().map(|w| &mut w.yard).collect();
+        yard::restore(&mut self.yard, &mut yards, &dims, primary);
         self.prev = Some(s.clone());
         ok
+    }
+
+    fn yard_dims(&self) -> Vec<(f32, f32)> {
+        self.wins.iter().map(|w| (w.w(), w.scale())).collect()
+    }
+
+    /// Remember the yard before its windows go away.
+    fn keep_yard(&mut self) {
+        if self.wins.is_empty() {
+            return;
+        }
+        let dims = self.yard_dims();
+        let yards: Vec<&yard::Win> = self.wins.iter().map(|w| &w.yard).collect();
+        yard::snapshot(&mut self.yard, &yards, &dims);
+    }
+
+    /// Something in the yard is moving, so frames should come at full rate.
+    pub fn lively(&self) -> bool {
+        self.wins.iter().any(|w| w.yard.lively)
+    }
+
+    pub fn call_sleigh(&mut self) {
+        self.yard.call_sleigh = true;
     }
 
     fn ensure_taskbar_thread(&mut self, s: &Snow) {
@@ -787,12 +953,47 @@ impl SnowLayer {
                 win.pile.settle(dt, melt_px);
                 if s.cursor_sweep {
                     if let Some((cx, cy)) = local {
-                        sweep(win, cx, cy, cursor_v, scale, &mut rng);
+                        sweep(win, cx, cy, cursor_v, scale, depth, &mut rng);
                     }
                 }
             }
         }
         self.rng = rng;
+        self.step_yard(s, dt, cursor);
+    }
+
+    fn step_yard(&mut self, s: &Snow, dt: f32, cursor: Option<POINT>) {
+        let widths: Vec<f32> = self.wins.iter().map(|w| w.w()).collect();
+        let busy = self.wins.iter().any(|w| w.yard.has_sleigh());
+        let (ball, sleigh) = self.yard.tick(s, dt, &widths, busy);
+        for wi in 0..self.wins.len() {
+            let wind = self.wind(s, 1.0, self.wins[wi].scale());
+            let win = &mut self.wins[wi];
+            let ctx = yard::Ctx {
+                s,
+                dt,
+                w: win.w(),
+                h: win.h(),
+                sc: win.scale(),
+                cursor: cursor.map(|p| ((p.x - win.rect.left) as f32, (p.y - win.rect.top) as f32)),
+                hwnd: win.hwnd.0 as isize,
+                origin: (win.rect.left, win.rect.top),
+                wind,
+            };
+            self.puffs.clear();
+            yard::step(&mut self.yard, &mut win.yard, &mut win.pile, &mut self.puffs, &ctx, ball == Some(wi), sleigh == Some(wi));
+            for p in &self.puffs {
+                if win.flakes.len() >= MAX_FLAKES {
+                    break;
+                }
+                win.flakes.push(puff_flake(p.x, p.y, p.r, p.vx, p.vy));
+            }
+        }
+        // a click nobody was hovering over is stale
+        yard::CLICKED.store(false, Ordering::Relaxed);
+        let dims = self.yard_dims();
+        let yards: Vec<&yard::Win> = self.wins.iter().map(|w| &w.yard).collect();
+        yard::save_if_due(&mut self.yard, &yards, &dims);
     }
 
     fn update_ledges(&mut self) {
@@ -920,6 +1121,12 @@ impl SnowLayer {
                 let scale_m = |k: f32, x: f32, y: f32| Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y };
                 let white = |a: f32| gfx::color(1.0, 1.0, 1.0, a);
 
+                let yctx = yard::Ctx { s, dt: 0.0, w: win.w(), h: win.h(), sc: scale, cursor: None, hwnd: 0, origin: (0, 0), wind: 0.0 };
+                // the yard stands in the drift: drawn first so the snow covers its feet
+                yard::draw_back(&mut self.yard, &win.yard, gpu, &yctx);
+                dc.SetTransform(&gfx::identity());
+                dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+
                 // the pile: pre-drawn body and crust, plus a few glints along the top
                 if s.pile {
                     if let Some(bmp) = win.pile.cache.as_ref() {
@@ -1010,6 +1217,10 @@ impl SnowLayer {
                 }
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 dc.SetTransform(&gfx::identity());
+                // anything in the air goes over the snow
+                yard::draw_front(&mut self.yard, &win.yard, gpu, &yctx);
+                dc.SetTransform(&gfx::identity());
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 if dc.EndDraw(None, None).is_err() {
                     ok = false;
                 }
@@ -1037,8 +1248,33 @@ fn upload_centered(gpu: &Gpu, px: Vec<u8>, side: u32) -> windows::core::Result<G
     gpu.upload(&Img { w: side, h: side, ox: o, oy: o, px })
 }
 
-/// Cursor carving through the pile throws up little puffs of snow.
-fn sweep(win: &mut SnowWin, cx: f32, cy: f32, cv: (f32, f32), scale: f32, rng: &mut Rng) {
+/// A short-lived flake of powder thrown up out of the pile.
+fn puff_flake(x: f32, y: f32, r: f32, kx: f32, ky: f32) -> Flake {
+    Flake {
+        x,
+        y,
+        r,
+        dz: 1.0,
+        vy: 0.0,
+        alpha: 0.9,
+        crystal: None,
+        rot: 0.0,
+        spin: 0.0,
+        sway_f: 1.0,
+        sway_a: 0.0,
+        phase: 0.0,
+        kx,
+        ky,
+        fade: 1.0,
+        rest: -1.0,
+        rest_total: 1.0,
+        transient: true,
+    }
+}
+
+/// The cursor ploughing through the pile: snow it moves through is shoved ahead of it
+/// into a bank (and a little thrown up as powder) instead of just vanishing.
+fn sweep(win: &mut SnowWin, cx: f32, cy: f32, cv: (f32, f32), scale: f32, depth: f32, rng: &mut Rng) {
     let r = 22.0 * scale;
     let p = &mut win.pile;
     let Some(c0) = p.col(cx - r).or(Some(0)) else { return };
@@ -1066,6 +1302,26 @@ fn sweep(win: &mut SnowWin, cx: f32, cy: f32, cv: (f32, f32), scale: f32, rng: &
         }
     }
     if removed <= 0.0 || at.is_empty() {
+        return;
+    }
+    // most of it piles up ahead of the cursor, the way a hand pushes snow
+    let area = removed * p.col_w;
+    let along = cv.0.abs() > 40.0 * scale && cv.0.abs() > cv.1.abs() * 0.6;
+    let kept = if along {
+        let dir = cv.0.signum();
+        let left = p.heap(cx + dir * (r + 5.0 * scale), area * 0.7, 7.0 * scale, depth * 1.35);
+        area * 0.7 - left
+    } else {
+        // pressing straight down squeezes it out to both sides
+        let mut k = 0.0;
+        for side in [-1.0f32, 1.0] {
+            let left = p.heap(cx + side * (r + 4.0 * scale), area * 0.3, 6.0 * scale, depth * 1.35);
+            k += area * 0.3 - left;
+        }
+        k
+    };
+    let removed = (area - kept) / p.col_w;
+    if removed <= 0.0 {
         return;
     }
     let puffs = ((removed / (6.0 * scale)) as usize).clamp(1, 6);

@@ -786,7 +786,23 @@ impl SettingsApp {
         section(ui, "Mouse", "");
         card(ui, |ui| {
             setting_row(ui, "Blow flakes away", "Flakes swirl out of your cursor's way", &mut sn.cursor_push);
-            setting_row(ui, "Sweep the snow", "Drag through the pile to scatter it", &mut sn.cursor_sweep);
+            setting_row(ui, "Sweep the snow", "Drag through the pile to plough it aside", &mut sn.cursor_sweep);
+        });
+
+        section(ui, "Snow yard", "Little surprises in the drift along the bottom");
+        card(ui, |ui| {
+            setting_row(ui, "Snowballs", "Now and then a snowball drops into the snow. Push a small one into a bigger one to stack them; three high makes a snowman", &mut sn.snowballs);
+            divider(ui);
+            setting_row(ui, "Sleigh visits", "A sleigh flies over now and then and drops presents. Click one to see what's inside", &mut sn.sleigh);
+            if sn.sleigh {
+                sub_panel(ui, |ui| {
+                    slider(ui, "About every", &mut sn.sleigh_minutes, 2.0..=240.0, true, |v| format!("{:.0} min", v));
+                });
+            }
+            ui.add_space(4.0);
+            if ui.button("Call the sleigh now").clicked() {
+                platform::send_copydata(platform::COPY_SLEIGH, &[]);
+            }
         });
 
         section(ui, "Advanced", "");

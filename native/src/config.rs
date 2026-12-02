@@ -430,6 +430,13 @@ pub struct Snow {
     pub edge: bool,
     /// How dark that edge is (0..1).
     pub edge_strength: f32,
+    // -- the snow yard
+    /// Now and then a snowball drops into the drift; push them together to build snowmen.
+    pub snowballs: bool,
+    /// A sleigh flies over now and then and drops presents into the snow.
+    pub sleigh: bool,
+    /// Average minutes between sleigh visits.
+    pub sleigh_minutes: f32,
 }
 
 impl Default for Snow {
@@ -462,6 +469,9 @@ impl Default for Snow {
             cursor_sweep: true,
             edge: true,
             edge_strength: 0.6,
+            snowballs: true,
+            sleigh: true,
+            sleigh_minutes: 25.0,
         };
         SNOW_PRESETS[1].apply(&mut s);
         s
@@ -486,6 +496,7 @@ impl Snow {
         self.pile_rate = self.pile_rate.clamp(0.1, 10.0);
         self.melt = self.melt.clamp(0.0, 4.0);
         self.settle_time = self.settle_time.clamp(1.0, 60.0);
+        self.sleigh_minutes = self.sleigh_minutes.clamp(2.0, 240.0);
         self
     }
 }

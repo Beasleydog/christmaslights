@@ -91,8 +91,34 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 }
 
 unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Snow windows answer the mouse only over something clickable in the yard (a present,
+    // a snowman, an animal); everywhere else, and on the light strips, clicks fall through.
+    let over = || {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        crate::yard::hit_test(hwnd.0 as isize, pt.x, pt.y)
+    };
     match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_NCHITTEST => {
+            let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+            if crate::yard::hit_test(hwnd.0 as isize, x, y) {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+        WM_SETCURSOR if over() => {
+            if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                SetCursor(c);
+            }
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN => {
+            if over() {
+                crate::yard::CLICKED.store(true, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -967,6 +993,7 @@ impl App {
             || old.physics != new.physics
             || old.snow.enabled != new.snow.enabled;
         self.snow.apply(&new.snow);
+        self.snow.yard.set_palette(&new.palette.colors(&new.custom_colors));
         if layout {
             self.rebuild();
         }
@@ -1047,6 +1074,7 @@ impl App {
         const ID_SETTINGS: usize = 1;
         const ID_TOGGLE: usize = 2;
         const ID_SNOW: usize = 3;
+        const ID_SLEIGH: usize = 4;
         const ID_QUIT: usize = 9;
         const ID_PATTERN: usize = 100;
         const ID_PALETTE: usize = 200;
@@ -1070,6 +1098,9 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, toggle);
             let snow = if self.settings.snow.enabled { w!("Stop the snow") } else { w!("Let it snow") };
             let _ = AppendMenuW(menu, MF_STRING, ID_SNOW, snow);
+            if self.settings.snow.enabled {
+                let _ = AppendMenuW(menu, MF_STRING, ID_SLEIGH, w!("Call the sleigh"));
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_POPUP, pat.0 as usize, w!("Pattern"));
             let _ = AppendMenuW(menu, MF_POPUP, pal.0 as usize, w!("Colors"));
@@ -1096,6 +1127,10 @@ impl App {
                 ID_SETTINGS => self.show_settings(),
                 ID_TOGGLE => s.enabled = !s.enabled,
                 ID_SNOW => s.snow.enabled = !s.snow.enabled,
+                ID_SLEIGH => {
+                    self.snow.call_sleigh();
+                    return true;
+                }
                 ID_QUIT => return false,
                 c if (ID_PATTERN..ID_PATTERN + 50).contains(&c) => s.pattern = config::Pattern::ALL[c - ID_PATTERN],
                 c if (ID_PALETTE..ID_PALETTE + 50).contains(&c) => s.palette = config::PaletteId::ALL[c - ID_PALETTE],
@@ -1123,6 +1158,7 @@ impl App {
                 }
             }
             Ev::Copy(COPY_QUIT, _) => return false,
+            Ev::Copy(COPY_SLEIGH, _) => self.snow.call_sleigh(),
             Ev::Copy(..) => {}
             Ev::Display => self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400)),
             Ev::ShowSettings => self.show_settings(),
@@ -1239,6 +1275,8 @@ pub fn run() {
             snow: SnowLayer::new(),
         };
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
+        let pal = app.settings.palette.colors(&app.settings.custom_colors);
+        app.snow.yard.set_palette(&pal);
         app.add_tray();
         app.housekeeping();
         app.rebuild();
@@ -1319,7 +1357,7 @@ pub fn run() {
             let full = if app.settings.smooth { 16_667 } else { 33_333 };
             let lights_us = if app.settings.smooth || physics_live || app.settings.needs_full_rate() { full } else { 50_000 };
             let lights_interval = Duration::from_micros(lights_us);
-            let snow_interval = Duration::from_micros(full);
+            let snow_interval = Duration::from_micros(if app.snow.lively() { 16_667 } else { full });
             if lights_animating {
                 if now >= next_lights {
                     let dt = now.saturating_duration_since(last_lights).as_secs_f32().min(0.05);
