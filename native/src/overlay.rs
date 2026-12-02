@@ -2,6 +2,9 @@
 //! along the screen edges, a tray icon, and a tiny frame scheduler that sleeps
 //! completely whenever nothing on screen is changing.
 
+#[path = "icicle_strip.rs"]
+mod icicles;
+
 use crate::anim::{self, Quirks};
 use crate::config::{self, Placement, Settings};
 use crate::gfx::{self, Gpu, GpuSprites, Surface};
@@ -148,6 +151,11 @@ struct Strip {
     bulbs: Vec<Bulb>,
     sim: Option<Sim>,
     wire: Vec<ID2D1PathGeometry>,
+    ice: Vec<crate::ice::Crystal>,
+    ice_due: Instant,
+    drip_due: Instant,
+    ice_turn: usize,
+    ice_event: bool,
     wire_stale: bool,
     wire_w: f32,
     /// the wire drawn once into a bitmap (with the colour it was drawn in), reused until it moves
@@ -329,7 +337,7 @@ impl App {
             let sides = matches!(self.settings.placement, Placement::Sides | Placement::Frame);
             let top_thick = if top { (5.0 * scale + self.settings.sag * scale + reach + 6.0 * scale).ceil() as i32 } else { 0 };
             if top {
-                out.push(Plan { side: Side::Top, x: wr.left, y: wr.top, w: ww as u32, h: top_thick.min(wh) as u32, dpi: m.dpi });
+                out.push(Plan { side: Side::Top, x: wr.left, y: wr.top, w: ww as u32, h: (top_thick + if self.settings.icicles { ((self.settings.ice_length+40.)*scale).ceil() as i32 } else {0}).min(wh) as u32, dpi: m.dpi });
             }
             if sides {
                 let off = if top { (top_thick as f32 * 0.55) as i32 } else { 0 };
@@ -446,7 +454,7 @@ impl App {
                     Ok(h) => h,
                     Err(_) => continue,
                 };
-                Strip { hwnd, surface: None, side: p.side, x: p.x, y: p.y, w: p.w, h: p.h, dpi: p.dpi, len: 0.0, bulbs: vec![], sim: None, wire: vec![], wire_stale: true, wire_w: 1.0, wire_cache: None }
+                Strip { hwnd, surface: None, side: p.side, x: p.x, y: p.y, w: p.w, h: p.h, dpi: p.dpi, len: 0.0, bulbs: vec![], sim: None, wire: vec![], ice: vec![], ice_due: Instant::now(), drip_due: Instant::now()+Duration::from_secs(if std::env::var_os("HL_TEST_DRIPS").is_some(){4}else{48}), ice_turn: 0, ice_event:false, wire_stale: true, wire_w: 1.0, wire_cache: None }
             };
             if strip.surface.is_none() {
                 let gpu = self.gpu.as_ref().unwrap();
@@ -513,6 +521,7 @@ impl App {
                 Bulb { u, idx: i, q }
             })
             .collect();
+        strip.layout_ice(s, side);
         let reach = 15.0 * s.bulb_size * scale;
         strip.sim = Some(Sim::new(len, pin, sag, sw, scale, &rest, reach));
         let _ = (w, h);
@@ -568,6 +577,7 @@ impl App {
                 None
             };
             let us: Vec<f32> = st.bulbs.iter().map(|b| b.u).collect();
+            any |= icicles::flick(&mut st.ice, &mut st.ice_due, &mut st.ice_event, sim, &us, cur, dt, st.dpi, &self.settings);
             sim.poke(cur, dt, &us);
             sim.step(dt);
             if sim.is_awake() {
@@ -775,6 +785,7 @@ impl App {
                     })
                     .collect();
                 let state = &states[si];
+                strip.draw_ice(gpu, state, &s);
                 // world transform for each sparkle: scale + spin, placed in the bulb's frame
                 let entry = &self.sprites[&strip.dpi];
                 let ring = (entry.glass_rx + entry.glass_ry) * 0.5;
@@ -964,6 +975,7 @@ impl App {
             || old.sag != new.sag
             || old.swag_width != new.swag_width
             || old.wire_color != new.wire_color
+            || old.icicles != new.icicles || old.ice_length != new.ice_length || old.ice_minutes != new.ice_minutes
             || old.physics != new.physics
             || old.snow.enabled != new.snow.enabled;
         self.snow.apply(&new.snow);
@@ -1311,8 +1323,14 @@ pub fn run() {
             }
 
             let showing = app.settings.enabled && !app.hidden_for_fullscreen && !app.strips.is_empty();
+            let mut ice_active=false;
+            if showing && app.settings.icicles {
+                for st in &mut app.strips {
+                    ice_active |= st.tick_ice(now, &app.settings, &mut app.dirty);
+                }
+            }
             let physics_live = showing && (app.physics_awake() || app.cursor_near() || app.hole_drawn);
-            let lights_animating = showing && (!app.settings.is_static() || physics_live);
+            let lights_animating = showing && (!app.settings.is_static() || physics_live || ice_active);
             // Lights and snow keep their own clocks. Slow light shows (steady, twinkle,
             // breathe, alternate, colour flow) look the same at 20 fps; fast patterns,
             // swinging and the cursor hole get the full rate.
@@ -1328,6 +1346,7 @@ pub fn run() {
                         app.dirty = true;
                     }
                     app.render();
+                    app.dirty = false;
                     next_lights += lights_interval;
                     if next_lights <= now || next_lights > now + lights_interval {
                         next_lights = now + lights_interval;
@@ -1338,6 +1357,7 @@ pub fn run() {
                 next_lights = now;
                 if showing && app.dirty {
                     app.render();
+                    app.dirty = false;
                 }
             }
             if snowing {
@@ -1359,7 +1379,6 @@ pub fn run() {
                 next_snow = now;
             }
             let animating = lights_animating || snowing;
-            app.dirty = false;
 
             // sleep until the next frame, housekeeping tick, or any message
             let mut wake = next_house;

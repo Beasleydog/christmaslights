@@ -186,6 +186,11 @@ pub struct Settings {
     pub sag: f32,
     pub swag_width: f32,
     pub wire_color: WireColor,
+    pub icicles: bool,
+    pub ice_minutes: f32,
+    pub ice_length: f32,
+    pub ice_drips: bool,
+    pub ice_breaks: bool,
     pub physics: bool,
     pub fade_near_cursor: bool,
     pub hide_fullscreen: bool,
@@ -216,6 +221,7 @@ impl Default for Settings {
             sag: 26.0,
             swag_width: 260.0,
             wire_color: WireColor::Green,
+            icicles: false, ice_minutes: 35., ice_length: 32., ice_drips: true, ice_breaks: true,
             physics: true,
             fade_near_cursor: false,
             hide_fullscreen: true,
@@ -232,6 +238,8 @@ impl Default for Settings {
 impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.bulb_size = self.bulb_size.clamp(0.5, 2.0);
+        self.ice_minutes = self.ice_minutes.clamp(5., 90.);
+        self.ice_length = self.ice_length.clamp(12., 65.);
         self.spacing = self.spacing.clamp(20.0, 120.0);
         self.brightness = self.brightness.clamp(0.1, 1.6);
         self.speed = self.speed.clamp(0.1, 4.0);

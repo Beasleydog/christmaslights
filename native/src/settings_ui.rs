@@ -435,6 +435,16 @@ impl SettingsApp {
         section(ui, "Placement", "Where the string hangs");
         self.placement(ui);
 
+        section(ui, "Icicles", "");
+        card(ui, |ui| {
+            setting_row(ui, "Grow icicles", "Ice forms along the top wire", &mut self.s.icicles);
+            if self.s.icicles {
+                slider(ui,"Length",&mut self.s.ice_length,12.0..=65.0,false,|v|format!("{v:.0}"));
+                slider(ui,"Growth time",&mut self.s.ice_minutes,5.0..=90.0,false,|v|format!("{v:.0} min"));
+                setting_row(ui,"Dripping tips","Occasional drops of meltwater",&mut self.s.ice_drips);
+                setting_row(ui,"Break on a flick","A hard flick snaps grown ice",&mut self.s.ice_breaks);
+            }
+        });
         section(ui, "Colors", "");
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1054,6 +1064,15 @@ fn draw_lights(p: &egui::Painter, rect: Rect, s: &Settings, t: f32, quirks: &[Qu
         let v = anim::level(s, t, i as u32, q);
         let dir = vec2(-(q.tilt * 0.8).sin(), (q.tilt * 0.8).cos());
         bulbs.push((pos2(x, wy(x)), dir, c, v));
+    }
+    if s.icicles && s.placement != Placement::Sides {
+        for (i,pair) in bulbs.windows(2).enumerate() {
+            let (a,b)=(pair[0],pair[1]);
+            let f=crate::ice::fraction(i);
+            let x=a.0.x+(b.0.x-a.0.x)*f;
+            let art=crate::artwork::Art{target:crate::artwork::Target::Preview(p),x,y:wy(x),scale:0.75*k};
+            crate::ice::draw(&art,i,crate::ice::length(i,s.ice_length),crate::ice::light((a.2,a.3),(b.2,b.3),f,s.brightness),0.);
+        }
     }
     for (at, dir, c, v) in &bulbs {
         let glow = v * v * s.brightness;

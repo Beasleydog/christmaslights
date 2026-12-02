@@ -21,6 +21,7 @@ pub struct Gpu {
     pub dxgi_factory: IDXGIFactory2,
     pub dcomp: IDCompositionDevice,
     pub brush: ID2D1SolidColorBrush,
+    pub triangle: std::cell::OnceCell<ID2D1PathGeometry>,
     pub round: ID2D1StrokeStyle,
     /// Sprite batches (Windows 10 1703+): many bitmaps in one draw call. None on older systems.
     pub dc3: Option<ID2D1DeviceContext3>,
@@ -82,7 +83,7 @@ impl Gpu {
             let dc3: Option<ID2D1DeviceContext3> = if std::env::var_os("HL_NO_BATCH").is_some() { None } else { dc.cast().ok() };
             let batch = dc3.as_ref().and_then(|d| d.CreateSpriteBatch().ok());
             let dc3 = if batch.is_some() { dc3 } else { None };
-            Ok(Gpu { d3d, factory, dc, dxgi_factory, dcomp, brush, round, dc3, batch })
+            Ok(Gpu { triangle: Default::default(), d3d, factory, dc, dxgi_factory, dcomp, brush, round, dc3, batch })
         }
     }
 
