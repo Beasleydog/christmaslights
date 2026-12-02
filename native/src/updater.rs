@@ -149,8 +149,19 @@ fn latest_hint() -> Option<(u32, u32, u32)> {
 /// Spawn the background checker. Every 10 minutes it polls `version.txt`;
 /// only when that names a newer version does it ask the API and update.
 /// If `version.txt` can't be read it falls back to the API every 6 hours.
+/// A copy run straight out of cargo's `target` folder is a developer build: it must
+/// never replace itself with the published release (set HOLIDAYLIGHTS_QUICKUPDATE to
+/// test updating anyway).
+fn dev_build() -> bool {
+    let exe = crate::platform::exe_path();
+    exe.components().any(|c| c.as_os_str().eq_ignore_ascii_case("target")) && std::env::var_os("HOLIDAYLIGHTS_QUICKUPDATE").is_none()
+}
+
 pub fn start(controller: HWND, enabled: impl Fn() -> bool + Send + 'static) {
     use std::time::{Duration, Instant};
+    if dev_build() {
+        return;
+    }
     let ctl = controller.0 as isize;
     std::thread::spawn(move || {
         unsafe {
