@@ -417,7 +417,6 @@ pub struct Snow {
     // -- accumulation
     /// Snow piles up along the bottom of the screen.
     pub pile: bool,
-    pub snowman: bool,
     /// Tallest the pile may get, in DIPs.
     pub pile_depth: f32,
     /// How quickly it builds up (multiplier).
@@ -461,7 +460,6 @@ impl Default for Snow {
             tint: SnowTint::White,
             custom_tint: [220, 235, 255],
             pile: true,
-            snowman: true,
             pile_depth: 24.0,
             pile_rate: 1.0,
             melt: 0.4,

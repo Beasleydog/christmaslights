@@ -37,7 +37,6 @@ const MAX_RESTING: usize = 400;
 #[derive(Clone, Copy)]
 pub struct Monitor {
     pub rect: RECT,
-    pub work: RECT,
     pub dpi: u32,
 }
 
@@ -397,18 +396,13 @@ impl Pile {
 
 // ---- per-monitor window ------------------------------------------------------------------
 
-type Taskbars = Arc<Vec<(RECT, Vec<RECT>)>>;
-
 struct SnowWin {
-    cut_snapshot: Option<Taskbars>,
     hwnd: HWND,
     surface: Option<Surface>,
     rect: RECT,
     dpi: u32,
     flakes: Vec<Flake>,
     pile: Pile,
-    visitor: Visitor,
-    work: RECT,
     /// (y, x0, x1) local
     ledges: Vec<(f32, f32, f32)>,
     /// fractional new flakes owed (see `step`)
@@ -441,10 +435,6 @@ impl Drop for SnowWin {
     }
 }
 
-#[path = "snow_visitor.rs"]
-mod snow_visitor;
-use snow_visitor::Visitor;
-
 // ---- the layer ------------------------------------------------------------------------------
 
 pub struct SnowLayer {
@@ -458,7 +448,7 @@ pub struct SnowLayer {
     sprite_edge: u8,
     /// un-rimmed small dots for additive glints, keyed like `dot_imgs`
     glint_imgs: HashMap<u8, GpuImg>,
-    taskbar: Arc<Mutex<Taskbars>>,
+    taskbar: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>,
     taskbar_want: Arc<AtomicBool>,
     taskbar_thread: bool,
     next_ledges: Instant,
@@ -481,7 +471,7 @@ impl SnowLayer {
             sprite_tint: [0, 0, 0],
             sprite_edge: 0,
             glint_imgs: HashMap::new(),
-            taskbar: Arc::new(Mutex::new(Arc::new(Vec::new()))),
+            taskbar: Arc::new(Mutex::new(Vec::new())),
             taskbar_want: Arc::new(AtomicBool::new(false)),
             taskbar_thread: false,
             next_ledges: Instant::now(),
@@ -523,7 +513,7 @@ impl SnowLayer {
     pub fn rebuild(&mut self, gpu: &Gpu, s: &Snow, mons: &[Monitor], hinst: HINSTANCE, class: PCWSTR, visible: bool) -> bool {
         self.ensure_taskbar_thread(s);
         let same = mons.len() == self.wins.len()
-            && mons.iter().zip(&self.wins).all(|(m, w)| m.rect == w.rect && m.work == w.work && m.dpi == w.dpi && w.surface.is_some());
+            && mons.iter().zip(&self.wins).all(|(m, w)| m.rect == w.rect && m.dpi == w.dpi && w.surface.is_some());
         if same {
             return true;
         }
@@ -555,8 +545,7 @@ impl SnowLayer {
                 }
             };
             let scale = m.dpi as f32 / 96.0;
-            let mut win = SnowWin { cut_snapshot:None, hwnd, surface, rect: m.rect, dpi: m.dpi, flakes: Vec::new(), visitor: Visitor::new(), work:m.work, pile: Pile::new(w as f32, h as f32, scale), ledges: vec![], spawn_acc: 0.0 };
-            if std::env::var_os("HL_TEST_SNOWMAN").is_some() {win.pile.h.fill(18.*scale);}
+            let mut win = SnowWin { hwnd, surface, rect: m.rect, dpi: m.dpi, flakes: Vec::new(), pile: Pile::new(w as f32, h as f32, scale), ledges: vec![], spawn_acc: 0.0 };
             let n = win.target(s);
             for _ in 0..n {
                 let f = spawn(&mut self.rng, s, w as f32, h as f32, scale, false);
@@ -574,7 +563,7 @@ impl SnowLayer {
     }
 
     fn ensure_taskbar_thread(&mut self, s: &Snow) {
-        self.taskbar_want.store(s.enabled && s.pile && (s.cutouts || s.snowman), Ordering::Relaxed);
+        self.taskbar_want.store(s.enabled && s.pile && s.cutouts, Ordering::Relaxed);
         if self.taskbar_thread {
             return;
         }
@@ -614,7 +603,6 @@ impl SnowLayer {
                 }
             }
         }
-        if !s.pile || !s.snowman { for win in &mut self.wins {win.visitor=Visitor::new();} }
         if !s.pile {
             for win in &mut self.wins {
                 win.pile.clear();
@@ -646,22 +634,13 @@ impl SnowLayer {
             self.update_ledges();
         }
         // taskbar cut-outs
-        let taskbar = if s.pile && (s.cutouts || s.snowman) {
-            self.taskbar.lock().ok().map(|bars| bars.clone())
-        } else { None };
-        // The watcher replaces the snapshot only when Explorer moves an item.
-        // Rebuild the column map once per change, including a live cut-out toggle.
-        for win in &mut self.wins {
-            let wanted=taskbar.as_ref().filter(|_|s.cutouts);
-            match (&win.cut_snapshot,wanted) {
-                (Some(old),Some(new)) if Arc::ptr_eq(old,new) => continue,
-                (None,None) => continue,
-                _ => {}
+        if s.pile {
+            let tb = if s.cutouts { self.taskbar.lock().map(|g| g.clone()).unwrap_or_default() } else { Vec::new() };
+            for win in &mut self.wins {
+                let cuts = cuts_for(win, &tb);
+                let h = win.h();
+                win.pile.set_cuts(cuts, h);
             }
-            let cuts=wanted.map_or_else(Vec::new,|bars|cuts_for(win,bars));
-            let h=win.h();
-            win.pile.set_cuts(cuts,h);
-            win.cut_snapshot=wanted.cloned();
         }
 
         let cursor_f = cursor.map(|p| (p.x as f32, p.y as f32));
@@ -804,9 +783,6 @@ impl SnowLayer {
 
             // pile: slump, melt, cursor sweeping
             if s.pile {
-                if s.snowman {
-                    win.visitor.step(&mut win.pile,win.rect,win.work,taskbar.as_deref().map(Vec::as_slice).unwrap_or(&[]),s,scale,t,dt,local,cursor_v);
-                }
                 let melt_px = s.melt * 0.05 * scale;
                 win.pile.settle(dt, melt_px);
                 if s.cursor_sweep {
@@ -908,7 +884,7 @@ impl SnowLayer {
     }
 
     /// Draw every window. Returns false if the device was lost.
-    pub fn render(&mut self, gpu: &Gpu, s: &Snow, scarf:[f32;4]) -> bool {
+    pub fn render(&mut self, gpu: &Gpu, s: &Snow) -> bool {
         if self.wins.is_empty() {
             return true;
         }
@@ -925,9 +901,7 @@ impl SnowLayer {
                     ok = false;
                 }
             }
-            let win=&mut self.wins[wi];
-            let scale=win.scale();
-            if s.snowman && s.pile && !win.visitor.cache(gpu,scale,scarf,t) {ok=false;}
+            let win = &self.wins[wi];
             let Some(surf) = win.surface.as_ref() else { continue };
             let scale = win.scale();
             unsafe {
@@ -946,7 +920,6 @@ impl SnowLayer {
                 let scale_m = |k: f32, x: f32, y: f32| Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y };
                 let white = |a: f32| gfx::color(1.0, 1.0, 1.0, a);
 
-                if s.snowman && s.pile { win.visitor.draw(gpu,&win.pile,scale,scarf,t); }
                 // the pile: pre-drawn body and crust, plus a few glints along the top
                 if s.pile {
                     if let Some(bmp) = win.pile.cache.as_ref() {
@@ -1165,7 +1138,7 @@ fn cuts_for(win: &SnowWin, tb: &[(RECT, Vec<RECT>)]) -> Vec<Cut> {
 
 // ---- taskbar items via UI Automation --------------------------------------------------------
 
-fn taskbar_watcher(out: Arc<Mutex<Taskbars>>, want: Arc<AtomicBool>) {
+fn taskbar_watcher(out: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>, want: Arc<AtomicBool>) {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Accessibility::*;
     unsafe {
@@ -1216,7 +1189,7 @@ fn taskbar_watcher(out: Arc<Mutex<Taskbars>>, want: Arc<AtomicBool>) {
                 found.push((br, items));
             }
             if let Ok(mut g) = out.lock() {
-                if **g != found { *g = Arc::new(found); }
+                *g = found;
             }
             // the taskbar rarely changes; a few seconds of lag on new icons is invisible
             std::thread::sleep(Duration::from_millis(4000));

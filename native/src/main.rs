@@ -10,7 +10,6 @@ mod physics;
 mod platform;
 mod settings_ui;
 mod snow;
-mod snowman;
 mod flakes;
 mod install;
 mod sprites;
