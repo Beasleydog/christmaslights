@@ -56,7 +56,8 @@ struct Saved {
     snowmen: Vec<SavedMan>,
     gifts: Vec<SavedGift>,
     things: Vec<SavedThing>,
-    /// when the sleigh comes next (seconds since 1970), so restarts don't reset it
+    /// when the sleigh comes next (seconds since 1970). Nonzero once the first sleigh
+    /// has been scheduled, which is how a new install knows to get one right away.
     next_sleigh: u64,
     /// everything ever found in a present (`advent` keys)
     found: Vec<String>,
@@ -75,6 +76,32 @@ struct SavedThing {
 /// What the settings window shows: everything found so far.
 pub fn found() -> Vec<String> {
     load_saved().found
+}
+
+/// Everyone's sleigh runs on one clock: time is cut into windows of this many seconds
+/// (counted from 1970, UTC), and each window gets exactly one sleigh at a time picked
+/// from the window's number. Every copy of the app works out the same times, so they
+/// all see it together, with no server.
+const SLEIGH_WINDOW: u64 = 5 * 3600;
+/// Mixed into the window number; change it and every install moves to a new schedule.
+const SLEIGH_SEED: u64 = 0x5_1E16_C0DE;
+
+/// When the shared sleigh comes in window `n`: somewhere from one to four hours in,
+/// so two in a row are always at least two hours apart (at most eight).
+fn sleigh_in_window(n: u64) -> u64 {
+    // splitmix64
+    let mut z = n.wrapping_add(SLEIGH_SEED).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    n * SLEIGH_WINDOW + 3600 + z % (3 * 3600)
+}
+
+/// The first shared sleigh strictly after `t`.
+fn next_shared_sleigh(t: u64) -> u64 {
+    let n = t / SLEIGH_WINDOW;
+    let here = sleigh_in_window(n);
+    if here > t { here } else { sleigh_in_window(n + 1) }
 }
 
 fn unix_now() -> u64 {
@@ -166,6 +193,10 @@ pub struct Shared {
     admin: Vec<Admin>,
     /// finds to take out of the yard, and how many windows have looked for one
     remove: Vec<(&'static Item, u8)>,
+    /// presents stay shut once the yard is full (`config::YARD_LIMIT`)
+    limit: bool,
+    /// a present was clicked in a full yard: the settings window should explain
+    want_limit_help: bool,
 }
 
 /// What a dev build's admin panel can ask of the yard.
@@ -201,22 +232,22 @@ impl Shared {
             fast,
             ink: Ink::new(),
             next_id: 1,
+            limit: true,
+            want_limit_help: false,
         };
-        let now = unix_now();
-        let due = sh.saved.next_sleigh;
+        // `sleigh_in` is a countdown for the odd sleigh off the shared clock (a new
+        // install's first, a dev command, fast mode); the rest come at `next_sleigh`.
+        // One that came by while the yard was off is missed, like everyone else's.
         sh.sleigh_in = if fast {
             8.0
-        } else if due > now {
-            (due - now) as f32
-        } else if due == 0 {
+        } else if sh.saved.next_sleigh == 0 {
             // the very first time (a new install, or the update that brings the yard):
             // the sleigh comes right away, so there's something to open
             6.0
         } else {
-            // it came by while the yard was off: soon, but not the moment it starts
-            60.0 * (2.0 + 13.0 * sh.rng.next())
+            f32::INFINITY
         };
-        sh.saved.next_sleigh = now + sh.sleigh_in as u64;
+        sh.saved.next_sleigh = next_shared_sleigh(unix_now());
         sh
     }
 
@@ -265,15 +296,6 @@ impl Shared {
         }
     }
 
-    /// Seconds until the sleigh comes again: about five hours, give or take two.
-    fn sleigh_gap(&mut self) -> f32 {
-        if self.fast {
-            30.0
-        } else {
-            3600.0 * (3.0 + 4.0 * self.rng.next())
-        }
-    }
-
     /// Note something found in a present, for the collection.
     fn discover(&mut self, what: &str) {
         if !self.saved.found.iter().any(|f| f == what) {
@@ -282,22 +304,37 @@ impl Shared {
         }
     }
 
-    /// What the next present holds: now and then a snowman, otherwise something from
-    /// a day of the calendar that has come, five times likelier if it's not found yet.
+    /// What the next present holds. Until today's find turns up, every present has the
+    /// same fair shot at it (`TODAY_CHANCE`), on the first of December or the
+    /// twenty-fourth: about two in five sleighs, four days in five. Likely, never sure.
+    /// Otherwise now and then a snowman, or something from an earlier day of the
+    /// calendar, five times likelier if it's not found yet.
     /// No limits: the yard can fill up as much as it likes.
     fn pick_find(&self, rng: &mut Rng) -> &'static Item {
-        if rng.next() < 0.2 {
-            return &advent::SNOWMAN;
-        }
+        const TODAY_CHANCE: f32 = 0.25;
         let cal = advent::calendar(advent::season_year());
         let open = &cal[..advent::open_days().min(cal.len())];
         let saved = &self.saved;
         let have = |k: &str| saved.found.iter().any(|f| f == k);
+        // today's is still out there: it gets its own draw, and none of the rest
+        let hunting = open.last().filter(|it| !have(it.key));
+        if let Some(today) = hunting {
+            if rng.next() < TODAY_CHANCE {
+                return today;
+            }
+        }
+        if rng.next() < 0.2 {
+            return &advent::SNOWMAN;
+        }
         let weights: Vec<f32> = open
             .iter()
-            .map(|it| if have(it.key) { 1.0 } else { 5.0 })
+            .map(|it| if hunting.is_some_and(|t| t.key == it.key) { 0.0 } else if have(it.key) { 1.0 } else { 5.0 })
             .collect();
         let total: f32 = weights.iter().sum();
+        if total <= 0.0 {
+            // the first day, still hunting: nothing else is out yet
+            return &advent::SNOWMAN;
+        }
         let mut v = rng.next() * total;
         for (it, w) in open.iter().zip(&weights) {
             if v < *w {
@@ -305,7 +342,22 @@ impl Shared {
             }
             v -= w;
         }
-        open[open.len() - 1]
+        open.iter().zip(&weights).rev().find(|(_, w)| **w > 0.0).map_or(&advent::SNOWMAN, |(it, _)| it)
+    }
+
+    pub fn set_limit(&mut self, on: bool) {
+        self.limit = on;
+    }
+
+    /// The limit is on and the yard holds as much as it's allowed to.
+    fn full(&self) -> bool {
+        let s = &self.saved;
+        self.limit && s.things.len() + s.critters.len() + s.snowmen.len() >= crate::config::YARD_LIMIT
+    }
+
+    /// True once after a present was clicked in a full yard.
+    pub fn take_limit_help(&mut self) -> bool {
+        std::mem::take(&mut self.want_limit_help)
     }
 
     pub fn set_palette(&mut self, p: &[[u8; 3]]) {
@@ -338,9 +390,17 @@ impl Shared {
         let mut sleigh = None;
         if !busy_sleigh {
             self.sleigh_in -= dt;
-            if self.sleigh_in <= 0.0 {
-                self.sleigh_in = self.sleigh_gap();
-                self.saved.next_sleigh = unix_now() + self.sleigh_in as u64;
+            // by the wall clock, not by counting frames, so sleep and hibernate
+            // can't push this install out of step with everyone else
+            let now = unix_now();
+            let shared = !self.fast && now >= self.saved.next_sleigh;
+            if self.sleigh_in <= 0.0 || shared {
+                if self.fast {
+                    self.sleigh_in = 30.0;
+                } else {
+                    self.sleigh_in = f32::INFINITY;
+                    self.saved.next_sleigh = next_shared_sleigh(now);
+                }
                 self.save_due = true;
                 sleigh = pick(&mut self.rng);
             }
@@ -543,6 +603,8 @@ struct Gift {
     lid: (f32, f32, f32),
     lid_v: (f32, f32, f32),
     hover: Spring,
+    /// seconds left of a "not yet" shake (clicked while the yard is full)
+    nope: f32,
 }
 
 impl Gift {
@@ -911,6 +973,7 @@ fn new_gift(id: u32, x: f32, y: f32, rarity: u8, seed: u32, w: f32) -> Gift {
         lid: (0.0, 0.0, 0.0),
         lid_v: (0.0, 0.0, 0.0),
         hover: Spring::default(),
+        nope: 0.0,
     }
 }
 
@@ -1318,6 +1381,13 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                     *lively = true;
                 }
                 g.rot += (g.settle - g.rot) * (1.0 - (-dt * 6.0).exp());
+                if g.nope > 0.0 {
+                    // a quick side-to-side "not yet", dying away
+                    g.nope = (g.nope - dt).max(0.0);
+                    let k = (g.nope / 0.7).powf(0.8);
+                    g.rot = g.settle + ((0.7 - g.nope) * 34.0).sin() * 0.16 * k;
+                    *lively = true;
+                }
                 // snow collects on the lid while it's snowing
                 if g.state == GState::Land {
                     g.cap = (g.cap + dt * (c.s.amount / 100.0).min(3.0) * c.s.pile_rate.min(3.0) / 400.0).min(1.0);
@@ -1492,8 +1562,9 @@ pub fn contents() -> Vec<(&'static Item, usize)> {
     for _ in &s.snowmen {
         add(Some(&advent::SNOWMAN));
     }
-    // in calendar order, snowmen last
-    let order = |it: &Item| advent::all().position(|i| i.key == it.key).unwrap_or(usize::MAX);
+    // by this year's day (the menorah moves), snowmen last
+    let cal = advent::calendar(advent::season_year());
+    let order = |it: &Item| cal.iter().position(|i| i.key == it.key).unwrap_or(usize::MAX);
     out.sort_by_key(|(it, _)| order(it));
     out
 }
@@ -1959,9 +2030,18 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
         if let (Some((tgt, _)), Some(cp)) = (hov, y.cur) {
             match tgt {
                 Target::Gift(id) => {
-                    if let Some(g) = y.gifts.iter_mut().find(|g| g.id == id) {
-                        g.state = GState::Open;
-                        g.open_t = 0.0;
+                    let full = sh.full();
+                    if let Some(g) = y.gifts.iter_mut().find(|g| g.id == id && g.state != GState::Open) {
+                        if full {
+                            // no room: it shakes its head, and settings says why
+                            if g.nope <= 0.0 {
+                                sh.want_limit_help = true;
+                            }
+                            g.nope = 0.7;
+                        } else {
+                            g.state = GState::Open;
+                            g.open_t = 0.0;
+                        }
                     }
                 }
                 Target::Pet(id) => {

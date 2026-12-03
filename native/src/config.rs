@@ -205,12 +205,25 @@ pub struct Settings {
 #[serde(default)]
 pub struct Yard {
     pub enabled: bool,
+    /// Presents wait unopened once the yard holds `YARD_LIMIT` things, so it can't
+    /// grow until it slows the computer down.
+    pub limit: bool,
 }
+
+/// How many things (snowmen, animals, decorations) the yard holds with the limit on.
+pub const YARD_LIMIT: usize = 60;
 
 impl Default for Yard {
     fn default() -> Self {
-        Yard { enabled: true }
+        Yard { enabled: true, limit: true }
     }
+}
+
+/// Where the overlay leaves word for the settings window to show the yard limit (a
+/// present was clicked in a full yard). The window takes it whenever it looks, open
+/// already or just starting.
+pub fn yard_full_flag() -> PathBuf {
+    config_dir().join("yard-full")
 }
 
 impl Default for Settings {

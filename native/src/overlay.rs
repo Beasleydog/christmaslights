@@ -1027,6 +1027,7 @@ impl App {
         }
         self.snow.apply(&new.snow_layer());
         self.snow.set_yard(new.yard.enabled);
+        self.snow.yard.set_limit(new.yard.limit);
         self.snow.yard.set_palette(&new.palette.colors(&new.custom_colors));
         if layout {
             self.rebuild();
@@ -1306,6 +1307,7 @@ pub fn run() {
         let pal = app.settings.palette.colors(&app.settings.custom_colors);
         app.snow.yard.set_palette(&pal);
         app.snow.set_yard(app.settings.yard.enabled);
+        app.snow.yard.set_limit(app.settings.yard.limit);
         app.add_tray();
         app.housekeeping();
         app.rebuild();
@@ -1359,6 +1361,12 @@ pub fn run() {
                     app.snow.save_yard();
                     break 'main;
                 }
+            }
+            if app.snow.yard.take_limit_help() {
+                // a present was clicked in a full yard: settings explains, at the limit
+                let _ = std::fs::create_dir_all(config::config_dir());
+                let _ = std::fs::write(config::yard_full_flag(), b"");
+                app.show_settings();
             }
 
             let now = Instant::now();

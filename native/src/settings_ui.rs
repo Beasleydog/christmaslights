@@ -191,6 +191,14 @@ struct SettingsApp {
     snow_advanced: bool,
     titlebar_done: bool,
     yard: Option<YardView>,
+    /// when the overlay's "yard is full" note was last looked for
+    flag_check: Instant,
+    /// the "yard is full" explanation is up
+    limit_help: bool,
+    /// bring the yard limit into view on the next frame of the Yard page
+    scroll_to_room: bool,
+    /// when the limit setting was last pointed out (it glows for a moment)
+    room_flash: Option<Instant>,
 }
 
 /// The Yard page's pictures and what it last read from yard.json.
@@ -325,6 +333,10 @@ impl SettingsApp {
             snow_advanced: false,
             yard: None,
             titlebar_done: false,
+            flag_check: Instant::now() - Duration::from_secs(1),
+            limit_help: false,
+            scroll_to_room: false,
+            room_flash: None,
         }
     }
 
@@ -1032,8 +1044,36 @@ impl SettingsApp {
 
         // ---- what's out there now, each kind with a button to take one away
         let total: usize = view.contents.iter().map(|r| r.1).sum();
-        section(ui, "In your yard", &if total == 1 { "1 thing".to_string() } else { format!("{total} things") });
+        let limit = &mut self.s.yard.limit;
+        let things = if total == 1 { "1 thing".to_string() } else { format!("{total} things") };
+        if self.scroll_to_room {
+            self.scroll_to_room = false;
+            ui.scroll_to_rect(Rect::from_min_size(ui.cursor().min - vec2(0.0, 16.0), vec2(1.0, 1.0)), Some(egui::Align::TOP));
+        }
+        section(ui, "In your yard", &if *limit { format!("{total} of {}", config::YARD_LIMIT) } else { things });
+        let flash = self.room_flash.map(|t| t.elapsed().as_secs_f32()).filter(|t| *t < 2.6);
+        if flash.is_none() {
+            self.room_flash = None;
+        }
         card(ui, |ui| {
+            // the limit, glowing for a moment when a full yard sent you here
+            let top = ui.cursor().min;
+            setting_row(
+                ui,
+                &format!("Keep the yard to {} things", config::YARD_LIMIT),
+                "Presents wait until there's room",
+                limit,
+            );
+            if let Some(t) = flash {
+                let a = if t < 1.2 { 1.0 } else { 1.0 - (t - 1.2) / 1.4 };
+                let r = Rect::from_min_max(top, pos2(ui.max_rect().right(), ui.cursor().min.y - 6.0)).expand2(vec2(8.0, 6.0));
+                ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(2.0_f32, ACCENT.gamma_multiply(a)), StrokeKind::Outside);
+                ui.ctx().request_repaint();
+            }
+            if *limit && total >= config::YARD_LIMIT {
+                note(ui, "Full. Remove something to open your next present.");
+            }
+            divider(ui);
             if view.contents.is_empty() {
                 para(ui, "Nothing yet. What you find in presents ends up here.");
                 return;
@@ -1224,6 +1264,43 @@ impl SettingsApp {
                 });
             }
         });
+    }
+
+    /// Why a present wouldn't open: the yard is full. Make room, or lift the limit.
+    fn yard_full_popup(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::new("yard-full"))
+            .frame(Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(24)))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(RichText::new("Your yard is full").font(semibold(19.0)));
+                para(ui, "Too much in the yard can slow your computer down. Remove something to open this present, or turn off the limit.");
+                ui.add_space(6.0);
+                let mut out = None;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_button(ui, "Make some room", ACCENT, true) {
+                            out = Some(true);
+                        }
+                        if pill_button(ui, "Turn off the limit", TEXT, false) {
+                            out = Some(false);
+                        }
+                    });
+                });
+                out
+            });
+        match modal.inner {
+            Some(keep) => {
+                if !keep {
+                    self.s.yard.limit = false;
+                }
+                self.limit_help = false;
+                self.scroll_to_room = true;
+                self.room_flash = Some(Instant::now());
+            }
+            None if modal.should_close() => self.limit_help = false,
+            None => {}
+        }
     }
 
     fn general_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -1923,6 +2000,18 @@ impl eframe::App for SettingsApp {
             self.running = platform::controller_hwnd().is_some();
             self.last_probe = Instant::now();
         }
+        // a present was clicked in a full yard: go to the limit and say why
+        if self.flag_check.elapsed() > Duration::from_millis(250) {
+            self.flag_check = Instant::now();
+            let flag = config::yard_full_flag();
+            if flag.exists() {
+                let _ = std::fs::remove_file(&flag);
+                self.page = Page::Yard;
+                self.limit_help = true;
+                self.scroll_to_room = true;
+                self.room_flash = Some(Instant::now());
+            }
+        }
 
         egui::SidePanel::left("nav")
             .exact_width(216.0)
@@ -1961,6 +2050,10 @@ impl eframe::App for SettingsApp {
                         });
                     });
             });
+
+        if self.limit_help {
+            self.yard_full_popup(ctx);
+        }
 
         self.push_changes();
         if let Some(at) = self.save_at {
