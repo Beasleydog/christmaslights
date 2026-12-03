@@ -256,8 +256,10 @@ impl Ink {
                     if !s.add {
                         continue;
                     }
-                    // added light is premultiplied: scale the colour by its alpha
-                    br.SetColor(&gfx::color(s.col[0] * s.col[3], s.col[1] * s.col[3], s.col[2] * s.col[3], s.col[3]));
+                    // brush colours are straight alpha (Direct2D premultiplies them itself),
+                    // so the light adds its colour times its strength (kept soft: it
+                    // also lays a little cover over what's behind)
+                    br.SetColor(&gfx::color(s.col[0], s.col[1], s.col[2], s.col[3] * 0.55));
                     fill(dc, br, gpu, &s.kind, self.geos[i].as_ref());
                 }
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
