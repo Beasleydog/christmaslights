@@ -209,7 +209,7 @@ pub struct Yard {
 
 impl Default for Yard {
     fn default() -> Self {
-        Yard { enabled: false }
+        Yard { enabled: true }
     }
 }
 

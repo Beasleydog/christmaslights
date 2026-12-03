@@ -281,6 +281,8 @@ impl Thing {
             let arc = (k * PI).sin() * (40.0 * sc + (f.to.0 - f.from.0).abs() * 0.25);
             self.y = lerp(f.from.1, f.to.1, ease) - arc;
             self.phase += dt * 9.0;
+            // it turns to face the way it's flying as it takes off, not after landing
+            self.turn.step(self.dir, 14.0, 1.0, dt);
             if k >= 1.0 {
                 self.fly = None;
                 self.place(e.pile, sc);
