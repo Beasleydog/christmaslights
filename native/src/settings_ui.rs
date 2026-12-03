@@ -657,7 +657,7 @@ impl SettingsApp {
         let t = self.t();
         let gap = 10.0;
         let avail = ui.available_width();
-        let cols = (((avail + gap) / (200.0 + gap)).floor() as usize).clamp(2, 4);
+        let cols = (((avail + gap) / (190.0 + gap)).floor() as usize).clamp(1, 4);
         let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
         let mut clicked = None;
         for row in PRESETS.chunks(cols) {
@@ -665,7 +665,7 @@ impl SettingsApp {
                 ui.spacing_mut().item_spacing.x = gap;
                 for p in row {
                     let selected = p.matches(&self.s);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 118.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 126.0), Sense::click());
                     let hovered = resp.hovered();
                     if hovered {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -681,8 +681,17 @@ impl SettingsApp {
                     let tp = ui.painter_at(thumb);
                     tp.rect_filled(thumb, CornerRadius::same(8), NIGHT);
                     draw_lights(&tp, thumb, &ps, if live { t } else { 1.7 }, &self.quirks, 0.62);
-                    painter.text(pos2(rect.left() + 12.0, rect.top() + 84.0), Align2::LEFT_CENTER, p.name, semibold(13.5), if selected { ACCENT } else { TEXT });
-                    painter.text(pos2(rect.left() + 12.0, rect.top() + 102.0), Align2::LEFT_CENTER, p.blurb, FontId::proportional(11.5), MUTED);
+                    // name on one line, the blurb on up to two, cut short with … rather than spilling out
+                    let text_w = (rect.width() - 24.0).max(10.0);
+                    let fit = |text: &str, font: FontId, col: Color32, rows: usize| {
+                        let mut job = egui::text::LayoutJob::simple(text.to_string(), font, col, text_w);
+                        job.wrap.max_rows = rows;
+                        job.wrap.overflow_character = Some('…');
+                        ui.fonts(|f| f.layout_job(job))
+                    };
+                    let name_col = if selected { ACCENT } else { TEXT };
+                    painter.galley(pos2(rect.left() + 12.0, rect.top() + 75.0), fit(p.name, semibold(13.5), name_col, 1), name_col);
+                    painter.galley(pos2(rect.left() + 12.0, rect.top() + 94.0), fit(p.blurb, FontId::proportional(11.5), MUTED, 2), MUTED);
                     if resp.clicked() {
                         clicked = Some(p);
                     }
@@ -945,9 +954,9 @@ impl SettingsApp {
 
         section(ui, "How it works", "");
         card(ui, |ui| {
-            hint(ui, "Every few hours a sleigh flies over and drops presents. Click one to open it.");
-            hint(ui, "Each day of December opens up one more thing that can come out of them, and they get better the closer it gets to Christmas. Now and then one holds a snowman.");
-            hint(ui, "Drag anything in the yard to move it, or click it to see what it does.");
+            para(ui, "Every few hours a sleigh flies over and drops presents. Click one to open it.");
+            para(ui, "Each day of December opens up one more thing that can come out of them, and they get better the closer it gets to Christmas. Now and then one holds a snowman.");
+            para(ui, "Drag anything in the yard to move it, or click it to see what it does.");
         });
 
         // ---- the calendar: found ones in full, the rest as shadows, locked till their day
@@ -1049,7 +1058,7 @@ impl SettingsApp {
                     }
                 });
                 let (_, m, day) = crate::advent::today();
-                hint(ui, &format!("{} of 25 days open, {} candles tonight ({}/{})", crate::advent::open_days(), crate::advent::candles(), m, day));
+                para(ui, &format!("{} of 25 days open, {} candles tonight ({}/{})", crate::advent::open_days(), crate::advent::candles(), m, day));
 
                 // one find
                 let items: Vec<(String, &'static str)> = cal
@@ -1147,7 +1156,7 @@ impl SettingsApp {
         section(ui, "Start over", "");
         card(ui, |ui| {
             if !view.confirm_clear {
-                hint(ui, "Clear away every snowman, present and find in the yard. What you've found stays in your collection.");
+                para(ui, "Clear away every snowman, present and find in the yard. What you've found stays in your collection.");
                 if ui.button("Clear the yard").clicked() {
                     view.confirm_clear = true;
                 }
@@ -1569,10 +1578,21 @@ fn field_label(ui: &mut Ui, text: &str) {
 }
 
 fn hint(ui: &mut Ui, text: &str) {
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         ui.add_space(132.0);
-        ui.label(RichText::new(text).size(11.5).color(FAINT));
+        // wraps to what's left of the row, never wider
+        let w = ui.available_width().max(60.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(w);
+            ui.add(egui::Label::new(RichText::new(text).size(11.5).color(FAINT)).wrap());
+        });
     });
+    ui.add_space(2.0);
+}
+
+/// A plain wrapped paragraph across the whole card.
+fn para(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(MUTED)).wrap());
     ui.add_space(2.0);
 }
 

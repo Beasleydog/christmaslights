@@ -1834,25 +1834,26 @@ struct Layer {
 }
 
 /// Everything standing in the yard, back to front: the biggest at the back so the
-/// smaller ones in front of them stay in sight, and whatever's being carried on top.
-/// Ties keep the order things arrived in, so nothing flickers.
+/// smaller ones in front of them stay in sight, then the presents (never hidden),
+/// and whatever's being carried on top. Ties keep the order things arrived in, so
+/// nothing flickers.
 fn layers(y: &Win, sc: f32) -> Vec<Layer> {
     let mut out = Vec::with_capacity(y.gifts.len() + y.things.len() + y.men.len() + y.pets.len());
     for g in &y.gifts {
         let b = g.bottom();
         let rect = [g.x - g.w * 0.62, b - g.h() * 1.55, g.x + g.w * 0.62, if g.y0.is_nan() { b } else { b.min(g.y0) }];
-        out.push((Layer { what: Target::Gift(g.id), rect, live: g.state == GState::Land }, false));
+        out.push((Layer { what: Target::Gift(g.id), rect, live: g.state == GState::Land }, 1u8));
     }
     for t in &y.things {
-        out.push((Layer { what: Target::Thing(t.id), rect: t.rect(sc), live: true }, t.held));
+        out.push((Layer { what: Target::Thing(t.id), rect: t.rect(sc), live: true }, if t.held { 2 } else { 0 }));
     }
     for m in &y.men {
-        out.push((Layer { what: Target::Man(m.id), rect: m.rect(), live: m.alive() && m.born >= 1.0 }, m.held));
+        out.push((Layer { what: Target::Man(m.id), rect: m.rect(), live: m.alive() && m.born >= 1.0 }, if m.held { 2 } else { 0 }));
     }
     for p in &y.pets {
         let u = sc * p.size();
         let hl = p.breed.half_len() * u + 6.0 * u;
-        out.push((Layer { what: Target::Pet(p.id), rect: [p.x - hl, p.y - p.breed.height() * u, p.x + hl, p.y], live: !p.feet.busy() }, p.held));
+        out.push((Layer { what: Target::Pet(p.id), rect: [p.x - hl, p.y - p.breed.height() * u, p.x + hl, p.y], live: !p.feet.busy() }, if p.held { 2 } else { 0 }));
     }
     let area = |r: &[f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
     out.sort_by(|a, b| a.1.cmp(&b.1).then(area(&b.0.rect).total_cmp(&area(&a.0.rect))));
