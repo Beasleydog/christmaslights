@@ -86,6 +86,12 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             push(Ev::TaskbarCreated);
             LRESULT(0)
         }
+        // asked to close from outside (taskkill without /F, a task manager): quit the
+        // whole app the normal way, yard saved, instead of losing just this window
+        WM_CLOSE => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -132,6 +138,11 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // a light strip or snow window told to close: the whole app quits, as above
+        WM_CLOSE => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -1028,6 +1039,7 @@ impl App {
         self.snow.apply(&new.snow_layer());
         self.snow.set_yard(new.yard.enabled);
         self.snow.yard.set_limit(new.yard.limit);
+        self.snow.yard.set_sounds(new.yard.sounds);
         self.snow.yard.set_palette(&new.palette.colors(&new.custom_colors));
         if layout {
             self.rebuild();
@@ -1308,6 +1320,7 @@ pub fn run() {
         app.snow.yard.set_palette(&pal);
         app.snow.set_yard(app.settings.yard.enabled);
         app.snow.yard.set_limit(app.settings.yard.limit);
+        app.snow.yard.set_sounds(app.settings.yard.sounds);
         app.add_tray();
         app.housekeeping();
         app.rebuild();

@@ -1,8 +1,9 @@
 //! The snow yard: life in the drift along the bottom of the screen.
 //!
 //! - Now and then a sleigh flies over and drops presents that plunge into the snow.
-//!   Click one to open it: what's inside is shown off big in the middle of the screen,
-//!   then shrinks and flies down to its place in the yard. What a present can hold
+//!   Click one to open it (`reveal`): it flies up to the middle of the screen, pops
+//!   open, and a reel of the calendar's finds spins to a stop on what was inside,
+//!   which then shrinks and flies down to its place in the yard. What a present can hold
 //!   comes from the advent calendar (`advent`): one new find for each day of December.
 //! - The finds stay: animals walk the drift, little creatures hop and waddle about,
 //!   decorations stand in the snow and glow. Everything can be picked up and moved,
@@ -25,6 +26,9 @@ use crate::snowman;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+
+#[path = "reveal.rs"]
+mod reveal;
 
 // ---- clicking ---------------------------------------------------------------------------
 //
@@ -197,6 +201,10 @@ pub struct Shared {
     limit: bool,
     /// a present was clicked in a full yard: the settings window should explain
     want_limit_help: bool,
+    /// the reel's grey shadows, on the GPU
+    reveal_imgs: reveal::Imgs,
+    /// the reel ticks and chimes
+    sounds: bool,
 }
 
 /// What a dev build's admin panel can ask of the yard.
@@ -234,6 +242,8 @@ impl Shared {
             next_id: 1,
             limit: true,
             want_limit_help: false,
+            reveal_imgs: reveal::Imgs::default(),
+            sounds: true,
         };
         // `sleigh_in` is a countdown for the odd sleigh off the shared clock (a new
         // install's first, a dev command, fast mode); the rest come at `next_sleigh`.
@@ -349,6 +359,14 @@ impl Shared {
         self.limit = on;
     }
 
+    /// Sounds on or off; off cuts short anything playing.
+    pub fn set_sounds(&mut self, on: bool) {
+        if self.sounds && !on {
+            crate::sound::stop_all();
+        }
+        self.sounds = on;
+    }
+
     /// The limit is on and the yard holds as much as it's allowed to.
     fn full(&self) -> bool {
         let s = &self.saved;
@@ -426,7 +444,8 @@ pub struct Win {
     things: Vec<Thing>,
     bits: Vec<Bit>,
     unwraps: Vec<Unwrap>,
-    rays: Vec<Ray>,
+    /// a present being opened in the middle of the screen
+    reveal: Option<reveal::Reveal>,
     sleigh: Option<Sleigh>,
     cur: Option<(f32, f32)>,
     prev: Option<(f32, f32)>,
@@ -450,7 +469,7 @@ impl Win {
             things: vec![],
             bits: vec![],
             unwraps: vec![],
-            rays: vec![],
+            reveal: None,
             sleigh: None,
             cur: None,
             prev: None,
@@ -575,7 +594,6 @@ impl Man {
 enum GState {
     Fall,
     Land,
-    Open,
 }
 
 struct Gift {
@@ -598,10 +616,6 @@ struct Gift {
     state: GState,
     sink: Spring,
     cap: f32,
-    open_t: f32,
-    lid_on: bool,
-    lid: (f32, f32, f32),
-    lid_v: (f32, f32, f32),
     hover: Spring,
     /// seconds left of a "not yet" shake (clicked while the yard is full)
     nope: f32,
@@ -613,9 +627,6 @@ impl Gift {
     }
     fn bottom(&self) -> f32 {
         self.y + self.sink.x
-    }
-    fn shake_time(&self) -> f32 {
-        [0.45, 0.7, 1.0, 1.4][self.rarity.min(3) as usize]
     }
 }
 
@@ -746,6 +757,9 @@ struct Unwrap {
     t: f32,
     /// its first time out of a present
     new: bool,
+    /// shown off already (by the reel): it starts down from here, (x, ground y, size
+    /// multiple), at `SHOW_HOLD`
+    start: Option<(f32, f32, f32)>,
 }
 
 /// When a shown-off find reaches the middle, starts back down, and arrives, s.
@@ -786,17 +800,14 @@ fn show_path(u: &Unwrap, w: f32, hgt: f32, sc: f32) -> (f32, f32, f32, f32) {
         let bob = (s * 3.2).sin() * 5.0 * sc;
         (mid.0, mid.1 + bob, big * (1.0 + 0.03 * (s * 4.0).sin()), 1.0)
     } else {
+        let (mid, big) = match u.start {
+            Some((x, y, k)) => ((x, y), k),
+            None => (mid, big),
+        };
         let k = smoothstep(SHOW_HOLD, SHOW_END, t);
         let arc = (k * PI).sin() * 60.0 * sc;
         (lerp(mid.0, u.to.0, k), lerp(mid.1, u.to.1, k) - arc, lerp(big, 1.0, k), 1.0 - k)
     }
-}
-
-struct Ray {
-    x: f32,
-    y: f32,
-    t: f32,
-    rarity: u8,
 }
 
 struct Sleigh {
@@ -834,6 +845,8 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     if yards.is_empty() {
         return;
     }
+    // fresh windows: no reveal is running, so no shadows are needed
+    sh.reveal_imgs = reveal::Imgs::default();
     let saved = sh.saved.clone();
     let last = yards.len() - 1;
     for m in &saved.snowmen {
@@ -888,10 +901,9 @@ pub fn snapshot(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
             }
             snowmen.push(SavedMan { mon: wi, x: m.x / w, r: [m.r[0] / sc, m.r[1] / sc, m.r[2] / sc], parts: m.parts });
         }
-        for g in &y.gifts {
-            if g.state == GState::Open {
-                continue;
-            }
+        // a present being opened is still a present until the reel stops
+        let opening = y.reveal.as_ref().and_then(|r| r.unopened());
+        for g in y.gifts.iter().chain(opening) {
             gifts.push(SavedGift { mon: wi, x: g.x / w, find: g.find.map(|i| i.key.to_string()).unwrap_or_default(), rarity: g.rarity, seed: g.seed, w: g.w / sc, cap: g.cap });
         }
     }
@@ -942,6 +954,7 @@ pub fn clear_all(sh: &mut Shared, yards: &mut [&mut Win], hwnds: &[isize]) {
         release(y, h);
         **y = Win::new();
     }
+    sh.reveal_imgs = reveal::Imgs::default();
     sh.saved.critters.clear();
     sh.saved.snowmen.clear();
     sh.saved.gifts.clear();
@@ -968,10 +981,6 @@ fn new_gift(id: u32, x: f32, y: f32, rarity: u8, seed: u32, w: f32) -> Gift {
         state: GState::Fall,
         sink: Spring::default(),
         cap: 0.0,
-        open_t: 0.0,
-        lid_on: true,
-        lid: (0.0, 0.0, 0.0),
-        lid_v: (0.0, 0.0, 0.0),
         hover: Spring::default(),
         nope: 0.0,
     }
@@ -1111,6 +1120,7 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
     step_sleigh(sh, y, &mut rng, c, &mut lively);
     step_men(sh, y, pile, puffs, &mut rng, c, &mut lively);
     step_gifts(sh, y, pile, puffs, &mut rng, c, &mut lively);
+    reveal::step(sh, y, pile, &mut rng, c, &mut lively);
     step_pets(y, pile, &mut rng, c, &mut lively);
     step_things(sh, y, pile, puffs, &mut rng, c, &mut lively);
     step_bits(sh, y, pile, &mut rng, c, &mut lively);
@@ -1324,7 +1334,6 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
 
 fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
     let (dt, sc) = (c.dt, c.sc);
-    let mut rewards: Vec<(f32, f32, Option<&'static Item>)> = Vec::new();
     for gi in 0..y.gifts.len() {
         let g = &mut y.gifts[gi];
         match g.state {
@@ -1359,7 +1368,7 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                     sh.save_due = true;
                 }
             }
-            GState::Land | GState::Open => {
+            GState::Land => {
                 let surf = pile.support_y(g.x - g.w * 0.45, g.x + g.w * 0.45);
                 // buried deeper than any snow here could explain: the floor moved up under
                 // it (a taskbar appeared, the screen changed), so it sits on the new floor
@@ -1389,64 +1398,13 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                     *lively = true;
                 }
                 // snow collects on the lid while it's snowing
-                if g.state == GState::Land {
-                    g.cap = (g.cap + dt * (c.s.amount / 100.0).min(3.0) * c.s.pile_rate.min(3.0) / 400.0).min(1.0);
-                }
+                g.cap = (g.cap + dt * (c.s.amount / 100.0).min(3.0) * c.s.pile_rate.min(3.0) / 400.0).min(1.0);
                 g.hover.step(if y.hover == Some(Target::Gift(g.id)) { 1.0 } else { 0.0 }, 18.0, 0.6, dt);
                 if g.hover.x > 0.01 && g.hover.x < 0.99 {
                     *lively = true;
                 }
             }
         }
-        if g.state == GState::Open {
-            *lively = true;
-            let before = g.open_t;
-            g.open_t += dt;
-            let st = g.shake_time();
-            if g.open_t < st {
-                let ramp = g.open_t / st;
-                g.rot = g.settle + (g.open_t * 38.0).sin() * 0.09 * ramp;
-            } else if before < st {
-                // pop!
-                g.lid_on = false;
-                let side = if rng.next() < 0.5 { -1.0 } else { 1.0 };
-                g.lid = (0.0, 0.0, 0.0);
-                g.lid_v = (side * 90.0 * sc, -540.0 * sc, side * 7.0);
-                let top = g.bottom() - g.h();
-                let mut cols = sh.palette.clone();
-                if g.rarity >= 2 {
-                    cols.push(hex(0xe3b34c));
-                    cols.push(hex(0xfff3c4));
-                }
-                confetti(&mut y.bits, rng, g.x, top, 26 + 14 * g.rarity as usize, &cols, sc);
-                sparkle(&mut y.bits, rng, g.x, top, 8 + 6 * g.rarity as usize, g.w * 0.5, &cols, sc);
-                if g.cap > 0.05 {
-                    for _ in 0..(g.cap * 14.0) as usize {
-                        puffs.push(Puff { x: g.x + (rng.next() - 0.5) * g.w, y: top, vx: (rng.next() - 0.5) * 200.0 * sc, vy: -(80.0 + 200.0 * rng.next()) * sc, r: (0.9 + 1.4 * rng.next()) * sc });
-                    }
-                    g.cap = 0.0;
-                }
-                if g.rarity >= 2 {
-                    y.rays.push(Ray { x: g.x, y: top, t: 0.0, rarity: g.rarity });
-                }
-                rewards.push((g.x, top, g.find));
-            }
-            if !g.lid_on {
-                g.lid_v.1 += 1100.0 * sc * dt;
-                g.lid.0 += g.lid_v.0 * dt;
-                g.lid.1 += g.lid_v.1 * dt;
-                g.lid.2 += g.lid_v.2 * dt;
-            }
-        }
-    }
-    let before = y.gifts.len();
-    y.gifts.retain(|g| g.state != GState::Open || g.open_t < g.shake_time() + 2.6);
-    if y.gifts.len() != before {
-        sh.save_due = true;
-    }
-    for (x, top, find) in rewards {
-        give_reward(sh, y, pile, rng, c, x, top, find);
-        sh.save_due = true;
     }
 }
 
@@ -1466,7 +1424,7 @@ fn give_reward(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx
     let side = if rng.next() < 0.5 { -1.0 } else { 1.0 };
     let tx = (x + side * (half + 34.0 * sc)).clamp(half + 20.0 * sc, c.w - half - 20.0 * sc);
     let ty = pile.support_y(tx - half * 0.5, tx + half * 0.5);
-    y.unwraps.push(Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, top), to: (tx, ty), t: 0.0, new });
+    y.unwraps.push(Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, top), to: (tx, ty), t: 0.0, new, start: None });
 }
 
 /// Carry out an admin command in this window.
@@ -1478,7 +1436,7 @@ fn run_admin(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, 
             sh.discover(item.key);
         }
         let ty = pile.support_y(x - 4.0 * sc, x + 4.0 * sc);
-        let u = Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, ty), to: (x, ty), t: SHOW_END, new: false };
+        let u = Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, ty), to: (x, ty), t: SHOW_END, new: false, start: None };
         arrive(sh, y, pile, rng, c, &u);
     };
     match cmd {
@@ -1819,7 +1777,7 @@ fn start_the_sleigh(y: &mut Win, rng: &mut Rng, c: &Ctx) {
     let x = if dir > 0.0 { -sleigh::RIGHT * k - 30.0 * sc } else { c.w + sleigh::RIGHT * k + 30.0 * sc };
     // drop one to three presents, spaced out, not on top of anything
     let mut drops: Vec<f32> = Vec::new();
-    let waiting = y.gifts.iter().filter(|g| g.state != GState::Open).count();
+    let waiting = y.gifts.len() + y.reveal.is_some() as usize;
     let n = (1 + (rng.next() * 2.6) as usize).min(6usize.saturating_sub(waiting));
     for _ in 0..n {
         for _ in 0..12 {
@@ -1936,14 +1894,6 @@ fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &C
     if !y.bits.is_empty() {
         *lively = true;
     }
-    for r in y.rays.iter_mut() {
-        r.t += dt;
-    }
-    y.rays.retain(|r| r.t < 2.2);
-    if !y.rays.is_empty() {
-        *lively = true;
-    }
-
     // finds out of presents being shown off, then put down
     let mut i = 0;
     while i < y.unwraps.len() {
@@ -1976,7 +1926,7 @@ fn layers(y: &Win, sc: f32) -> Vec<Layer> {
     for g in &y.gifts {
         let b = g.bottom();
         let rect = [g.x - g.w * 0.62, b - g.h() * 1.55, g.x + g.w * 0.62, if g.y0.is_nan() { b } else { b.min(g.y0) }];
-        out.push((Layer { what: Target::Gift(g.id), rect, live: g.state == GState::Land }, 1u8));
+        out.push((Layer { what: Target::Gift(g.id), rect, live: g.state == GState::Land && y.reveal.is_none() }, 1u8));
     }
     for t in &y.things {
         out.push((Layer { what: Target::Thing(t.id), rect: t.rect(sc), live: true }, if t.held { 2 } else { 0 }));
@@ -2031,16 +1981,18 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
             match tgt {
                 Target::Gift(id) => {
                     let full = sh.full();
-                    if let Some(g) = y.gifts.iter_mut().find(|g| g.id == id && g.state != GState::Open) {
+                    if let Some(gi) = y.gifts.iter().position(|g| g.id == id) {
                         if full {
                             // no room: it shakes its head, and settings says why
+                            let g = &mut y.gifts[gi];
                             if g.nope <= 0.0 {
                                 sh.want_limit_help = true;
                             }
                             g.nope = 0.7;
-                        } else {
-                            g.state = GState::Open;
-                            g.open_t = 0.0;
+                        } else if y.reveal.is_none() {
+                            let g = y.gifts.remove(gi);
+                            y.hover = None;
+                            reveal::start(sh, y, g, rng, c);
                         }
                     }
                 }
@@ -2217,9 +2169,6 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     let pal = &sh.palette;
     let line = 1.25 * sc;
 
-    for r in &y.rays {
-        draw_rays(ink, gpu, r, sc);
-    }
     for layer in layers(y, sc) {
         let _t = crate::timing::span(match layer.what {
             Target::Gift(_) => "yard.draw.gift",
@@ -2295,6 +2244,9 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     let ink = &mut sh.ink;
     let pal = &sh.palette;
     let line = 1.25 * sc;
+    if let Some(r) = &y.reveal {
+        reveal::draw(r, ink, &mut sh.reveal_imgs, gpu, c, pal, y.t, candles);
+    }
     for u in &y.unwraps {
         let (x, gy, k, show) = show_path(u, c.w, c.h, sc);
         let col = |i: usize| if pal.is_empty() { hex(0xc23a2f) } else { pal[i % pal.len()] };
@@ -2312,7 +2264,7 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
             }
             ink.flush(gpu);
         }
-        draw_find(ink, gpu, u.item.find, (x, gy), k, sc, line, pal, y.t, u.seed, candles);
+        draw_find(ink, gpu, u.item.find, (x, gy), k, sc, line, pal, y.t, u.seed, candles, 1.0);
     }
     if let Some(s) = &y.sleigh {
         sleigh::draw(ink, gpu, s.xf(sc), line, s.t, s.phase, s.wave.x, pal);
@@ -2352,24 +2304,24 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
 
 /// A find standing at `at` (ground under its middle), `k` times life size.
 #[allow(clippy::too_many_arguments)]
-fn draw_find(ink: &mut Ink, gpu: &Gpu, f: Find, at: (f32, f32), k: f32, sc: f32, line: f32, pal: &[Rgba], t: f32, seed: u32, candles: u8) {
+fn draw_find(ink: &mut Ink, gpu: &Gpu, f: Find, at: (f32, f32), k: f32, sc: f32, line: f32, pal: &[Rgba], t: f32, seed: u32, candles: u8, fade: f32) {
     match f {
         Find::Thing(d) => {
             let u = sc * decor::UNIT * k;
-            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(0x24170f), line * k.sqrt(), 1.0);
+            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(0x24170f), line * k.sqrt(), fade);
             let p = decor::Pose { t, candles, ..decor::Pose::still(seed) };
             decor::draw(ink, gpu, d, &p, pal);
         }
         Find::Pet(b) => {
             let u = sc * Pet::size_of(b) * k;
-            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(0x24170f), line * k.sqrt(), 1.0);
+            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(0x24170f), line * k.sqrt(), fade);
             let p = critter::Pose { seed, t, blink: (t * 0.6).fract() < 0.04, ..Default::default() };
             critter::draw(ink, gpu, b, &p, false);
         }
         Find::Snowman => {
             let (r, parts) = snowman::from_gift(seed);
             let u = sc * k;
-            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(snowman::INK), line * k.sqrt(), 1.0);
+            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(snowman::INK), line * k.sqrt(), fade);
             let p = snowman::Pose { t, born: 1.0, twinkle: 1.0, blink: (t * 0.5).fract() < 0.04, ..Default::default() };
             snowman::draw(ink, gpu, r, &parts, &p, pal);
         }
@@ -2410,25 +2362,31 @@ fn draw_pet(ink: &mut Ink, gpu: &Gpu, p: &Pet, t: f32, line: f32, sc: f32) {
     critter::draw(ink, gpu, p.breed, &pose, false);
 }
 
-fn draw_rays(ink: &mut Ink, gpu: &Gpu, r: &Ray, sc: f32) {
-    let a = smoothstep(0.0, 0.25, r.t) * (1.0 - smoothstep(1.2, 2.2, r.t));
-    let col = if r.rarity >= 3 { hex(0xffd36b) } else { hex(0xfff3c4) };
-    ink.begin(Xf { x: r.x, y: r.y, ..Xf::ID }, hex(0x000000), 0.0, a);
-    ink.details(true);
-    let len = (90.0 + 40.0 * r.rarity as f32) * sc * (0.6 + 0.4 * smoothstep(0.0, 0.6, r.t));
-    for i in 0..9 {
-        let ang = -PI * (i as f32 + 0.5) / 9.0 + r.t * 0.35;
-        let (s0, c0) = (ang - 0.07).sin_cos();
-        let (s1, c1) = (ang + 0.07).sin_cos();
-        ink.poly(&[(0.0, 0.0), (c0 * len, s0 * len), (c1 * len, s1 * len)], alpha(col, 0.22));
-    }
-    ink.glow(0.0, 0.0, 70.0 * sc, col, 0.9);
-    ink.details(false);
-    ink.flush(gpu);
+fn draw_gift(ink: &mut Ink, gpu: &Gpu, g: &Gift, pal: &[Rgba], t: f32, line: f32, sc: f32) {
+    let hov = g.hover.x;
+    let look = GiftLook { at: (g.x, g.bottom()), w: g.w, rot: g.rot, grow: 1.0 + 0.05 * hov, glow: hov, body: 1.0, open: false, lid: Some((0.0, 0.0, 0.0, 1.0)) };
+    paint_gift(ink, gpu, g, pal, t, line, sc, &look);
 }
 
-fn draw_gift(ink: &mut Ink, gpu: &Gpu, g: &Gift, pal: &[Rgba], t: f32, line: f32, sc: f32) {
-    let (w, h) = (g.w, g.h());
+/// How to draw a present: where (the middle of its bottom), how big and turned, and
+/// how much of it. An open one shows its inside and has no snow on the lid.
+struct GiftLook {
+    at: (f32, f32),
+    w: f32,
+    rot: f32,
+    grow: f32,
+    /// the legendary one's glow, brighter under the mouse
+    glow: f32,
+    /// the box's alpha; nothing but the lid at 0
+    body: f32,
+    open: bool,
+    /// the lid, moved (x, y, turn) off the box, and its alpha
+    lid: Option<(f32, f32, f32, f32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gift(ink: &mut Ink, gpu: &Gpu, g: &Gift, pal: &[Rgba], t: f32, line: f32, sc: f32, l: &GiftLook) {
+    let (w, h) = (l.w, l.w * 0.74);
     let lh = h * 0.24;
     let pcol = |i: u32| if pal.is_empty() { hex(0xc23a2f) } else { pal[i as usize % pal.len()] };
     let (paper, ribbon, pattern) = match g.rarity {
@@ -2437,96 +2395,92 @@ fn draw_gift(ink: &mut Ink, gpu: &Gpu, g: &Gift, pal: &[Rgba], t: f32, line: f32
         2 => (hex(0x2446a8), hex(0xe3b34c), hex(0xe3b34c)),
         _ => (hex(0x15151c), hex(0xe3b34c), hex(0xe3b34c)),
     };
-    let fade = if g.state == GState::Open { 1.0 - smoothstep(g.shake_time() + 1.4, g.shake_time() + 2.5, g.open_t) } else { 1.0 };
-    let opened = g.state == GState::Open && g.open_t >= g.shake_time();
-    let lift = if g.state == GState::Open && !opened { -((g.open_t * 19.0).sin().abs() * 2.0 * sc * (g.open_t / g.shake_time())) } else { 0.0 };
-    let bottom = g.bottom() + lift + if opened { smoothstep(g.shake_time() + 1.0, g.shake_time() + 2.5, g.open_t) * h * 0.6 } else { 0.0 };
-    let hov = g.hover.x;
-    let grow = 1.0 + 0.05 * hov;
+    // bigger presents get a thicker line, but not in step
+    let line = line * (w / g.w).max(1.0).sqrt();
+    let root = Xf { x: l.at.0, y: l.at.1, ..Xf::ID };
 
     // the legendary one glows from inside, gently, all the time
-    if g.rarity >= 3 && !opened {
-        ink.begin(Xf { x: g.x, y: bottom - h * 0.5, ..Xf::ID }, hex(0), 0.0, fade);
-        ink.glow(0.0, 0.0, w * 1.1, hex(0xffd36b), 0.45 + 0.25 * (t * 2.0).sin() + 0.3 * hov);
+    if g.rarity >= 3 && !l.open && l.body > 0.0 {
+        ink.begin(Xf { x: l.at.0, y: l.at.1 - h * 0.5, ..Xf::ID }, hex(0), 0.0, l.body);
+        ink.glow(0.0, 0.0, w * 1.1, hex(0xffd36b), 0.45 + 0.25 * (t * 2.0).sin() + 0.3 * l.glow);
         ink.flush(gpu);
     }
 
-    let root = Xf { x: g.x, y: bottom, ..Xf::ID };
-    ink.begin(root, hex(0x24170f), line, fade);
-    ink.rotate(g.rot);
-    ink.scale(grow, grow);
-    // box
-    ink.rect(-w * 0.5, -h, w, h, 1.5 * sc, paper);
-    ink.details(true);
-    match g.rarity {
-        0 => {
-            for row in 0..3 {
-                for col in 0..4 {
-                    let x = -w * 0.5 + w * (0.14 + col as f32 * 0.24) + if row % 2 == 1 { w * 0.12 } else { 0.0 };
-                    if x > w * 0.46 {
-                        continue;
+    ink.begin(root, hex(0x24170f), line, 1.0);
+    ink.rotate(l.rot);
+    ink.scale(l.grow, l.grow);
+    if l.body > 0.0 {
+        ink.fade = l.body;
+        // box
+        ink.rect(-w * 0.5, -h, w, h, 1.5 * sc, paper);
+        ink.details(true);
+        match g.rarity {
+            0 => {
+                for row in 0..3 {
+                    for col in 0..4 {
+                        let x = -w * 0.5 + w * (0.14 + col as f32 * 0.24) + if row % 2 == 1 { w * 0.12 } else { 0.0 };
+                        if x > w * 0.46 {
+                            continue;
+                        }
+                        ink.circle(x, -h * (0.2 + row as f32 * 0.3), w * 0.045, pattern);
                     }
-                    ink.circle(x, -h * (0.2 + row as f32 * 0.3), w * 0.045, pattern);
+                }
+            }
+            1 => {
+                for k in 0..5 {
+                    let x = -w * 0.5 + w * (0.08 + k as f32 * 0.21);
+                    ink.rect(x, -h, w * 0.07, h, 0.0, pattern);
+                }
+            }
+            2 => {
+                for k in 0..5u32 {
+                    let x = -w * 0.38 + w * 0.76 * hash(g.seed, 20 + k);
+                    let y = -h * (0.15 + 0.7 * hash(g.seed, 30 + k));
+                    star(ink, x, y, w * 0.06, pattern);
+                }
+            }
+            _ => {
+                // a band of gold light sliding across the black paper
+                let u = ((t * 0.35 + hash(g.seed, 9)) % 1.0) * 1.8 - 0.4;
+                let x0 = -w * 0.5 + u * w;
+                let cl = |x: f32| x.clamp(-w * 0.5, w * 0.5);
+                ink.poly(&[(cl(x0), -h), (cl(x0 + w * 0.16), -h), (cl(x0 + w * 0.16 - w * 0.3), 0.0), (cl(x0 - w * 0.3), 0.0)], alpha(hex(0xe3b34c), 0.28));
+                for k in 0..4u32 {
+                    let x = -w * 0.4 + w * 0.8 * hash(g.seed, 40 + k);
+                    let y = -h * (0.15 + 0.7 * hash(g.seed, 50 + k));
+                    let tw = (t * 2.5 + k as f32 * 1.7).sin().max(0.0);
+                    star(ink, x, y, w * 0.05 * (0.5 + tw), alpha(pattern, 0.5 + 0.5 * tw));
                 }
             }
         }
-        1 => {
-            for k in 0..5 {
-                let x = -w * 0.5 + w * (0.08 + k as f32 * 0.21);
-                ink.rect(x, -h, w * 0.07, h, 0.0, pattern);
-            }
+        ink.rect(-w * 0.09, -h, w * 0.18, h, 0.0, ribbon);
+        ink.rect(-w * 0.5, -h, w * 0.08, h, 0.0, alpha(hex(0xffffff), 0.12));
+        if l.open {
+            // looking into the open box
+            ink.rect(-w * 0.46, -h - 1.0 * sc, w * 0.92, h * 0.16, 1.0 * sc, shade(paper, 0.45));
         }
-        2 => {
-            for k in 0..5u32 {
-                let x = -w * 0.38 + w * 0.76 * hash(g.seed, 20 + k);
-                let y = -h * (0.15 + 0.7 * hash(g.seed, 30 + k));
-                star(ink, x, y, w * 0.06, pattern);
-            }
-        }
-        _ => {
-            // a band of gold light sliding across the black paper
-            let u = ((t * 0.35 + hash(g.seed, 9)) % 1.0) * 1.8 - 0.4;
-            let x0 = -w * 0.5 + u * w;
-            let cl = |x: f32| x.clamp(-w * 0.5, w * 0.5);
-            ink.poly(&[(cl(x0), -h), (cl(x0 + w * 0.16), -h), (cl(x0 + w * 0.16 - w * 0.3), 0.0), (cl(x0 - w * 0.3), 0.0)], alpha(hex(0xe3b34c), 0.28));
-            for k in 0..4u32 {
-                let x = -w * 0.4 + w * 0.8 * hash(g.seed, 40 + k);
-                let y = -h * (0.15 + 0.7 * hash(g.seed, 50 + k));
-                let tw = (t * 2.5 + k as f32 * 1.7).sin().max(0.0);
-                star(ink, x, y, w * 0.05 * (0.5 + tw), alpha(pattern, 0.5 + 0.5 * tw));
-            }
-        }
+        ink.details(false);
     }
-    ink.rect(-w * 0.09, -h, w * 0.18, h, 0.0, ribbon);
-    ink.rect(-w * 0.5, -h, w * 0.08, h, 0.0, alpha(hex(0xffffff), 0.12));
-    if opened {
-        // looking into the open box
-        ink.rect(-w * 0.46, -h - 1.0 * sc, w * 0.92, h * 0.16, 1.0 * sc, shade(paper, 0.45));
-    }
-    ink.details(false);
 
-    if g.lid_on || opened {
+    if let Some((dx, dy, turn, a)) = l.lid {
+        ink.fade = a;
         ink.save();
-        if opened {
-            ink.translate(g.lid.0, g.lid.1);
-            ink.rotate(g.lid.2);
-        }
-        let lid_fade = if opened { 1.0 - smoothstep(0.6, 1.3, g.open_t - g.shake_time()) } else { 1.0 };
+        ink.translate(dx, dy);
+        ink.rotate(turn);
         let lw = w * 1.08;
-        let col_a = |c: Rgba| alpha(c, lid_fade);
         // bow
         let by = -h - lh;
-        ink.ell_rot(-w * 0.14, by - w * 0.07, w * 0.16, w * 0.1, -0.45, col_a(ribbon));
-        ink.ell_rot(w * 0.14, by - w * 0.07, w * 0.16, w * 0.1, 0.45, col_a(ribbon));
-        ink.rect(-lw * 0.5, -h - lh, lw, lh, 1.2 * sc, col_a(shade(paper, 0.92)));
+        ink.ell_rot(-w * 0.14, by - w * 0.07, w * 0.16, w * 0.1, -0.45, ribbon);
+        ink.ell_rot(w * 0.14, by - w * 0.07, w * 0.16, w * 0.1, 0.45, ribbon);
+        ink.rect(-lw * 0.5, -h - lh, lw, lh, 1.2 * sc, shade(paper, 0.92));
         ink.details(true);
-        ink.rect(-w * 0.09, -h - lh, w * 0.18, lh, 0.0, col_a(ribbon));
-        ink.ell_rot(-w * 0.14, by - w * 0.07, w * 0.07, w * 0.04, -0.45, col_a(shade(ribbon, 0.8)));
-        ink.ell_rot(w * 0.14, by - w * 0.07, w * 0.07, w * 0.04, 0.45, col_a(shade(ribbon, 0.8)));
+        ink.rect(-w * 0.09, -h - lh, w * 0.18, lh, 0.0, ribbon);
+        ink.ell_rot(-w * 0.14, by - w * 0.07, w * 0.07, w * 0.04, -0.45, shade(ribbon, 0.8));
+        ink.ell_rot(w * 0.14, by - w * 0.07, w * 0.07, w * 0.04, 0.45, shade(ribbon, 0.8));
         ink.details(false);
-        ink.circle(0.0, by - w * 0.05, w * 0.06, col_a(shade(ribbon, 0.95)));
+        ink.circle(0.0, by - w * 0.05, w * 0.06, shade(ribbon, 0.95));
         // a cap of snow on the lid
-        if g.cap > 0.02 && !opened {
+        if g.cap > 0.02 && !l.open {
             let ch = (2.0 + 5.0 * g.cap) * sc;
             let cw = lw * 0.5 * (0.6 + 0.42 * g.cap);
             ink.ell(0.0, by + 1.0 * sc, cw, ch, hex(0xf4f7fb));

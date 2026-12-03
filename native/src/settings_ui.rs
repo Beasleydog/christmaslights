@@ -1243,6 +1243,11 @@ impl SettingsApp {
             view.zoom = None;
         }
 
+        // ---- sounds, just above starting over
+        card(ui, |ui| {
+            setting_row(ui, "Sounds", "Ticks and chimes when you open a present", &mut self.s.yard.sounds);
+        });
+
         // ---- start over
         section(ui, "Start over", "");
         card(ui, |ui| {

@@ -208,6 +208,8 @@ pub struct Yard {
     /// Presents wait unopened once the yard holds `YARD_LIMIT` things, so it can't
     /// grow until it slows the computer down.
     pub limit: bool,
+    /// The present reel's ticks and chimes.
+    pub sounds: bool,
 }
 
 /// How many things (snowmen, animals, decorations) the yard holds with the limit on.
@@ -215,7 +217,7 @@ pub const YARD_LIMIT: usize = 60;
 
 impl Default for Yard {
     fn default() -> Self {
-        Yard { enabled: true, limit: true }
+        Yard { enabled: true, limit: true, sounds: true }
     }
 }
 

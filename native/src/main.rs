@@ -16,6 +16,7 @@ mod ink;
 mod critter;
 mod snowman;
 mod sleigh;
+mod sound;
 mod yard;
 mod flakes;
 mod install;
