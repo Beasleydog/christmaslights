@@ -526,6 +526,7 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, kind: Deco, p: &Pose, pal: &[Rgba]) {
 }
 
 /// How much room a picture of `kind` needs, (half width, height), for fitting it.
+#[cfg(test)]
 pub fn fit(kind: Deco) -> (f32, f32) {
     let (hw, h) = kind.size();
     let extra = match kind {

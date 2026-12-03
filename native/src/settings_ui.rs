@@ -204,6 +204,17 @@ struct YardView {
     read_at: Instant,
     stamp: Option<std::time::SystemTime>,
     confirm_clear: bool,
+    /// a found one opened up big, moving
+    zoom: Option<Zoom>,
+}
+
+struct Zoom {
+    item: &'static crate::advent::Item,
+    day: usize,
+    start: Instant,
+    /// where its ink lands, measured once so it doesn't jitter as it moves
+    bounds: Option<[f32; 4]>,
+    tex: Option<egui::TextureHandle>,
 }
 
 /// A little padlock over a tile whose day hasn't come yet.
@@ -898,6 +909,8 @@ impl SettingsApp {
     }
 
     fn yard_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        // the page's width, before anything on it can stretch it
+        let page_w = ui.available_width();
         if let Some(on) = self.page_header(ui, "Yard", "A sleigh with presents, and a new find for every day of December", Some(self.s.yard.enabled)) {
             self.s.yard.enabled = on;
         }
@@ -912,6 +925,7 @@ impl SettingsApp {
             found: crate::yard::found(),
             admin_pick: 0,
             admin_day: crate::advent::pretend_day(),
+            zoom: None,
             read_at: Instant::now(),
             stamp: yard_stamp(),
             confirm_clear: false,
@@ -953,11 +967,14 @@ impl SettingsApp {
                 None => (|| {
                     let _t = crate::timing::span("settings.yard_tile");
                     let px = ((TILE - 12.0) * ppp).round() as u32;
-                    let full = view.painter.as_mut()?.find(px, item.find, 0.0)?;
-                    let p = match state {
-                        0 => full,
-                        1 => crate::album::shadow(&full, 120, 0.5, 0.06),
-                        _ => crate::album::shadow(&full, 130, 0.35, 0.11),
+                    // a shadow comes back padded for its blur: draw it smaller to match
+                    let (soft, grey, strength) = if state == 1 { (0.03, 110, 0.55) } else { (0.05, 125, 0.32) };
+                    let painter = view.painter.as_mut()?;
+                    let p = if state == 0 {
+                        painter.find(px, item.find, 0.0)?
+                    } else {
+                        let inner = (px as f32 / (1.0 + 5.0 * soft)).round() as u32;
+                        crate::album::shadow(&painter.find(inner, item.find, 0.0)?, grey, strength, soft)
                     };
                     let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
                     let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
@@ -967,10 +984,22 @@ impl SettingsApp {
             };
             tiles.push((day, *item, state, tex));
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for (day, item, state, tex) in tiles {
-                let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE), Sense::hover());
+        let gap = 8.0;
+        let cols = (((page_w + gap) / (TILE + gap)).floor() as usize).max(1);
+        let mut tiles = tiles.into_iter().peekable();
+        while tiles.peek().is_some() {
+          ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for (day, item, state, tex) in tiles.by_ref().take(cols) {
+                let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE), if state == 0 { Sense::click() } else { Sense::hover() });
+                if state == 0 {
+                    if resp.clicked() {
+                        view.zoom = Some(Zoom { item, day, start: Instant::now(), bounds: None, tex: None });
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
                 let pt = ui.painter();
                 pt.rect_filled(rect, CornerRadius::same(12), if state == 0 { SURFACE } else { SURFACE2 });
                 pt.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
@@ -982,12 +1011,14 @@ impl SettingsApp {
                     padlock(pt, rect.center() + vec2(0.0, 3.0));
                 }
                 resp.on_hover_text(match state {
-                    0 => item.name.to_string(),
+                    0 => format!("{} (click to see it bigger)", item.name),
                     1 => "Not found yet".to_string(),
                     _ => format!("Opens December {day}"),
                 });
             }
-        });
+          });
+          ui.add_space(gap - ui.spacing().item_spacing.y);
+        }
 
         // ---- admin, for trying things out (only in builds run from cargo's target folder)
         if crate::updater::dev_build() {
@@ -998,14 +1029,19 @@ impl SettingsApp {
             card(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 // the date
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Pretend it's December").size(13.0));
-                    let mut d = view.admin_day.max(1) as i32;
+                    // starts from today when it's December, so the first drag is gentle
                     let real = view.admin_day == 0;
-                    let changed = ui.add_enabled(!real, egui::Slider::new(&mut d, 1..=25)).changed();
+                    let shown = if real { crate::advent::today().2.clamp(1, 25) as i32 } else { view.admin_day as i32 };
+                    let mut d = shown;
+                    let dragged = ui.add(egui::Slider::new(&mut d, 1..=25)).changed();
                     let mut use_real = real;
                     let toggled = ui.checkbox(&mut use_real, "Real date").changed();
-                    if changed || toggled {
+                    if dragged {
+                        use_real = false;
+                    }
+                    if dragged || toggled {
                         let nd = if use_real { 0 } else { d as u8 };
                         view.admin_day = nd;
                         crate::advent::pretend(nd);
@@ -1023,7 +1059,7 @@ impl SettingsApp {
                     .chain(std::iter::once(("Snowman".to_string(), crate::advent::SNOWMAN.key)))
                     .collect();
                 view.admin_pick = view.admin_pick.min(items.len() - 1);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("admin-find").width(190.0).selected_text(items[view.admin_pick].0.clone()).show_ui(ui, |ui| {
                         for (i, (name, _)) in items.iter().enumerate() {
                             ui.selectable_value(&mut view.admin_pick, i, name.as_str());
@@ -1060,6 +1096,51 @@ impl SettingsApp {
                     }
                 });
             });
+        }
+
+        // ---- a found one, up close
+        let mut close = false;
+        if let (Some(z), Some(painter)) = (view.zoom.as_mut(), view.painter.as_mut()) {
+            let screen = ctx.screen_rect();
+            let side = (screen.width().min(screen.height() - 90.0) * 0.7).clamp(120.0, 520.0);
+            let px = (side * ppp).round() as u32;
+            if z.bounds.is_none() {
+                z.bounds = painter.find_bounds(z.item.find);
+            }
+            if let Some(b) = z.bounds {
+                let t = z.start.elapsed().as_secs_f32();
+                let _t = crate::timing::span("settings.zoom_frame");
+                if let Some(p) = painter.find_in(px, z.item.find, t, b, 0.8) {
+                    let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
+                    match &mut z.tex {
+                        Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                        None => z.tex = Some(ctx.load_texture("yard-zoom", img, egui::TextureOptions::LINEAR)),
+                    }
+                }
+            }
+            egui::Area::new(egui::Id::new("yard-zoom")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let pt = ui.painter();
+                pt.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(140));
+                let card = Rect::from_center_size(rect.center(), vec2(side + 48.0, side + 92.0));
+                pt.rect_filled(card, CornerRadius::same(18), SURFACE);
+                let pic = Rect::from_min_size(card.min + vec2(24.0, 24.0), vec2(side, side));
+                if let Some(tex) = &z.tex {
+                    pt.image(tex.id(), pic, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                pt.text(pos2(card.center().x, pic.bottom() + 14.0), Align2::CENTER_TOP, z.item.name, FontId::proportional(20.0), TEXT);
+                pt.text(pos2(card.center().x, pic.bottom() + 42.0), Align2::CENTER_TOP, format!("December {}", z.day), FontId::proportional(13.0), MUTED);
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        if close {
+            view.zoom = None;
         }
 
         // ---- start over

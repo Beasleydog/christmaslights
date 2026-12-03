@@ -3,8 +3,10 @@
 //! not found yet gets a soft grey, blurred shadow instead.
 
 use crate::advent::Find;
-use crate::critter::{self, Breed};
-use crate::decor::{self, Deco};
+use crate::critter;
+use crate::decor;
+#[cfg(test)]
+use crate::{critter::Breed, decor::Deco};
 use crate::gfx::{self, Gpu};
 use crate::ink::{hex, Ink, Rgba, Xf};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -33,33 +35,51 @@ impl Painter {
         Some(Painter { gpu, ink: Ink::new(), palette })
     }
 
-    /// One of the advent finds standing still (with its idle motion at time `t`).
+    /// One of the advent finds standing still (with its idle motion at time `t`),
+    /// fitted snugly into the square by where its ink actually lands.
     pub fn find(&mut self, size: u32, find: Find, t: f32) -> Option<Pic> {
-        match find {
-            Find::Thing(d) => {
-                let p = decor::Pose { t, ..decor::Pose::still(17) };
-                self.thing(size, d, &p, 0.0, false)
-            }
-            Find::Pet(b) => {
-                let p = critter::Pose { blink: false, seed: 11, look: -0.05, t, ..Default::default() };
-                self.pet(size, b, &p, 0.0)
-            }
-            Find::Snowman => {
-                let (r, parts) = crate::snowman::from_gift(7);
-                let px = size as f32;
-                let k = px * 0.88 / crate::snowman::height(r, &parts).max(1.0);
-                let pal = self.palette.clone();
-                self.draw(size, |ink, gpu| {
-                    let pose = crate::snowman::Pose { t, born: 1.0, twinkle: 1.0, ..Default::default() };
-                    ink.begin(Xf { x: px * 0.5, y: px * 0.94, a: k, d: k, ..Xf::ID }, hex(crate::snowman::INK), 0.9 * k, 1.0);
-                    crate::snowman::draw(ink, gpu, r, &parts, &pose, &pal);
-                })
+        let bounds = self.find_bounds(find)?;
+        self.find_in(size, find, t, bounds, 0.9)
+    }
+
+    /// Where a find's ink lands standing still, in sketch units around its feet:
+    /// (left, top, right, bottom). Measure once, then draw any frame with `find_in`.
+    pub fn find_bounds(&mut self, find: Find) -> Option<[f32; 4]> {
+        const PROBE: u32 = 256;
+        let (px0, k0) = (PROBE as f32, PROBE as f32 / 240.0);
+        let (ox, oy) = (px0 * 0.5, px0 * 0.75);
+        let pal = self.palette.clone();
+        let probe = self.draw(PROBE, |ink, gpu| paint_find(ink, gpu, find, 0.0, &pal, Xf { x: ox, y: oy, a: k0, d: k0, ..Xf::ID }, k0))?;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        let n = PROBE as usize;
+        for y in 0..n {
+            for x in 0..n {
+                if probe.rgba[(y * n + x) * 4 + 3] > 10 {
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
             }
         }
+        if x0 > x1 {
+            return None;
+        }
+        Some([(x0 as f32 - ox) / k0, (y0 as f32 - oy) / k0, (x1 as f32 + 1.0 - ox) / k0, (y1 as f32 + 1.0 - oy) / k0])
+    }
+
+    /// A find at time `t`, its `bounds` (from `find_bounds`) filling `fill` of the square.
+    pub fn find_in(&mut self, size: u32, find: Find, t: f32, b: [f32; 4], fill: f32) -> Option<Pic> {
+        let px = size as f32;
+        let k = (px * fill / (b[2] - b[0])).min(px * fill / (b[3] - b[1]));
+        let root = Xf { x: px * 0.5 - (b[0] + b[2]) * 0.5 * k, y: px * 0.5 - (b[1] + b[3]) * 0.5 * k, a: k, d: k, ..Xf::ID };
+        let pal = self.palette.clone();
+        self.draw(size, |ink, gpu| paint_find(ink, gpu, find, t, &pal, root, k))
     }
 
     /// A thing in pose `p`, lifted `up` sketch units off the ground; `room` leaves
     /// headroom for hopping.
+    #[cfg(test)]
     pub fn thing(&mut self, size: u32, d: Deco, p: &decor::Pose, up: f32, room: bool) -> Option<Pic> {
         let px = size as f32;
         let (hw, h) = decor::fit(d);
@@ -75,6 +95,7 @@ impl Painter {
     }
 
     /// An animal in pose `p`, lifted `up` units.
+    #[cfg(test)]
     pub fn pet(&mut self, size: u32, breed: Breed, p: &critter::Pose, up: f32) -> Option<Pic> {
         let px = size as f32;
         let (len, tall) = match breed {
@@ -129,14 +150,54 @@ impl Painter {
     }
 }
 
+/// A find drawn with its feet at `root`'s origin, `k` px to the sketch unit.
+fn paint_find(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: Xf, k: f32) {
+    // outlines grow with the picture, but slower, so big ones don't look chunky
+    let line = 0.95 * k.sqrt();
+    match find {
+        Find::Thing(d) => {
+            ink.begin(root, hex(0x24170f), line, 1.0);
+            decor::draw(ink, gpu, d, &decor::Pose { t, ..decor::Pose::still(17) }, pal);
+        }
+        Find::Pet(b) => {
+            ink.begin(root, hex(0x24170f), line, 1.0);
+            let blink = (t * 0.6).fract() < 0.04;
+            critter::draw(ink, gpu, b, &critter::Pose { blink, seed: 11, look: -0.05, t, ..Default::default() }, false);
+        }
+        Find::Snowman => {
+            let (r, parts) = crate::snowman::from_gift(7);
+            ink.begin(root, hex(crate::snowman::INK), line, 1.0);
+            let blink = (t * 0.5).fract() < 0.04;
+            crate::snowman::draw(ink, gpu, r, &parts, &crate::snowman::Pose { t, born: 1.0, twinkle: 1.0, blink, ..Default::default() }, pal);
+        }
+    }
+}
+
+/// How much room `shadow` adds round each side of a picture `size` across.
+pub fn shadow_pad(size: u32, soft: f32) -> u32 {
+    (blur_radius(size, soft) * 5 / 2) as u32
+}
+
+fn blur_radius(size: u32, soft: f32) -> usize {
+    ((size as f32 * soft) as usize).max(1)
+}
+
 /// The same picture as a soft grey shadow: just its shape, blurred by `soft` (the
-/// blur's reach as a share of the picture's width).
+/// blur's reach as a share of the picture's width). It comes back `shadow_pad` bigger
+/// on every side, so the blur fades out instead of running into the edges.
 pub fn shadow(p: &Pic, grey: u8, strength: f32, soft: f32) -> Pic {
-    let n = p.size as usize;
-    let mut a: Vec<f32> = (0..n * n).map(|i| p.rgba[i * 4 + 3] as f32 / 255.0).collect();
-    // a few box blurs make a smooth, soft edge
-    let rad = ((n as f32 * soft) as usize).clamp(2, n / 3);
-    for _ in 0..4 {
+    let rad = blur_radius(p.size, soft);
+    let pad = shadow_pad(p.size, soft) as usize;
+    let m = p.size as usize;
+    let n = m + 2 * pad;
+    let mut a = vec![0.0f32; n * n];
+    for y in 0..m {
+        for x in 0..m {
+            a[(y + pad) * n + x + pad] = p.rgba[(y * m + x) * 4 + 3] as f32 / 255.0;
+        }
+    }
+    // a few box blurs make a smooth, soft (near Gaussian) edge
+    for _ in 0..3 {
         a = blur_rows(&a, n, rad);
         a = transpose(&blur_rows(&transpose(&a, n), n, rad), n);
     }
@@ -146,7 +207,7 @@ pub fn shadow(p: &Pic, grey: u8, strength: f32, soft: f32) -> Pic {
         let v = (grey as f32 * al) as u8;
         rgba[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, (al * 255.0) as u8]);
     }
-    Pic { size: p.size, rgba }
+    Pic { size: n as u32, rgba }
 }
 
 fn blur_rows(a: &[f32], n: usize, r: usize) -> Vec<f32> {
@@ -154,12 +215,16 @@ fn blur_rows(a: &[f32], n: usize, r: usize) -> Vec<f32> {
     let w = (2 * r + 1) as f32;
     for y in 0..n {
         let row = &a[y * n..y * n + n];
-        let mut acc: f32 = (0..=r).map(|x| row[x.min(n - 1)]).sum::<f32>() + row[0] * r as f32;
+        // nothing past the edges
+        let mut acc: f32 = row[..=r.min(n - 1)].iter().sum();
         for x in 0..n {
             out[y * n + x] = acc / w;
-            let add = row[(x + r + 1).min(n - 1)];
-            let sub = row[x.saturating_sub(r)];
-            acc += add - sub;
+            if x + r + 1 < n {
+                acc += row[x + r + 1];
+            }
+            if x >= r {
+                acc -= row[x - r];
+            }
         }
     }
     out
@@ -293,6 +358,30 @@ mod tests {
             let pic = p.find(72, item.find, 0.0).expect("drawn");
             assert!(ink(&pic) > 200, "{} came out empty", item.key);
             assert!(ink(&shadow(&pic, 120, 0.5, 0.08)) > 200);
+        }
+        // HL_TILES=path: every find as the Yard page shows it, found / not yet / locked,
+        // side by side (raw RGBA, premultiplied; 3 tiles across, one row per find)
+        if let Some(path) = std::env::var_os("HL_TILES") {
+            let px = 144u32;
+            let mut out = Vec::new();
+            for item in crate::advent::all() {
+                let mut row: Vec<Pic> = vec![p.find(px, item.find, 0.0).unwrap()];
+                for (soft, grey, strength) in [(0.03, 110, 0.55), (0.05, 125, 0.32)] {
+                    let inner = (px as f32 / (1.0 + 5.0 * soft)).round() as u32;
+                    row.push(shadow(&p.find(inner, item.find, 0.0).unwrap(), grey, strength, soft));
+                }
+                for y in 0..px as usize {
+                    for pic in &row {
+                        let n = pic.size as usize;
+                        for x in 0..px as usize {
+                            // nearest sample, so every tile fills the same square
+                            let (sx, sy) = (x * n / px as usize, y * n / px as usize);
+                            out.extend_from_slice(&pic.rgba[(sy * n + sx) * 4..(sy * n + sx) * 4 + 4]);
+                        }
+                    }
+                }
+            }
+            std::fs::write(path, out).unwrap();
         }
     }
 }
