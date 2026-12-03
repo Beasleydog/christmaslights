@@ -363,6 +363,242 @@ mod tests {
         std::fs::write(dir.join("index.tsv"), format!("{size}\t{n}\t{fps}\n{index}")).unwrap();
     }
 
+    /// HL_BENCH=1: how long one find takes to draw, and where the time goes.
+    #[test]
+    fn bench_drawing_a_find() {
+        if std::env::var_os("HL_BENCH").is_none() {
+            return;
+        }
+        let mut p = Painter::new(&[[255, 60, 60], [80, 200, 255]]).expect("a Direct2D device");
+        let size = 160u32;
+        let target = p.gpu.target_bitmap(size, size).unwrap();
+        for key in ["gingerhouse", "reindeer", "santa", "bunny", "tree"] {
+            let item = crate::advent::by_key(key).unwrap();
+            let b = p.find_bounds(item.find).unwrap();
+            let k = (size as f32 * 0.8 / (b[2] - b[0])).min(size as f32 * 0.8 / (b[3] - b[1]));
+            let root = Xf { x: 80.0 - (b[0] + b[2]) * 0.5 * k, y: 80.0 - (b[1] + b[3]) * 0.5 * k, a: k, d: k, ..Xf::ID };
+            let mut line = format!("{key:<12}");
+            {
+                crate::ink::BENCH.store(5, std::sync::atomic::Ordering::Relaxed);
+                *crate::ink::COUNTS.lock().unwrap() = [0; 7];
+                let pal = p.palette.clone();
+                paint_find(&mut p.ink, &p.gpu, item.find, 0.0, &pal, root, k);
+                let c = *crate::ink::COUNTS.lock().unwrap();
+                println!("{key:<12} shapes: ell {} line {} poly {} rect {} glow {} outlined {} flushes {}", c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
+            }
+            for (mode, name) in [(0u8, "full"), (2, "no outline"), (3, "no polys"), (4, "no glows")] {
+                crate::ink::BENCH.store(mode, std::sync::atomic::Ordering::Relaxed);
+                let n = 300;
+                let pal = p.palette.clone();
+                unsafe {
+                    p.gpu.dc.SetTarget(&target);
+                    p.gpu.dc.BeginDraw();
+                }
+                // a first pass warms any caches, as a few seconds of running would
+                for i in 0..n {
+                    paint_find(&mut p.ink, &p.gpu, item.find, i as f32 * 0.033, &pal, root, k);
+                }
+                let start = std::time::Instant::now();
+                for i in 0..n {
+                    paint_find(&mut p.ink, &p.gpu, item.find, i as f32 * 0.033, &pal, root, k);
+                }
+                unsafe {
+                    let _ = p.gpu.dc.EndDraw(None, None);
+                    p.gpu.dc.SetTarget(None);
+                }
+                line.push_str(&format!("  {name} {:>4.0}us", start.elapsed().as_secs_f64() * 1e6 / n as f64));
+            }
+            crate::ink::BENCH.store(0, std::sync::atomic::Ordering::Relaxed);
+            println!("{line}");
+        }
+    }
+
+    /// HL_BENCH=1: every find drawn with disc sprites against drawn the plain way,
+    /// pixel by pixel. HL_DIFF=path also writes them side by side (raw RGBA, 3 across:
+    /// sprites, plain, difference x4).
+    #[test]
+    fn sprites_draw_what_plain_drawing_does() {
+        if std::env::var_os("HL_BENCH").is_none() {
+            return;
+        }
+        let pals = [[255, 60, 60], [80, 200, 255]];
+        let mut with = Painter::new(&pals).unwrap();
+        std::env::set_var("HL_NO_DISCS", "1");
+        let mut without = Painter::new(&pals).unwrap();
+        std::env::remove_var("HL_NO_DISCS");
+        let px = 200u32;
+        let mut out = Vec::new();
+        let items: Vec<_> = crate::advent::all().chain([&crate::advent::SNOWMAN]).collect();
+        for item in &items {
+            let b = with.find_bounds(item.find).unwrap();
+            let a = with.find_in(px, item.find, 0.4, b, 0.9).unwrap();
+            let c = without.find_in(px, item.find, 0.4, b, 0.9).unwrap();
+            let (mut sum, mut worst, mut off) = (0u64, 0u8, 0usize);
+            let mut d = vec![0u8; a.rgba.len()];
+            for i in 0..a.rgba.len() {
+                let e = a.rgba[i].abs_diff(c.rgba[i]);
+                sum += e as u64;
+                worst = worst.max(e);
+                if e > 40 {
+                    off += 1;
+                }
+                d[i] = if i % 4 == 3 { 255 } else { e.saturating_mul(4) };
+            }
+            println!("{:<14} mean {:>5.2}  worst {:>3}  off by >40: {}", item.key, sum as f64 / a.rgba.len() as f64, worst, off);
+            for y in 0..px as usize {
+                for pic in [&a.rgba, &c.rgba, &d] {
+                    out.extend_from_slice(&pic[y * px as usize * 4..(y + 1) * px as usize * 4]);
+                }
+            }
+        }
+        if let Some(path) = std::env::var_os("HL_DIFF") {
+            std::fs::write(path, out).unwrap();
+            println!("{} x {}", px * 3, px as usize * items.len());
+        }
+    }
+
+    /// HL_BENCH=1: plain anti-aliased ellipses against pre-built realizations.
+    #[test]
+    fn bench_ellipse_vs_realization() {
+        if std::env::var_os("HL_BENCH").is_none() {
+            return;
+        }
+        use windows::core::Interface;
+        let p = Painter::new(&[[255, 60, 60]]).expect("a Direct2D device");
+        let target = p.gpu.target_bitmap(256, 256).unwrap();
+        let dc1: ID2D1DeviceContext1 = p.gpu.dc.cast().expect("DeviceContext1");
+        let n = 4000;
+        let k = 3.0f32;
+        let xf = |i: usize| {
+            let a = i as f32 * 0.37;
+            let (s, c) = a.sin_cos();
+            windows::Foundation::Numerics::Matrix3x2 { M11: c * k, M12: s * k, M21: -s * k, M22: c * k, M31: 128.0 + (i % 7) as f32, M32: 128.0 }
+        };
+        unsafe {
+            let ell = D2D1_ELLIPSE { point: D2D_POINT_2F { x: 0.0, y: 0.0 }, radiusX: 9.0, radiusY: 6.0 };
+            let geo = p.gpu.factory.CreateEllipseGeometry(&ell).unwrap();
+            let real = dc1.CreateFilledGeometryRealization(&geo, 0.25 / k).unwrap();
+            let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: -1.0, top: -1.0, right: 12.0, bottom: 1.0 }, radiusX: 1.0, radiusY: 1.0 };
+            let rgeo = p.gpu.factory.CreateRoundedRectangleGeometry(&rr).unwrap();
+            let rreal = dc1.CreateFilledGeometryRealization(&rgeo, 0.25 / k).unwrap();
+            for (name, f) in [
+                ("FillEllipse", 0),
+                ("ellipse realization", 1),
+                ("FillRoundedRectangle", 2),
+                ("rounded realization", 3),
+                ("DrawLine round", 4),
+                ("ellipse as rounded rect", 5),
+            ] {
+                p.gpu.dc.SetTarget(&target);
+                p.gpu.dc.BeginDraw();
+                let start = std::time::Instant::now();
+                for i in 0..n {
+                    let m = xf(i);
+                    match f {
+                        0 => {
+                            p.gpu.dc.SetTransform(&m);
+                            p.gpu.dc.FillEllipse(&ell, &p.gpu.brush);
+                        }
+                        1 => {
+                            p.gpu.dc.SetTransform(&m);
+                            dc1.DrawGeometryRealization(&real, &p.gpu.brush);
+                        }
+                        2 => {
+                            p.gpu.dc.SetTransform(&m);
+                            p.gpu.dc.FillRoundedRectangle(&rr, &p.gpu.brush);
+                        }
+                        3 => {
+                            p.gpu.dc.SetTransform(&m);
+                            dc1.DrawGeometryRealization(&rreal, &p.gpu.brush);
+                        }
+                        5 => {
+                            p.gpu.dc.SetTransform(&m);
+                            let e = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: -9.0, top: -6.0, right: 9.0, bottom: 6.0 }, radiusX: 9.0, radiusY: 6.0 };
+                            p.gpu.dc.FillRoundedRectangle(&e, &p.gpu.brush);
+                        }
+                        _ => {
+                            p.gpu.dc.SetTransform(&crate::gfx::identity());
+                            let a = D2D_POINT_2F { x: m.M31, y: m.M32 };
+                            let b = D2D_POINT_2F { x: m.M31 + m.M11 * 12.0, y: m.M32 + m.M12 * 12.0 };
+                            p.gpu.dc.DrawLine(a, b, &p.gpu.brush, 2.0 * k, &p.gpu.round);
+                        }
+                    }
+                }
+                let _ = p.gpu.dc.EndDraw(None, None);
+                p.gpu.dc.SetTarget(None);
+                println!("{name:<22} {:>6.2}us each", start.elapsed().as_secs_f64() * 1e6 / n as f64);
+            }
+            // the same ellipses as one sprite batch of a pre-drawn disc
+            let dc3: ID2D1DeviceContext3 = p.gpu.dc.cast().expect("DeviceContext3");
+            let disc = p.gpu.target_bitmap(128, 128).unwrap();
+            p.gpu.dc.SetTarget(&disc);
+            p.gpu.dc.BeginDraw();
+            p.gpu.dc.Clear(None);
+            p.gpu.dc.SetTransform(&crate::gfx::identity());
+            p.gpu.brush.SetColor(&crate::gfx::color(1.0, 1.0, 1.0, 1.0));
+            p.gpu.dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: 64.0, y: 64.0 }, radiusX: 62.0, radiusY: 62.0 }, &p.gpu.brush);
+            let _ = p.gpu.dc.EndDraw(None, None);
+            let batch = dc3.CreateSpriteBatch().unwrap();
+            let rects: Vec<D2D_RECT_F> = (0..n).map(|_| D2D_RECT_F { left: -9.0 * 64.0 / 62.0, top: -6.0 * 64.0 / 62.0, right: 9.0 * 64.0 / 62.0, bottom: 6.0 * 64.0 / 62.0 }).collect();
+            let cols: Vec<D2D1_COLOR_F> = (0..n).map(|i| crate::gfx::color(1.0, (i % 5) as f32 * 0.2, 0.3, 0.9)).collect();
+            for round in 0..2 {
+                p.gpu.dc.SetTarget(&target);
+                p.gpu.dc.BeginDraw();
+                let start = std::time::Instant::now();
+                let xfs: Vec<_> = (0..n).map(xf).collect();
+                batch.Clear();
+                batch.AddSprites(n as u32, rects.as_ptr(), None, Some(cols.as_ptr()), Some(xfs.as_ptr()), 16, 0, 16, 24).unwrap();
+                p.gpu.dc.SetTransform(&crate::gfx::identity());
+                p.gpu.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                dc3.DrawSpriteBatch(&batch, 0, n as u32, &disc, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_SPRITE_OPTIONS_NONE);
+                p.gpu.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let _ = p.gpu.dc.EndDraw(None, None);
+                p.gpu.dc.SetTarget(None);
+                println!("sprite batch {round}         {:>6.2}us each", start.elapsed().as_secs_f64() * 1e6 / n as f64);
+            }
+            // many small batches, alone and between other drawing
+            for (label, mix) in [("10-sprite batches alone", 0), ("10-sprite + a rect", 1), ("10-sprite + DrawBitmap", 2), ("add 10, draw, rect", 3), ("add 10, draw, alone", 4)] {
+                batch.Clear();
+                let xfs: Vec<_> = (0..n).map(xf).collect();
+                batch.AddSprites(n as u32, rects.as_ptr(), None, Some(cols.as_ptr()), Some(xfs.as_ptr()), 16, 0, 16, 24).unwrap();
+                p.gpu.dc.SetTarget(&target);
+                p.gpu.dc.BeginDraw();
+                let start = std::time::Instant::now();
+                for j in 0..n / 10 {
+                    p.gpu.dc.SetTransform(&crate::gfx::identity());
+                    p.gpu.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    if mix >= 3 {
+                        if j == 0 {
+                            batch.Clear();
+                        }
+                        batch.AddSprites(10, rects.as_ptr(), None, Some(cols.as_ptr()), Some(xfs.as_ptr()), 16, 0, 16, 24).unwrap();
+                    }
+                    dc3.DrawSpriteBatch(&batch, (j * 10) as u32, 10, &disc, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_SPRITE_OPTIONS_NONE);
+                    p.gpu.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    if mix == 1 || mix == 3 {
+                        p.gpu.dc.FillRoundedRectangle(&rr, &p.gpu.brush);
+                    } else if mix == 2 {
+                        p.gpu.dc.DrawBitmap(&disc, Some(&rects[0]), 0.9, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    }
+                }
+                let _ = p.gpu.dc.EndDraw(None, None);
+                p.gpu.dc.SetTarget(None);
+                println!("{label:<24} {:>6.2}us a batch", start.elapsed().as_secs_f64() * 1e6 / (n / 10) as f64);
+            }
+            // and one DrawBitmap per ellipse
+            p.gpu.dc.SetTarget(&target);
+            p.gpu.dc.BeginDraw();
+            let start = std::time::Instant::now();
+            for i in 0..n {
+                p.gpu.dc.SetTransform(&xf(i));
+                p.gpu.dc.DrawBitmap(&disc, Some(&rects[0]), 0.9, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            }
+            let _ = p.gpu.dc.EndDraw(None, None);
+            p.gpu.dc.SetTarget(None);
+            println!("DrawBitmap each        {:>6.2}us each", start.elapsed().as_secs_f64() * 1e6 / n as f64);
+        }
+    }
+
     #[test]
     fn draws_every_find_and_its_shadow() {
         let mut p = Painter::new(&[[255, 60, 60], [80, 200, 255]]).expect("a Direct2D device");

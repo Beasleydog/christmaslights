@@ -11,6 +11,11 @@ use windows::Win32::Graphics::Direct2D::*;
 
 pub type Rgba = [f32; 4];
 
+#[cfg(test)]
+pub static BENCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(test)]
+pub static COUNTS: std::sync::Mutex<[u32; 7]> = std::sync::Mutex::new([0; 7]);
+
 pub fn hex(c: u32) -> Rgba {
     [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0]
 }
@@ -201,6 +206,45 @@ impl Ink {
 
     /// Draw the queued figure. The caller has begun drawing on `gpu.dc`.
     pub fn flush(&mut self, gpu: &Gpu) {
+        #[cfg(test)]
+        {
+            // benchmarks: 1 = build geometry only, 2 = skip outlines, 3 = skip polygons
+            let m = BENCH.load(std::sync::atomic::Ordering::Relaxed);
+            if m == 1 {
+                for s in &self.shapes {
+                    if let Kind::Poly(p) = &s.kind {
+                        let _ = gpu.polygon(p);
+                    }
+                }
+                self.shapes.clear();
+                return;
+            }
+            if m == 2 {
+                for s in &mut self.shapes {
+                    s.ol = false;
+                }
+            }
+            if m == 3 {
+                self.shapes.retain(|s| !matches!(s.kind, Kind::Poly(_)));
+            }
+            if m == 4 {
+                self.shapes.retain(|s| !s.add);
+            }
+            if m == 5 {
+                // count: ellipses, lines, polys, rects, glows, outlined
+                let mut c = COUNTS.lock().unwrap();
+                for s in &self.shapes {
+                    let i = if s.add { 4 } else { match s.kind { Kind::Ell { .. } => 0, Kind::Line { .. } => 1, Kind::Poly(_) => 2, Kind::Rect { .. } => 3 } };
+                    c[i] += 1;
+                    if s.ol && !s.add {
+                        c[5] += 1;
+                    }
+                }
+                c[6] += 1;
+                self.shapes.clear();
+                return;
+            }
+        }
         if self.shapes.is_empty() {
             return;
         }
@@ -216,20 +260,66 @@ impl Ink {
         let o = self.line;
         unsafe {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            #[cfg(test)]
+            if BENCH.load(std::sync::atomic::Ordering::Relaxed) == 6 {
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            // Ellipses and lines go out as sprites (see `Gpu::queue_ellipse`): the whole
+            // figure's handed over at once, then drawn in as few runs as its order allows.
+            // Outlines are all one colour, so their order doesn't matter and anything
+            // that isn't a sprite can go first.
+            let mut slow_outline = Vec::new();
             for (i, s) in self.shapes.iter().enumerate() {
                 if !s.ol || s.add {
                     continue;
                 }
-                br.SetColor(&gfx::color(self.ink[0], self.ink[1], self.ink[2], self.ink[3] * s.col[3]));
-                match &s.kind {
-                    Kind::Ell { m, rx, ry, k } => {
-                        dc.SetTransform(m);
-                        dc.FillEllipse(&ellipse(*rx + o * k, *ry + o * k), br);
+                let c = gfx::color(self.ink[0], self.ink[1], self.ink[2], self.ink[3] * s.col[3]);
+                let queued = match &s.kind {
+                    Kind::Ell { m, rx, ry, k } => gpu.queue_ellipse(m, *rx + o * k, *ry + o * k, c),
+                    Kind::Line { a, b, w } => gpu.queue_line(*a, *b, w + 2.0 * o, c),
+                    Kind::Rect { m, x, y, w, h, r, k } => {
+                        let e = o * k;
+                        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+                        gpu.queue_rect(m, x - e, y - e, w + 2.0 * e, h + 2.0 * e, r + e, c)
                     }
-                    Kind::Line { a, b, w } => {
-                        dc.SetTransform(&gfx::identity());
-                        dc.DrawLine(pt(*a), pt(*b), br, w + 2.0 * o, &gpu.round);
+                    _ => false,
+                };
+                if !queued {
+                    slow_outline.push((i, c));
+                }
+            }
+            // fills keep their order: anything that isn't a sprite splits the run
+            let mut slow_fill = Vec::new();
+            for (i, s) in self.shapes.iter().enumerate() {
+                if s.add {
+                    continue;
+                }
+                let c = gfx::color(s.col[0], s.col[1], s.col[2], s.col[3]);
+                if !queue(gpu, &s.kind, c) {
+                    slow_fill.push((i, c, gpu.queued()));
+                }
+            }
+            // brush colours are straight alpha (Direct2D premultiplies them itself),
+            // so the light adds its colour times its strength (kept soft: it also lays a
+            // little cover over what's behind). Added light is the same in any order.
+            let lit = gpu.queued();
+            let mut slow_glow = Vec::new();
+            for (i, s) in self.shapes.iter().enumerate() {
+                if s.add {
+                    let c = gfx::color(s.col[0], s.col[1], s.col[2], s.col[3] * 0.55);
+                    if !queue(gpu, &s.kind, c) {
+                        slow_glow.push((i, c));
                     }
+                }
+            }
+            let end = gpu.queued();
+            gpu.send_queued();
+
+            for &(i, c) in &slow_outline {
+                br.SetColor(&c);
+                match &self.shapes[i].kind {
+                    Kind::Ell { m, rx, ry, k } => gpu.fill_ellipse(m, *rx + o * k, *ry + o * k, 8.0, br),
+                    Kind::Line { a, b, w } => gpu.draw_line(*a, *b, w + 2.0 * o, br),
                     Kind::Poly(_) => {
                         if let Some(g) = &self.geos[i] {
                             dc.SetTransform(&gfx::identity());
@@ -243,43 +333,45 @@ impl Ink {
                     }
                 }
             }
-            for (i, s) in self.shapes.iter().enumerate() {
-                if s.add {
-                    continue;
-                }
-                br.SetColor(&gfx::color(s.col[0], s.col[1], s.col[2], s.col[3]));
-                fill(dc, br, gpu, &s.kind, self.geos[i].as_ref());
+            let mut from = 0;
+            for &(i, c, at) in &slow_fill {
+                gpu.draw_queued(from, at);
+                from = at;
+                br.SetColor(&c);
+                fill(dc, br, gpu, &self.shapes[i].kind, self.geos[i].as_ref(), 8.0);
             }
-            if self.shapes.iter().any(|s| s.add) {
+            gpu.draw_queued(from, lit);
+            if lit < end || !slow_glow.is_empty() {
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
-                for (i, s) in self.shapes.iter().enumerate() {
-                    if !s.add {
-                        continue;
-                    }
-                    // brush colours are straight alpha (Direct2D premultiplies them itself),
-                    // so the light adds its colour times its strength (kept soft: it
-                    // also lays a little cover over what's behind)
-                    br.SetColor(&gfx::color(s.col[0], s.col[1], s.col[2], s.col[3] * 0.55));
-                    fill(dc, br, gpu, &s.kind, self.geos[i].as_ref());
+                gpu.draw_queued(lit, end);
+                for &(i, c) in &slow_glow {
+                    br.SetColor(&c);
+                    // glows pulse through endless sizes: never worth tessellating ahead
+                    fill(dc, br, gpu, &self.shapes[i].kind, self.geos[i].as_ref(), 0.0);
                 }
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
             }
+            gpu.clear_queued();
             dc.SetTransform(&gfx::identity());
         }
         self.shapes.clear();
     }
 }
 
-unsafe fn fill(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, gpu: &Gpu, k: &Kind, geo: Option<&ID2D1PathGeometry>) {
+/// Queue an ellipse or line as a sprite; false if it has to be drawn another way.
+fn queue(gpu: &Gpu, k: &Kind, c: D2D1_COLOR_F) -> bool {
     match k {
-        Kind::Ell { m, rx, ry, .. } => {
-            dc.SetTransform(m);
-            dc.FillEllipse(&ellipse(*rx, *ry), br);
-        }
-        Kind::Line { a, b, w } => {
-            dc.SetTransform(&gfx::identity());
-            dc.DrawLine(pt(*a), pt(*b), br, *w, &gpu.round);
-        }
+        Kind::Ell { m, rx, ry, .. } => gpu.queue_ellipse(m, *rx, *ry, c),
+        Kind::Line { a, b, w } => gpu.queue_line(*a, *b, *w, c),
+        Kind::Rect { m, x, y, w, h, r, .. } => gpu.queue_rect(m, *x, *y, *w, *h, *r, c),
+        _ => false,
+    }
+}
+
+unsafe fn fill(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, gpu: &Gpu, k: &Kind, geo: Option<&ID2D1PathGeometry>, steps: f32) {
+    match k {
+        Kind::Ell { m, rx, ry, .. } => gpu.fill_ellipse(m, *rx, *ry, steps, br),
+        Kind::Line { a, b, w } => gpu.draw_line(*a, *b, *w, br),
         Kind::Poly(_) => {
             if let Some(g) = geo {
                 dc.SetTransform(&gfx::identity());
@@ -291,14 +383,6 @@ unsafe fn fill(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, gpu: &Gpu, k:
             dc.FillRoundedRectangle(&rrect(*x, *y, *w, *h, *r), br);
         }
     }
-}
-
-fn pt(p: (f32, f32)) -> D2D_POINT_2F {
-    D2D_POINT_2F { x: p.0, y: p.1 }
-}
-
-fn ellipse(rx: f32, ry: f32) -> D2D1_ELLIPSE {
-    D2D1_ELLIPSE { point: D2D_POINT_2F { x: 0.0, y: 0.0 }, radiusX: rx, radiusY: ry }
 }
 
 fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> D2D1_ROUNDED_RECT {
