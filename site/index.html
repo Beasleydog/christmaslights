@@ -729,7 +729,14 @@
         if (this.state === "defileTurn") { this.setState("pee", 3.2); return; }
         if (this.state === "pee") { this.setState("poop", 3.6); return; }
         this.defiling = false; this.defiled = true;
-        if (this.state === "poop") { this.setState("sit", rand(3, 5)); return; }
+        if (this.state === "poop") {
+          // job done: stroll off the way he's facing
+          const dir = Math.cos(this.faceTo) >= 0 ? 1 : -1;
+          let x = this.x + dir * rand(220, 360);
+          if (x < 60 || x > YW - 60) x = this.x - dir * rand(220, 360);
+          this.goTo(x, this.py + rand(-60, 60));
+          this.setState("walk", 12); return;
+        }
       }
       if (this.sleep) { this.sleep = false; this.setState("stretch", 1.4); return; }
       const other = actors3d.find(a => a !== this && !a.m.deer && !a.dead);
@@ -785,7 +792,8 @@
       const away = this.py < scrollY + innerHeight * .12 || this.py > scrollY + innerHeight + 30;
       this.offscreen = away ? this.offscreen + dt : 0;
       // once the black dog is down, the white dog goes over and does his business on him
-      if (this.potty && !this.defiled && !this.defiling && blackDog.dead && blackDog.deadT > 2 && blackDog.bbox) {
+      if (this.potty && !this.defiled && !this.defiling && blackDog.dead && blackDog.deadT > 2 && blackDog.bbox &&
+          !revengeHerd.some(d => !d.dead && ["revenge", "gore", "gloat", "dance"].includes(d.state))) {   // wait for the dance to finish
         const v = blackDog, reach = this.m.L * this.s * .85;
         let dir = this.x < v.x ? -1 : 1;
         const spot = (d) => (d < 0 ? v.bbox.l : v.bbox.r) + d * reach;
@@ -1671,7 +1679,7 @@
   actors3d.push(blackDog, whiteDog, ...deer);
   actors3d.forEach(a => { a.tx = a.x; a.ty = a.py; a.timer = rand(.2, 3); a.build(); });
   if (!OG && Math.random() < .5) { whiteDog.sleep = true; whiteDog.setState("sleep", rand(6, 14)); whiteDog.sleepAmt = 1; }
-  if (params.has("debug")) window.__scene = { deer, blackDog, whiteDog, snowmen, layoutYard };
+  if (params.has("debug")) window.__scene = { deer, blackDog, whiteDog, snowmen, layoutYard, revengeHerd };
   addEventListener("resize", layoutYard);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(layoutYard);
   addEventListener("load", layoutYard);
