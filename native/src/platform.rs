@@ -21,6 +21,8 @@ pub const COPY_QUIT: usize = 2;
 pub const COPY_CLEAR_YARD: usize = 3;
 /// A dev build's admin command for the yard, as text (see `yard::Shared::admin`).
 pub const COPY_ADMIN: usize = 4;
+/// take one find (by its `advent` key) out of the yard
+pub const COPY_YARD_REMOVE: usize = 5;
 
 pub fn controller_hwnd() -> Option<HWND> {
     unsafe { FindWindowW(MSG_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }

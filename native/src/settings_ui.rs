@@ -198,6 +198,8 @@ struct YardView {
     painter: Option<crate::album::Painter>,
     pics: std::collections::HashMap<String, egui::TextureHandle>,
     found: Vec<String>,
+    /// what's in the yard: each find and how many
+    contents: Vec<(&'static crate::advent::Item, usize)>,
     /// the admin panel (dev builds): which find is picked, and the day being pretended
     admin_pick: usize,
     admin_day: u8,
@@ -932,6 +934,7 @@ impl SettingsApp {
             painter: None,
             pics: Default::default(),
             found: crate::yard::found(),
+            contents: crate::yard::contents(),
             admin_pick: 0,
             admin_day: crate::advent::pretend_day(),
             zoom: None,
@@ -945,6 +948,7 @@ impl SettingsApp {
             if st != view.stamp {
                 view.stamp = st;
                 view.found = crate::yard::found();
+                view.contents = crate::yard::contents();
             }
         }
         if view.painter.is_none() {
@@ -1025,6 +1029,56 @@ impl SettingsApp {
           });
           ui.add_space(gap - ui.spacing().item_spacing.y);
         }
+
+        // ---- what's out there now, each kind with a button to take one away
+        let total: usize = view.contents.iter().map(|r| r.1).sum();
+        section(ui, "In your yard", &if total == 1 { "1 thing".to_string() } else { format!("{total} things") });
+        card(ui, |ui| {
+            if view.contents.is_empty() {
+                para(ui, "Nothing yet. What you find in presents ends up here.");
+                return;
+            }
+            para(ui, "The more there is, the more work for your computer. If things feel slow, take some away.");
+            ui.add_space(4.0);
+            let mut take = None;
+            for (i, (item, n)) in view.contents.iter().enumerate() {
+                let key = format!("yard-{}", item.key);
+                let tex = match view.pics.get(&key) {
+                    Some(t) => Some(t.clone()),
+                    None => (|| {
+                        let px = (36.0 * ppp).round() as u32;
+                        let p = view.painter.as_mut()?.find(px, item.find, 0.0)?;
+                        let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
+                        let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+                        view.pics.insert(key, t.clone());
+                        Some(t)
+                    })(),
+                };
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                    if let Some(t) = &tex {
+                        ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    ui.label(RichText::new(item.name).size(13.5));
+                    if *n > 1 {
+                        ui.label(RichText::new(format!("× {n}")).size(13.0).color(MUTED));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let b = ui.add(egui::Button::new(RichText::new("−").size(16.0)).min_size(vec2(30.0, 26.0)).corner_radius(CornerRadius::same(8)));
+                        if b.on_hover_text("Take one away").clicked() {
+                            take = Some(i);
+                        }
+                    });
+                });
+            }
+            if let Some(i) = take {
+                platform::send_copydata(platform::COPY_YARD_REMOVE, view.contents[i].0.key.as_bytes());
+                view.contents[i].1 -= 1;
+                if view.contents[i].1 == 0 {
+                    view.contents.remove(i);
+                }
+            }
+        });
 
         // ---- admin, for trying things out (only in builds run from cargo's target folder)
         if crate::updater::dev_build() {

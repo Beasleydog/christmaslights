@@ -164,6 +164,8 @@ pub struct Shared {
     next_id: u32,
     /// admin commands waiting for the next step (they need a window and its snow)
     admin: Vec<Admin>,
+    /// finds to take out of the yard, and how many windows have looked for one
+    remove: Vec<(&'static Item, u8)>,
 }
 
 /// What a dev build's admin panel can ask of the yard.
@@ -195,6 +197,7 @@ impl Shared {
             last_json: String::new(),
             save_check: 0.0,
             admin: Vec::new(),
+            remove: Vec::new(),
             fast,
             ink: Ink::new(),
             next_id: 1,
@@ -222,6 +225,14 @@ impl Shared {
 
     /// A dev build's admin command: `sleigh`, `day N` (0 = the real date),
     /// `findall`, `forget`, `gift KEY`, `show KEY`, `place KEY`, `placeall`.
+    /// Take one of these (an `advent` key) out of the yard: the newest one that isn't
+    /// in someone's hand. Done in the next step of whichever window has one.
+    pub fn remove(&mut self, key: &str) {
+        if let Some(it) = advent::by_key(key) {
+            self.remove.push((it, 0));
+        }
+    }
+
     pub fn admin(&mut self, cmd: &str) {
         let mut words = cmd.split_whitespace();
         let verb = words.next().unwrap_or("");
@@ -247,6 +258,7 @@ impl Shared {
             ("show", Some(it)) => self.admin.push(Admin::Show(it)),
             ("place", Some(it)) => self.admin.push(Admin::Place(it)),
             ("placeall", _) => self.admin.push(Admin::PlaceAll),
+            ("remove", Some(it)) => self.remove(it.key),
             _ => {}
         }
     }
@@ -788,9 +800,7 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     }
     let pw = primary.min(last);
     let (w, sc) = dims[pw];
-    // the newest dozen walk about; the rest are kept safe for later
-    let start = saved.critters.len().saturating_sub(12);
-    for p in &saved.critters[start..] {
+    for p in &saved.critters {
         let id = sh.id();
         let x = (0.1 + 0.8 * sh.rng.next()) * w;
         let pet = Pet::new(id, Breed::from_u8(p.breed), p.seed, x.max(40.0 * sc), &mut sh.rng);
@@ -1021,6 +1031,17 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
         run_admin(sh, y, pile, &mut rng, c, cmd);
         lively = true;
     }
+    // removals: whichever window has one takes it; the rest pass it on for a moment
+    let mut left = Vec::new();
+    for (it, tries) in std::mem::take(&mut sh.remove) {
+        if take_away(sh, y, it) {
+            sh.save_due = true;
+            lively = true;
+        } else if tries < 30 {
+            left.push((it, tries + 1));
+        }
+    }
+    sh.remove.extend(left);
 
     step_sleigh(sh, y, &mut rng, c, &mut lively);
     step_men(sh, y, pile, puffs, &mut rng, c, &mut lively);
@@ -1417,6 +1438,62 @@ fn run_admin(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, 
         }
     }
     sh.save_due = true;
+}
+
+/// Take the newest `it` out of this window's yard, unless it's being carried.
+/// Snowmen melt away; anything else is just gone.
+fn take_away(sh: &mut Shared, y: &mut Win, it: &'static Item) -> bool {
+    let held = y.drag.as_ref().map(|d| d.target);
+    match it.find {
+        Find::Thing(d) => {
+            let Some(i) = y.things.iter().rposition(|t| t.kind == d && held != Some(Target::Thing(t.id))) else { return false };
+            y.things.remove(i);
+        }
+        Find::Pet(b) => {
+            let Some(i) = y.pets.iter().rposition(|p| p.breed == b && held != Some(Target::Pet(p.id))) else { return false };
+            let p = y.pets.remove(i);
+            if let Some(j) = sh.saved.critters.iter().rposition(|s| s.seed == p.seed && s.breed == b.to_u8()) {
+                sh.saved.critters.remove(j);
+            }
+        }
+        Find::Snowman => {
+            let Some(m) = y.men.iter_mut().rev().find(|m| !m.melting && held != Some(Target::Man(m.id))) else { return false };
+            m.melting = true;
+        }
+    }
+    if y.hover.is_some_and(|h| !matches!(h, Target::Gift(_))) {
+        y.hover = None;
+    }
+    true
+}
+
+/// What's in the yard as last saved, for the settings window: each find and how many.
+pub fn contents() -> Vec<(&'static Item, usize)> {
+    let s = load_saved();
+    let mut out: Vec<(&'static Item, usize)> = Vec::new();
+    let mut add = |it: Option<&'static Item>| {
+        if let Some(it) = it {
+            match out.iter_mut().find(|(i, _)| i.key == it.key) {
+                Some(row) => row.1 += 1,
+                None => out.push((it, 1)),
+            }
+        }
+    };
+    for t in &s.things {
+        let d = Deco::from_u8(t.kind);
+        add(advent::all().find(|i| i.find == Find::Thing(d)));
+    }
+    for p in &s.critters {
+        let b = Breed::from_u8(p.breed);
+        add(advent::all().find(|i| i.find == Find::Pet(b)));
+    }
+    for _ in &s.snowmen {
+        add(Some(&advent::SNOWMAN));
+    }
+    // in calendar order, snowmen last
+    let order = |it: &Item| advent::all().position(|i| i.key == it.key).unwrap_or(usize::MAX);
+    out.sort_by_key(|(it, _)| order(it));
+    out
 }
 
 /// A shown-off find reaches its spot and comes to life there.

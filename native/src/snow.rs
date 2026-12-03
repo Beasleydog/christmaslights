@@ -709,6 +709,11 @@ impl SnowLayer {
         yard::clear_all(&mut self.yard, &mut yards, &hwnds);
     }
 
+    /// Take one of these (an `advent` key) out of the yard, from the settings window.
+    pub fn yard_remove(&mut self, key: &str) {
+        self.yard.remove(key);
+    }
+
     /// A command from a dev build's admin panel.
     pub fn yard_admin(&mut self, cmd: &str) {
         self.yard.admin(cmd);

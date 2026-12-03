@@ -1185,6 +1185,7 @@ impl App {
             }
             Ev::Copy(COPY_QUIT, _) => return false,
             Ev::Copy(COPY_CLEAR_YARD, _) => self.snow.clear_yard(),
+            Ev::Copy(COPY_YARD_REMOVE, bytes) => self.snow.yard_remove(&String::from_utf8_lossy(&bytes)),
             Ev::Copy(COPY_ADMIN, bytes) => self.snow.yard_admin(&String::from_utf8_lossy(&bytes)),
             Ev::Copy(..) => {}
             Ev::Display => self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400)),
