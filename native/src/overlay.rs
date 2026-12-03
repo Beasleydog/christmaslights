@@ -636,6 +636,7 @@ impl App {
     }
 
     fn render(&mut self) {
+        let _t = crate::timing::span("lights.render");
         if self.gpu.is_none() || self.strips.is_empty() || self.hidden_for_fullscreen {
             return;
         }
@@ -952,6 +953,7 @@ impl App {
         }
         let Some(gpu) = self.gpu.as_ref() else { return };
         let cfg = self.settings.snow_layer();
+        let _t = crate::timing::span("snow.render");
         if !self.snow.render(gpu, &cfg) {
             self.gpu_lost = true;
         }
@@ -1399,7 +1401,10 @@ pub fn run() {
                     let mut pt = POINT::default();
                     let cursor = if GetCursorPos(&mut pt).is_ok() { Some(pt) } else { None };
                     let snow_settings = app.settings.snow_layer();
-                    app.snow.step(&snow_settings, dt, cursor);
+                    {
+                        let _t = crate::timing::span("snow.step");
+                        app.snow.step(&snow_settings, dt, cursor);
+                    }
                     app.render_snow();
                     next_snow += snow_interval;
                     if next_snow <= now || next_snow > now + snow_interval {

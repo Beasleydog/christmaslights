@@ -1354,6 +1354,7 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, u: 
 }
 
 fn step_things(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
+    let _t = crate::timing::span("yard.step.things");
     let sc = c.sc;
     let mut lands = Vec::new();
     {

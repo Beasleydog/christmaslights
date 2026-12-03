@@ -969,6 +969,7 @@ impl SnowLayer {
     }
 
     fn step_yard(&mut self, s: &Snow, dt: f32, cursor: Option<POINT>) {
+        let _t = crate::timing::span("snow.step.yard");
         let widths: Vec<f32> = self.wins.iter().map(|w| w.w()).collect();
         let busy = self.wins.iter().any(|w| w.yard.has_sleigh());
         let sleigh = self.yard.tick(dt, &widths, busy);
@@ -1104,6 +1105,7 @@ impl SnowLayer {
         for wi in 0..self.wins.len() {
             if s.pile {
                 let (scale, w) = (self.wins[wi].scale(), self.wins[wi].w());
+                let _t = crate::timing::span("snow.render.pile_cache");
                 if self.wins[wi].pile.refresh_cache(gpu, tint, scale, w).is_err() {
                     ok = false;
                 }
@@ -1129,7 +1131,11 @@ impl SnowLayer {
 
                 let yctx = yard::Ctx { s, dt: 0.0, w: win.w(), h: win.h(), sc: scale, cursor: None, hwnd: 0, origin: (0, 0), wind: 0.0 };
                 // the yard stands in the drift: drawn first so the snow covers its feet
-                yard::draw_back(&mut self.yard, &win.yard, gpu, &yctx);
+                {
+                    let _t = crate::timing::span("snow.render.yard_back");
+                    yard::draw_back(&mut self.yard, &win.yard, gpu, &yctx);
+                }
+                let flakes_t = crate::timing::span("snow.render.flakes");
                 dc.SetTransform(&gfx::identity());
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
 
@@ -1223,8 +1229,14 @@ impl SnowLayer {
                 }
                 dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                 dc.SetTransform(&gfx::identity());
+                drop(flakes_t);
                 // anything in the air goes over the snow
-                yard::draw_front(&mut self.yard, &win.yard, gpu, &yctx);
+                {
+                    let _t = crate::timing::span("snow.render.yard_front");
+                    yard::draw_front(&mut self.yard, &win.yard, gpu, &yctx);
+                }
+                // the GPU's share mostly lands here, when the frame is flushed
+                let _t = crate::timing::span("snow.render.end_present");
                 dc.SetTransform(&gfx::identity());
                 dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 if dc.EndDraw(None, None).is_err() {

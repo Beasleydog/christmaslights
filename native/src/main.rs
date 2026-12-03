@@ -20,6 +20,7 @@ mod yard;
 mod flakes;
 mod install;
 mod sprites;
+mod timing;
 mod updater;
 
 fn main() {

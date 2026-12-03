@@ -946,6 +946,7 @@ impl SettingsApp {
             let tex = match view.pics.get(&key) {
                 Some(t) => Some(t.clone()),
                 None => (|| {
+                    let _t = crate::timing::span("settings.yard_tile");
                     let px = ((TILE - 12.0) * ppp).round() as u32;
                     let full = view.painter.as_mut()?.find(px, item.find, 0.0)?;
                     let p = match state {
@@ -1684,6 +1685,7 @@ fn style_titlebar() -> bool {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _t = crate::timing::span("settings.frame");
         if !self.titlebar_done {
             self.titlebar_done = style_titlebar();
         }
