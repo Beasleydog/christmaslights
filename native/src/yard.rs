@@ -209,7 +209,9 @@ impl Shared {
         } else if due > now {
             (due - now) as f32
         } else if due == 0 {
-            sh.sleigh_gap()
+            // the very first time (a new install, or the update that brings the yard):
+            // the sleigh comes right away, so there's something to open
+            6.0
         } else {
             // it came by while the yard was off: soon, but not the moment it starts
             60.0 * (2.0 + 13.0 * sh.rng.next())
