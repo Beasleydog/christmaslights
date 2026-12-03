@@ -50,7 +50,8 @@
   .scene svg { width: 100%; height: 100%; display: block; }
   .scene::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 70px; background: linear-gradient(180deg, rgba(205, 215, 243, 0), #cdd7f3 96%); }
   #critters { position: absolute; top: 0; left: 0; }
-  #snow { position: fixed; inset: 0; z-index: 2; pointer-events: none; transition: opacity .25s linear; }
+  /* the snow belongs to the night scene: it scrolls away with it (flakes fade out toward its bottom edge in the drawing) */
+  #snow { position: absolute; top: 0; left: 0; z-index: 2; pointer-events: none; }
   .star { animation: twinkle 3.6s ease-in-out infinite; }
   @keyframes twinkle { 0%, 100% { opacity: .9 } 50% { opacity: .25 } }
   .smoke circle { animation: smoke 7s ease-out infinite; transform-box: fill-box; transform-origin: center; opacity: 0; }
@@ -220,7 +221,7 @@
 
   .taskbar {
     position: absolute; left: 0; right: 0; bottom: 0; height: calc(48 * var(--v));
-    background: rgba(28, 30, 38, .86); backdrop-filter: blur(20px) saturate(1.4); -webkit-backdrop-filter: blur(20px) saturate(1.4);
+    background: rgba(28, 30, 38, .86);   /* no backdrop blur: nothing but a smooth gradient sits behind it, and blur re-runs every frame while scrolling */
     border-top: 1px solid rgba(255, 255, 255, .07);
     color: #fff; font-size: calc(12 * var(--v));
   }
@@ -1692,7 +1693,7 @@
   let W = 0, H = 0, flakes = [];
   const resize = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    W = innerWidth; H = innerHeight;
+    W = document.documentElement.clientWidth; H = document.querySelector(".scene").offsetHeight;
     cv.width = W * dpr; cv.height = H * dpr;
     cv.style.width = W + "px"; cv.style.height = H + "px";
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1708,15 +1709,22 @@
     const wind = Math.sin(now / 9000) * 14;
     ctx.clearRect(0, 0, W, H);
     ctx.fillStyle = "#fff";
+    const buckets = [];   // one path per brightness step instead of one fill per flake
     for (const f of flakes) {
       f.y += f.vy * dt;
       f.ph += dt * (.6 + f.z);
       f.x += wind * f.z * dt;
       if (f.y > H + 6) { f.y = -6; f.x = Math.random() * W; }
       if (f.x > W + 30) f.x = -30; else if (f.x < -30) f.x = W + 30;
-      ctx.globalAlpha = .35 + f.z * .6;
-      ctx.beginPath(); ctx.arc(f.x + Math.sin(f.ph) * f.sw, f.y, f.r, 0, 6.283); ctx.fill();
+      // fade out over the bottom 38% of the scene (same as a mask, without masking a canvas every frame)
+      const melt = Math.min(1, (H - f.y) / (H * .38));
+      if (melt <= 0) continue;
+      const bi = Math.round((.35 + f.z * .6) * melt * 40), x = f.x + Math.sin(f.ph) * f.sw;
+      if (!bi) continue;
+      (buckets[bi] || (buckets[bi] = new Path2D())).moveTo(x + f.r, f.y);
+      buckets[bi].arc(x, f.y, f.r, 0, 6.283);
     }
+    for (let bi = 0; bi < buckets.length; bi++) if (buckets[bi]) { ctx.globalAlpha = bi / 40; ctx.fill(buckets[bi]); }
     ctx.globalAlpha = 1;
   };
 
@@ -1852,12 +1860,17 @@
         b.th += b.om * h;
       }
       const v = reduce ? 1 : twinkle(t, b.i, b.q);
-      b.g.setAttribute("transform", `translate(${b.x.toFixed(1)} ${b.y.toFixed(1)}) rotate(${(b.th * 57.2958).toFixed(2)})`);
-      b.dark.setAttribute("opacity", ((1 - v) * .74).toFixed(3));
-      b.coreEl.setAttribute("opacity", (v * .85).toFixed(3));
-      b.glow.setAttribute("cx", (b.x - Math.sin(b.th) * b.yc).toFixed(1));
-      b.glow.setAttribute("cy", (b.y + Math.cos(b.th) * b.yc).toFixed(1));
-      b.glow.setAttribute("opacity", (Math.pow(v, 1.5) * .9).toFixed(3));
+      // only touch the DOM when a value actually changed: a resting bulb costs nothing
+      const tf = `translate(${b.x.toFixed(1)} ${b.y.toFixed(1)}) rotate(${(b.th * 57.2958).toFixed(2)})`;
+      if (tf !== b.tf) {
+        b.tf = tf; b.g.setAttribute("transform", tf);
+        b.glow.setAttribute("cx", (b.x - Math.sin(b.th) * b.yc).toFixed(1));
+        b.glow.setAttribute("cy", (b.y + Math.cos(b.th) * b.yc).toFixed(1));
+      }
+      const od = ((1 - v) * .74).toFixed(3), oc = (v * .85).toFixed(3), og = (Math.pow(v, 1.5) * .9).toFixed(3);
+      if (od !== b.od) { b.od = od; b.dark.setAttribute("opacity", od); }
+      if (oc !== b.oc) { b.oc = oc; b.coreEl.setAttribute("opacity", oc); }
+      if (og !== b.og) { b.og = og; b.glow.setAttribute("opacity", og); }
     }
   };
 
@@ -1867,10 +1880,7 @@
     const dt = Math.min(.05, (now - lastT) / 1000); lastT = now;
     const t = now / 1000;
     if (!reduce) {
-      // the page's snow fades away once the night scene scrolls past, so the text below is easy to read
-      const fade = 1 - Math.min(1, Math.max(0, (scrollY - innerHeight * 0.35) / (innerHeight * 0.45)));
-      if (fade !== cv._fade) { cv.style.opacity = fade; cv._fade = fade; if (!fade) ctx.clearRect(0, 0, W, H); }
-      if (fade > 0) drawSnow(now, dt);
+      if (scrollY < H) drawSnow(now, dt);   // nothing to draw once the night scene has scrolled away
       // reindeer live in the night scene: skip them once it has scrolled away
       for (const a of actors3d) a.update(dt, now);
       for (const sm of snowmen) sm.step(dt);

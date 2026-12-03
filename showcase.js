@@ -93,10 +93,14 @@
       st.W = W; st.H = H; st.k = W / virt;
       shot.style.setProperty("--v", st.k + "px");
       st.dpr = Math.min(window.devicePixelRatio || 1, 2);
-      for (const n in st.cv) {
-        st.cv[n].width = Math.round(W * st.dpr); st.cv[n].height = Math.round(H * st.dpr);
-      }
       st.layout && st.layout();
+      // a stage can say its drawing only covers a band at the top: a smaller canvas is less to clear and composite
+      st.CH = st.bandH ? Math.min(H, Math.ceil(st.bandH())) : H;
+      for (const n in st.cv) {
+        st.cv[n].width = Math.round(W * st.dpr); st.cv[n].height = Math.round(st.CH * st.dpr);
+        st.cv[n].style.height = st.CH + "px";
+      }
+      st.layout2 && st.layout2();
       st.render(0);
     };
     st.rect = (el) => {   // element rect in shot coordinates
@@ -104,7 +108,7 @@
       return { l: a.left - b.left, t: a.top - b.top, r: a.right - b.left, b: a.bottom - b.top };
     };
     st.render = (dt) => {
-      for (const n in st.cx) { st.cx[n].setTransform(st.dpr, 0, 0, st.dpr, 0, 0); st.cx[n].clearRect(0, 0, st.W, st.H); }
+      for (const n in st.cx) { st.cx[n].setTransform(st.dpr, 0, 0, st.dpr, 0, 0); st.cx[n].clearRect(0, 0, st.W, st.CH); }
       st.step(dt);
     };
     st.kick = (s) => { st.kickUntil = Math.max(st.kickUntil, performance.now() + s * 1000); };
@@ -260,7 +264,9 @@
       musicWin("right:9%;top:36%;width:calc(340*var(--v))"));
     let preset = LIGHTS[0], bulbs = [], wire = null, shape = null, grads = null, U = 1, t0 = -10, nextAuto = 8;
     const st = makeStage(shot, ["glow", "main"], {
-      layout() { build(); },
+      layout2() { build(); },
+      // the deepest any preset reaches: wire sag + a big globe + its glow, with room to swing
+      bandH: () => 215 * st.k * 1.25,
       step(dt) { draw(dt); },
     });
     const ptr = trackPointer(st);
@@ -340,12 +346,9 @@
         const gx = b.x - Math.sin(b.th) * shape.yc, gy = b.y + Math.cos(b.th) * shape.yc;
         const a = Math.pow(v, 1.5) * 0.9;
         if (a > 0.01) {
-          const gr = g.createRadialGradient(gx, gy, 0, gx, gy, G);
-          [[0, 0.95], [0.16, 0.55], [0.3, 0.26], [0.5, 0.1], [0.75, 0.02], [1, 0]].forEach(([o, al]) => gr.addColorStop(o, rgba(col, al * a)));
-          g.fillStyle = gr; g.fillRect(gx - G, gy - G, G * 2, G * 2);
-          const G2 = G * 2.6, sp = g.createRadialGradient(gx, gy, 0, gx, gy, G2);
-          sp.addColorStop(0, rgba(col, 0.07 * a)); sp.addColorStop(1, rgba(col, 0));
-          g.fillStyle = sp; g.fillRect(gx - G2, gy - G2, G2 * 2, G2 * 2);
+          const spr = glowSprite(col, G), G2 = G * 2.6;
+          g.globalAlpha = Math.min(1, a);
+          g.drawImage(spr, gx - G2, gy - G2, G2 * 2, G2 * 2);
         }
 
         // bulb
@@ -365,7 +368,31 @@
         c.lineTo(sw, sl); c.lineTo(-sw, sl); c.closePath(); c.fill();
         c.restore();
       }
-      g.globalCompositeOperation = "source-over";
+      g.globalCompositeOperation = "source-over"; g.globalAlpha = 1;
+    }
+
+    // One bulb's halo + soft spill, drawn once per colour at full strength. Both gradients scale
+    // linearly with brightness, so drawing the sprite at globalAlpha = brightness is the same picture.
+    const sprites = new Map();
+    let spriteG = 0;
+    function glowSprite(col, G) {
+      if (G !== spriteG || sprites.size > 400) { sprites.clear(); spriteG = G; }
+      const q = (v) => Math.round(v / 4) * 4;   // 4/255 steps: far below what a soft glow can show
+      const key = q(col[0]) * 1e6 + q(col[1]) * 1e3 + q(col[2]);   // q() can reach 256, so no bit packing
+      let cv = sprites.get(key);
+      if (cv) return cv;
+      const c3 = [q(col[0]), q(col[1]), q(col[2])], G2 = G * 2.6, S = Math.ceil(G2 * 2 * st.dpr);
+      cv = document.createElement("canvas"); cv.width = cv.height = S;
+      const x = cv.getContext("2d"), m = S / 2, f = S / (G2 * 2);
+      x.globalCompositeOperation = "lighter";
+      const gr = x.createRadialGradient(m, m, 0, m, m, G * f);
+      [[0, 0.95], [0.16, 0.55], [0.3, 0.26], [0.5, 0.1], [0.75, 0.02], [1, 0]].forEach(([o, al]) => gr.addColorStop(o, rgba(c3, al)));
+      x.fillStyle = gr; x.fillRect(0, 0, S, S);
+      const sp = x.createRadialGradient(m, m, 0, m, m, m);
+      sp.addColorStop(0, rgba(c3, 0.07)); sp.addColorStop(1, rgba(c3, 0));
+      x.fillStyle = sp; x.fillRect(0, 0, S, S);
+      sprites.set(key, cv);
+      return cv;
     }
 
     function select(p) {
@@ -440,6 +467,26 @@
       for (let i = 0; i < this.n; i++) h[i] = clamp(h[i] - melt * dt, 0, this.max[i]);
     }
     draw(c, t) {
+      // the body of the pile changes slowly: redraw its bitmap now and then, blit it every frame
+      const dpr = c.getTransform().a;
+      if (!this.cache || (t - this.cachedAt > 1 / 12) || this.cacheDpr !== dpr) {
+        let top = Infinity, bot = 0;
+        for (let i = 0; i < this.n; i++) { top = Math.min(top, this.ground[i] - this.h[i]); bot = Math.max(bot, this.ground[i]); }
+        top = Math.max(0, Math.floor(top - 12 * this.k)); bot = Math.min(this.H, Math.ceil(bot + 12 * this.k));
+        const hh = Math.max(1, bot - top);
+        if (!this.cache) this.cache = document.createElement("canvas");
+        const cw = Math.ceil(this.W * dpr), ch = Math.ceil(hh * dpr);
+        if (this.cache.width !== cw || this.cache.height !== ch) { this.cache.width = cw; this.cache.height = ch; }
+        const x = this.cache.getContext("2d");
+        x.setTransform(dpr, 0, 0, dpr, 0, -top * dpr);
+        x.clearRect(0, top, this.W, hh);
+        this.body(x);
+        this.cacheTop = top; this.cacheH = hh; this.cachedAt = t ?? 0; this.cacheDpr = dpr;
+      }
+      c.drawImage(this.cache, 0, this.cacheTop, this.W, this.cacheH);
+      this.glint(c, t);
+    }
+    body(c) {
       const { cw, n, h, ground, seg, k } = this;
       const g0 = this.ground[0], fill = c.createLinearGradient(0, g0 - 40 * k, 0, g0);
       fill.addColorStop(0, "#ffffff"); fill.addColorStop(0.6, "#f3f6ff"); fill.addColorStop(1, "#d8e1f6");
@@ -467,7 +514,9 @@
       c.restore();
       c.lineWidth = Math.max(1, 1.1 * k); c.strokeStyle = "rgba(140,160,210,.55)";
       for (const T of tops) c.stroke(T);
-      // a few glints on the surface
+    }
+    glint(c, t) {
+      const { cw, h, ground, k } = this;
       if (t !== undefined) {
         c.fillStyle = "#fff";
         for (const gl of this.glints) {
@@ -544,7 +593,7 @@
       for (let i = 0; live > want && i < flakes.length; i++) if (!flakes[i].retire) { flakes[i].retire = true; live--; }
       const gust = 0.6 * Math.sin(t * 0.45) + 0.4 * Math.sin(t * 1.3 + 2);
       const wind = (cur.wind * 110 * (1 + cur.gusts * 0.6 * gust) + cur.gusts * 26 * Math.sin(t * 0.8)) * k;
-      const R = 70 * k;
+      const R = 70 * k, buckets = [];
       for (let i = flakes.length - 1; i >= 0; i--) {
         const f = flakes[i];
         const z = 1 - cur.depth * (1 - f.z);
@@ -574,13 +623,20 @@
           }
         }
         const a = cur.opacity * (0.35 + 0.65 * z);
-        c.globalAlpha = a;
         if (isC) {
           const img = crystals[f.design], s = r * 2;
+          c.globalAlpha = a;
           c.save(); c.translate(f.x, f.y); c.rotate(f.rot); c.drawImage(img, -s / 2, -s / 2, s, s); c.restore();
         } else {
-          c.beginPath(); c.arc(f.x, f.y, r, 0, TAU); c.fill();
+          // dots share one path per brightness step (1/40: finer than the eye can tell on a 2px dot)
+          const bi = Math.round(a * 40);
+          (buckets[bi] || (buckets[bi] = new Path2D())).moveTo(f.x + r, f.y);
+          buckets[bi].arc(f.x, f.y, r, 0, TAU);
         }
+      }
+      for (let bi = 0; bi < buckets.length; bi++) {
+        if (!buckets[bi]) continue;
+        c.globalAlpha = bi / 40; c.fill(buckets[bi]); buckets[bi] = null;
       }
       c.globalAlpha = 1;
     };
