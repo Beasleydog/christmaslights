@@ -602,6 +602,17 @@
   const depthScale = (x, y) => clamp(.62 + (y - groundTopAt(x)) / 760 * .5, .62, 1.12);
   const viewZone = () => [scrollY + innerHeight * .3, scrollY + innerHeight - 22];
   const clampGround = (x, y) => { const cx = clamp(x, 34, YW - 34); return [cx, clamp(y, groundTopAt(cx) + 6, YH - 26)]; };
+  // a body that topples near the edge of the page slides in as it falls, so it and its
+  // pool stay on the page instead of being cut off where the yard ends
+  const keepOnPage = (a) => {
+    const b = a.bbox; if (!b) return;
+    const pr = a.poolAt ? 92 * a.s : 0, px = a.poolAt ? a.poolAt[0] : a.x, pb = a.poolAt ? a.poolAt[1] + 36 * a.s : -1e9;
+    const down = Math.max(b.b, pb) - (YH - 6), left = 6 - Math.min(b.l, px - pr), right = Math.max(b.r, px + pr) - (YW - 6);
+    let dx = 0, dy = 0;
+    if (down > 0) dy = -down;
+    if (left > 0) dx = left; else if (right > 0) dx = -right;
+    if (dx || dy) { a.x += dx; a.py += dy; a.build(); }
+  };
   let blockers = [];
   const measureBlockers = () => {
     const sel = document.body.classList.contains("chaos") ? ".download, .notwin, h1, .tagline, .pill" : ".show .shot, .show-copy, footer span, .download, .notwin, h1, .tagline, .pill";
@@ -713,6 +724,13 @@
       return best;
     }
     think() {
+      if (this.defiling) {
+        // walk over, turn round, pee, then poop, right up against the body
+        if (this.state === "defileTurn") { this.setState("pee", 3.2); return; }
+        if (this.state === "pee") { this.setState("poop", 3.6); return; }
+        this.defiling = false; this.defiled = true;
+        if (this.state === "poop") { this.setState("sit", rand(3, 5)); return; }
+      }
       if (this.sleep) { this.sleep = false; this.setState("stretch", 1.4); return; }
       const other = actors3d.find(a => a !== this && !a.m.deer && !a.dead);
       const opts = [
@@ -756,8 +774,8 @@
         this.roll = (Math.PI / 2) * (t * t * (3 - 2 * t)) - bounce;
         this.headA += (20 - this.headA) * Math.min(1, dt * 3); this.yaw *= .9; this.wag = 0; this.v = 0;
         this.sitAmt *= .9; this.crouch *= .9; this.bow *= .9; this.liftLeg *= .9; this.sleepAmt *= .9;
-        if (!this.bled && this.deadT > .6) { this.bled = true; spawnPool(this); }
-        this.build();
+        this.build(); keepOnPage(this);
+        if (!this.bled && this.deadT > .6) { this.bled = true; this.build(); spawnPool(this); }
         return;
       }
       if (this.chases && pointer.active && now < this.chaseUntil) {
@@ -766,7 +784,18 @@
       // follow the visitor down (or up) the page
       const away = this.py < scrollY + innerHeight * .12 || this.py > scrollY + innerHeight + 30;
       this.offscreen = away ? this.offscreen + dt : 0;
-      if (away && this.state !== "cursor" && this.state !== "follow" && (!this.sleep || this.offscreen > 2.5)) {
+      // once the black dog is down, the white dog goes over and does his business on him
+      if (this.potty && !this.defiled && !this.defiling && blackDog.dead && blackDog.deadT > 2 && blackDog.bbox) {
+        const v = blackDog, reach = this.m.L * this.s * .85;
+        let dir = this.x < v.x ? -1 : 1;
+        const spot = (d) => (d < 0 ? v.bbox.l : v.bbox.r) + d * reach;
+        if (spot(dir) < 34 || spot(dir) > YW - 34) dir = -dir;
+        this.defiling = true; this.sleep = false; this.sleepAmt = 0;
+        this.faceTo = dir > 0 ? 0 : Math.PI;
+        this.goTo(spot(dir), v.footY());
+        this.setState("defile", 25);
+      }
+      if (away && !this.defiling && this.state !== "cursor" && this.state !== "follow" && (!this.sleep || this.offscreen > 2.5)) {
         this.sleep = false; this.wanderSpot(300, 0, true); this.setState("follow", 20);
       }
       this.chaseTime = this.state === "cursor" ? (this.chaseTime || 0) + dt : Math.max(0, (this.chaseTime || 0) - dt * 1.5);
@@ -809,7 +838,13 @@
             if (this.target && Math.hypot(this.target.x - this.x, this.target.y - this.py) < 90) this.target.bump((Math.cos(this.theta) >= 0 ? 1 : -1) * 14);
           }
           break;
+        case "defile":
+          speed = base * 2.6; this.wag = .7; turnRate = 5; this.headT = -4;
+          if (this.arrived(8)) this.setState("defileTurn", 1.1);
+          break;
+        case "defileTurn": this.turnTo(this.faceTo, dt); this.headT = 20; this.wag = .4; break;
         case "pee": {
+          if (this.defiling) this.turnTo(this.faceTo, dt);
           this.headT = -4; this.wag = .1; const t = 3.2 - this.timer;
           if (t > .4 && t < 2.6) lift = 1;
           if (t > .9 && !this.peed) { this.peed = true; spawnPee(this); }
@@ -817,6 +852,7 @@
           break;
         }
         case "poop": {
+          if (this.defiling) this.turnTo(this.faceTo, dt);
           this.headT = -8; this.wag = 0; const t = 3.6 - this.timer;
           if (t > .3 && t < 3) crouch = 1;
           if (t > 1.6 && !this.pooped) { this.pooped = true; spawnPoop(this); }
@@ -1204,8 +1240,8 @@
         this.roll = (Math.PI / 2) * (t * t * (3 - 2 * t)) - bounce;
         this.headA += (30 - this.headA) * Math.min(1, dt * 3);
         this.yaw *= .9;
-        if (!this.bled && this.deadT > .7) { this.bled = true; spawnPool(this); }
-        this.build();
+        this.build(); keepOnPage(this);
+        if (!this.bled && this.deadT > .7) { this.bled = true; this.build(); spawnPool(this); }
         return;
       }
       // keep an eye out for dogs
