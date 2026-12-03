@@ -927,7 +927,7 @@ impl SettingsApp {
         section(ui, "How it works", "");
         card(ui, |ui| {
             hint(ui, "Every few hours a sleigh flies over and drops presents. Click one to open it.");
-            hint(ui, "Each day of December opens up one more thing that can come out of them, and they get better the closer it gets to Christmas.");
+            hint(ui, "Each day of December opens up one more thing that can come out of them, and they get better the closer it gets to Christmas. Now and then one holds a snowman.");
             hint(ui, "Drag anything in the yard to move it, or click it to see what it does.");
         });
 

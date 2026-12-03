@@ -226,6 +226,10 @@ impl Shared {
     /// come, more likely one not found yet, and not more of something the yard
     /// already has plenty of.
     fn pick_find(&self, rng: &mut Rng) -> &'static Item {
+        // now and then a snowman instead, while there's room for one
+        if self.saved.snowmen.len() < MAX_MEN && rng.next() < 0.2 {
+            return &advent::SNOWMAN;
+        }
         let cal = advent::calendar(advent::season_year());
         let open = &cal[..advent::open_days().min(cal.len())];
         let saved = &self.saved;
@@ -236,6 +240,7 @@ impl Shared {
                 let full = match it.find {
                     Find::Thing(d) => saved.things.iter().filter(|t| t.kind == d.to_u8()).count() >= d.most(),
                     Find::Pet(b) => saved.critters.iter().filter(|c| c.breed == b.to_u8()).count() >= 3 || saved.critters.len() >= 12,
+                    Find::Snowman => false,
                 };
                 if full {
                     0.0
@@ -368,6 +373,9 @@ struct Drag {
     from: (f32, f32),
     moved: bool,
 }
+
+/// Snowmen standing at once; past this the oldest melts back into the drift.
+const MAX_MEN: usize = 4;
 
 struct Man {
     id: u32,
@@ -653,6 +661,7 @@ fn find_size(f: Find) -> (f32, f32) {
             let k = Pet::size_of(b);
             (b.half_len() * k * 1.3, b.height() * k * if b.is_dog() { 1.0 } else { 1.3 })
         }
+        Find::Snowman => snowman::GIFT_SIZE,
     }
 }
 
@@ -1315,8 +1324,11 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
 fn give_reward(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, x: f32, top: f32, find: Option<&'static Item>) {
     let sc = c.sc;
     let item = find.unwrap_or_else(|| sh.pick_find(rng));
-    let new = !sh.saved.found.iter().any(|f| f == item.key);
-    sh.discover(item.key);
+    let collected = item.find != Find::Snowman;
+    let new = collected && !sh.saved.found.iter().any(|f| f == item.key);
+    if collected {
+        sh.discover(item.key);
+    }
     let (hw, _) = find_size(item.find);
     let half = hw * sc;
     let side = if rng.next() < 0.5 { -1.0 } else { 1.0 };
@@ -1346,6 +1358,22 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, u: 
             p.happy = 1.0;
             y.pets.push(p);
             sh.saved.critters.push(SavedPet { breed: b.to_u8(), seed: u.seed });
+        }
+        Find::Snowman => {
+            let (r, parts) = snowman::from_gift(u.seed);
+            let mut m = Man::new(id, x, [r[0] * sc, r[1] * sc, r[2] * sc], parts, rng);
+            m.y = gy;
+            m.born = 1.0;
+            m.pop.v = -4.0;
+            y.men.push(m);
+            // no more than a few at a time: the oldest melts back into the drift
+            let alive = y.men.iter().filter(|m| m.alive()).count();
+            if alive > MAX_MEN {
+                if let Some(old) = y.men.iter_mut().filter(|m| m.alive()).max_by(|a, b| a.age.total_cmp(&b.age)) {
+                    old.melting = true;
+                }
+            }
+            sh.saved.snowmen.push(SavedMan { mon: 0, x: 0.0, r, parts });
         }
     }
     let (_, tall) = find_size(u.item.find);
@@ -2065,6 +2093,13 @@ fn draw_find(ink: &mut Ink, gpu: &Gpu, f: Find, at: (f32, f32), k: f32, sc: f32,
             ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(0x24170f), line * k.sqrt(), 1.0);
             let p = critter::Pose { seed, t, blink: (t * 0.6).fract() < 0.04, ..Default::default() };
             critter::draw(ink, gpu, b, &p, false);
+        }
+        Find::Snowman => {
+            let (r, parts) = snowman::from_gift(seed);
+            let u = sc * k;
+            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(snowman::INK), line * k.sqrt(), 1.0);
+            let p = snowman::Pose { t, born: 1.0, twinkle: 1.0, blink: (t * 0.5).fract() < 0.04, ..Default::default() };
+            snowman::draw(ink, gpu, r, &parts, &p, pal);
         }
     }
 }

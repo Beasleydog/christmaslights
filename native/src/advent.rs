@@ -15,6 +15,8 @@ pub enum Find {
     Thing(Deco),
     /// an animal on the big four-legged rig
     Pet(Breed),
+    /// a snowman in a random outfit: not on the calendar, just a nice surprise
+    Snowman,
 }
 
 pub struct Item {
@@ -27,6 +29,9 @@ pub struct Item {
 const fn it(key: &'static str, name: &'static str, find: Find) -> Item {
     Item { key, name, find }
 }
+
+/// What's in a present that holds a snowman. Never in the collection.
+pub const SNOWMAN: Item = it("snowman", "Snowman", Find::Snowman);
 
 pub const MENORAH: Item = it("menorah", "Menorah", Find::Thing(Deco::Menorah));
 
@@ -94,7 +99,7 @@ pub fn all() -> impl Iterator<Item = &'static Item> {
 }
 
 pub fn by_key(key: &str) -> Option<&'static Item> {
-    all().find(|i| i.key == key)
+    all().chain(std::iter::once(&SNOWMAN)).find(|i| i.key == key)
 }
 
 /// Today on the local calendar: (year, month, day).

@@ -44,6 +44,17 @@ impl Painter {
                 let p = critter::Pose { blink: false, seed: 11, look: -0.05, t, ..Default::default() };
                 self.pet(size, b, &p, 0.0)
             }
+            Find::Snowman => {
+                let (r, parts) = crate::snowman::from_gift(7);
+                let px = size as f32;
+                let k = px * 0.88 / crate::snowman::height(r, &parts).max(1.0);
+                let pal = self.palette.clone();
+                self.draw(size, |ink, gpu| {
+                    let pose = crate::snowman::Pose { t, born: 1.0, twinkle: 1.0, ..Default::default() };
+                    ink.begin(Xf { x: px * 0.5, y: px * 0.94, a: k, d: k, ..Xf::ID }, hex(crate::snowman::INK), 0.9 * k, 1.0);
+                    crate::snowman::draw(ink, gpu, r, &parts, &pose, &pal);
+                })
+            }
         }
     }
 
@@ -171,6 +182,7 @@ pub fn clip(size: u32, painter: &mut Painter, find: Find, t: f32) -> Option<Pic>
     use std::f32::consts::PI;
     let smooth = |a: f32, b: f32, x: f32| crate::ink::smoothstep(a, b, x);
     match find {
+        Find::Snowman => painter.find(size, find, t),
         Find::Thing(d) => {
             let mut p = decor::Pose { t, ..decor::Pose::still(17) };
             p.blink = (t * 0.7).fract() < 0.04;
@@ -277,7 +289,7 @@ mod tests {
     fn draws_every_find_and_its_shadow() {
         let mut p = Painter::new(&[[255, 60, 60], [80, 200, 255]]).expect("a Direct2D device");
         let ink = |pic: &Pic| pic.rgba.chunks(4).filter(|c| c[3] > 0).count();
-        for item in crate::advent::all() {
+        for item in crate::advent::all().chain(std::iter::once(&crate::advent::SNOWMAN)) {
             let pic = p.find(72, item.find, 0.0).expect("drawn");
             assert!(ink(&pic) > 200, "{} came out empty", item.key);
             assert!(ink(&shadow(&pic, 120, 0.5, 0.08)) > 200);

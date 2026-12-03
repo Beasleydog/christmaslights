@@ -27,12 +27,19 @@ pub struct Parts {
     pub seed: u32,
 }
 
+/// A snowman out of a present, by its seed: ball radii (px at scale 1) and outfit.
+pub fn from_gift(seed: u32) -> ([f32; 3], Parts) {
+    let base = 15.5 + 3.0 * hash(seed, 41);
+    ([base, base * 0.74, base * 0.56], Parts::random(seed))
+}
+/// Roughly the biggest a present's snowman gets: (half width, height).
+pub const GIFT_SIZE: (f32, f32) = (18.5, 88.0);
+
 pub const HATS: u8 = 7;
 pub const EXTRAS: u8 = 5;
 
 impl Parts {
     /// A snowman of its own, with whatever it happens to be wearing.
-    #[allow(dead_code)] // nothing builds snowmen just now; kept for when something does
     pub fn random(seed: u32) -> Parts {
         let h = |k: u32| hash(seed, k);
         let pick = |v: f32, n: u8| ((v * n as f32) as u8).min(n - 1);
