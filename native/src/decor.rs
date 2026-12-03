@@ -119,13 +119,6 @@ impl Deco {
     pub fn moves(self) -> bool {
         self.hops() || self.walks()
     }
-    /// How many can be in the yard at once before presents stop bringing more.
-    pub fn most(self) -> usize {
-        match self {
-            Deco::Igloo | Deco::GingerHouse | Deco::Tree | Deco::Lamppost | Deco::Santa | Deco::Yeti | Deco::Menorah | Deco::RemNote => 1,
-            _ => 3,
-        }
-    }
 }
 
 /// A cardinal's flight from one spot to another.
@@ -329,7 +322,28 @@ impl Thing {
                 if self.hops > 0 && (self.turn.x - self.dir).abs() < 0.2 {
                     self.hops -= 1;
                     let (vx, vy) = if bird { (55.0, 170.0) } else { (95.0, 250.0) };
-                    self.feet.launch(&mut self.vx, self.dir * vx * sc * (0.8 + 0.4 * rng.next()), -vy * sc);
+                    let (mut vx, mut vy) = (vx * sc * (0.8 + 0.4 * rng.next()), vy * sc);
+                    // a step up in the way (the taskbar's edge): hop high enough to clear
+                    // it, or, if it's too tall, turn round
+                    let g = crate::ground::GRAVITY * sc;
+                    let half = legs.half * 0.5;
+                    let here = crate::ground::stand(e.pile, self.x, half);
+                    let reach = (vx * 2.0 * vy / g).max(legs.half * 2.5);
+                    let top = (1..=4).map(|i| crate::ground::stand(e.pile, self.x + self.dir * reach * i as f32 / 4.0, half)).fold(here, f32::min);
+                    let rise = here - top;
+                    if rise > vy * vy / (2.0 * g) * 0.7 {
+                        let up = rise + 8.0 * sc;
+                        if up > 120.0 * sc {
+                            self.dir = -self.dir;
+                            self.hops = 0;
+                            self.timer = 0.3;
+                            return (None, false);
+                        }
+                        vy = (2.0 * g * up).sqrt();
+                        // forward enough to come down clear of the edge
+                        vx = vx.max(legs.half * 1.6 * g / (2.0 * vy));
+                    }
+                    self.feet.launch(&mut self.vx, self.dir * vx, -vy);
                     self.timer = if bird { 0.12 } else { 0.18 } + 0.15 * rng.next();
                     if self.hops == 0 {
                         self.timer = 1.0 + 3.5 * rng.next();
