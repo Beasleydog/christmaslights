@@ -288,45 +288,6 @@ impl Pile {
         (a..=b).map(|c| self.surface(c)).fold(f32::MAX, f32::min)
     }
 
-    /// The deepest overlap of a circle with the ground, treating every column as a solid
-    /// block from its surface down: `(nx, ny, depth)` with the normal pointing out of the
-    /// ground toward the circle's centre. Open snow is soft: a ball settles `soft` of the
-    /// way into it (at most a third of its radius).
-    pub(crate) fn circle_contact(&self, x: f32, y: f32, r: f32, soft: f32) -> Option<(f32, f32, f32)> {
-        let n = self.h.len();
-        if n == 0 {
-            return None;
-        }
-        let a = (((x - r) / self.col_w).floor().max(0.0) as usize).min(n - 1);
-        let b = (((x + r) / self.col_w).floor().max(0.0) as usize).min(n - 1);
-        let mut best: Option<(f32, f32, f32)> = None;
-        for c in a..=b {
-            let sink = if self.seg[c] == 0 { (self.h[c] * soft).min(r * 0.33) } else { 0.0 };
-            let top = self.surface(c) + sink;
-            let (x0, x1) = (c as f32 * self.col_w, (c + 1) as f32 * self.col_w);
-            let px = x.clamp(x0, x1);
-            let hit = if y >= top && px == x {
-                // centre inside the block (only ever just): straight up out of it
-                Some((0.0, -1.0, y - top + r))
-            } else {
-                // nearest point of the block: its top, or its side below the top
-                let py = y.max(top);
-                let (dx, dy) = (x - px, y - py);
-                let d2 = dx * dx + dy * dy;
-                (d2 < r * r).then(|| {
-                    let d = d2.sqrt().max(1e-4);
-                    (dx / d, dy / d, r - d)
-                })
-            };
-            if let Some(h) = hit {
-                if best.map_or(true, |b| h.2 > b.2) {
-                    best = Some(h);
-                }
-            }
-        }
-        best
-    }
-
     /// Snow depth on open ground at `x` (0 over icon caps).
     pub(crate) fn depth_at(&self, x: f32) -> f32 {
         match self.col(x) {
@@ -737,13 +698,6 @@ impl SnowLayer {
         yard::save_now(&mut self.yard, &yards, &dims);
     }
 
-    /// Dress a snowman, as chosen in the settings window.
-    pub fn dress(&mut self, uid: u32, hat: u8, extra: u8) {
-        let mut yards: Vec<&mut yard::Win> = self.wins.iter_mut().map(|w| &mut w.yard).collect();
-        yard::dress(&mut self.yard, &mut yards, uid, hat, extra);
-        self.save_yard();
-    }
-
     /// Empty the yard (the collection of finds stays).
     pub fn clear_yard(&mut self) {
         let hwnds: Vec<isize> = self.wins.iter().map(|w| w.hwnd.0 as isize).collect();
@@ -1017,7 +971,7 @@ impl SnowLayer {
     fn step_yard(&mut self, s: &Snow, dt: f32, cursor: Option<POINT>) {
         let widths: Vec<f32> = self.wins.iter().map(|w| w.w()).collect();
         let busy = self.wins.iter().any(|w| w.yard.has_sleigh());
-        let (ball, sleigh) = self.yard.tick(dt, &widths, busy);
+        let sleigh = self.yard.tick(dt, &widths, busy);
         for wi in 0..self.wins.len() {
             let wind = self.wind(s, 1.0, self.wins[wi].scale());
             let win = &mut self.wins[wi];
@@ -1033,7 +987,7 @@ impl SnowLayer {
                 wind,
             };
             self.puffs.clear();
-            yard::step(&mut self.yard, &mut win.yard, &mut win.pile, &mut self.puffs, &ctx, ball == Some(wi), sleigh == Some(wi));
+            yard::step(&mut self.yard, &mut win.yard, &mut win.pile, &mut self.puffs, &ctx, sleigh == Some(wi));
             for p in &self.puffs {
                 if win.flakes.len() >= MAX_FLAKES {
                     break;

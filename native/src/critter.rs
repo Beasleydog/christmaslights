@@ -16,6 +16,10 @@ pub enum Breed {
     BlackDog,
     /// the white pup in a cone
     ConePup,
+    /// big, dark, slow, with broad flat antlers
+    Moose,
+    /// a reindeer with a glowing red nose
+    Rudolph,
 }
 
 impl Breed {
@@ -23,6 +27,8 @@ impl Breed {
         match v {
             1 => Breed::BlackDog,
             2 => Breed::ConePup,
+            3 => Breed::Moose,
+            4 => Breed::Rudolph,
             _ => Breed::Reindeer,
         }
     }
@@ -31,28 +37,33 @@ impl Breed {
             Breed::Reindeer => 0,
             Breed::BlackDog => 1,
             Breed::ConePup => 2,
+            Breed::Moose => 3,
+            Breed::Rudolph => 4,
         }
     }
     pub fn is_dog(self) -> bool {
-        self != Breed::Reindeer
+        matches!(self, Breed::BlackDog | Breed::ConePup)
     }
     /// Distance covered by one full gait cycle (local units), walking .. galloping.
     pub fn stride(self, run: f32) -> f32 {
-        match self {
-            Breed::Reindeer => lerp(34.0, 64.0, run),
-            _ => lerp(17.0, 34.0, run),
+        if self.is_dog() {
+            lerp(17.0, 34.0, run)
+        } else {
+            lerp(34.0, 64.0, run)
         }
     }
     pub fn walk_speed(self) -> f32 {
         match self {
-            Breed::Reindeer => 30.0,
-            _ => 34.0,
+            Breed::Moose => 24.0,
+            _ if self.is_dog() => 34.0,
+            _ => 30.0,
         }
     }
     pub fn run_speed(self) -> f32 {
         match self {
-            Breed::Reindeer => 120.0,
-            _ => 115.0,
+            Breed::Moose => 95.0,
+            _ if self.is_dog() => 115.0,
+            _ => 120.0,
         }
     }
     /// Half the body length, for spacing and ground sampling.
@@ -127,7 +138,7 @@ fn legs(b: Breed) -> [Leg; 4] {
     // walk: lateral sequence (LH, LF, RH, RF); gallop: rotary, hinds then fronts
     let mk = |hip, l1, l2, w1, w2, bend, walk_off, run_off, near, front| Leg { hip, l1, l2, w1, w2, bend, walk_off, run_off, near, front };
     match b {
-        Breed::Reindeer => [
+        _ if !b.is_dog() => [
             mk((-11.5, 4.0), 10.0, 11.2, 5.6, 2.5, -1.0, 0.0, 0.0, false, false),
             mk((10.5, 5.0), 9.6, 10.6, 4.0, 2.4, 1.0, 0.25, 0.52, false, true),
             mk((-9.5, 4.5), 10.0, 11.2, 5.6, 2.5, -1.0, 0.5, 0.11, true, false),
@@ -193,7 +204,11 @@ struct Look {
 fn look(b: Breed, seed: u32, far: bool) -> Look {
     let v = 0.92 + 0.16 * crate::anim::hash(seed, 11);
     match b {
-        Breed::Reindeer => {
+        Breed::Moose => {
+            let coat = if far { hex(0x3a2619) } else { shade(hex(0x4f3425), v) };
+            Look { coat, coat_far: shade(coat, 0.8), belly: shade(hex(0x7d604a), v), curl: coat, dark: hex(0x1d130d), eye: hex(0x120c08), ink: hex(0x1a110b) }
+        }
+        Breed::Reindeer | Breed::Rudolph => {
             let coat = if far { hex(0x6d4630) } else { shade(hex(0x8b5a3c), v) };
             Look { coat, coat_far: shade(coat, 0.78), belly: shade(hex(0xc99d75), v), curl: coat, dark: hex(0x2a1a12), eye: hex(0x1a120d), ink: hex(0x24170f) }
         }
@@ -357,6 +372,9 @@ pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool)
         } else {
             ink.ell(0.0, 0.0, 15.0, 8.4, lk.coat);
             ink.ell(10.0, -0.5, 7.6, 8.0, lk.coat);
+            if b == Breed::Moose {
+                ink.ell_rot(8.0, -6.5, 7.5, 5.0, -0.2, lk.coat);
+            }
             ink.ell(-10.5, -0.8, 7.8, 7.6, lk.coat);
             ink.details(true);
             ink.ell(1.0, 4.0, 11.5, 3.6, lk.belly);
@@ -378,7 +396,7 @@ pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool)
             ink.details(false);
             // collar and bell
             let collar = (lerp(sh.0, head.0, 0.38), lerp(sh.1, head.1, 0.38));
-            let kind = (var * 3.0) as u32;
+            let kind = if b == Breed::Moose { 9 } else if b == Breed::Rudolph { 0 } else { (var * 3.0) as u32 };
             if kind < 2 && !far {
                 let col = if kind == 0 { hex(0xc23a2f) } else { hex(0x2f6e52) };
                 let (dx, dy) = (head.0 - sh.0, head.1 - sh.1);
@@ -402,7 +420,7 @@ pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool)
         if dog {
             draw_dog_head(ink, b, &lk, p);
         } else {
-            draw_deer_head(ink, &lk, p, var);
+            draw_deer_head(ink, b, &lk, p, var);
         }
         ink.restore();
     }
@@ -442,7 +460,11 @@ fn eye(ink: &mut Ink, x: f32, y: f32, r: f32, col: Rgba, blink: bool) {
     }
 }
 
-fn draw_deer_head(ink: &mut Ink, lk: &Look, p: &Pose, var: f32) {
+fn draw_deer_head(ink: &mut Ink, b: Breed, lk: &Look, p: &Pose, var: f32) {
+    if b == Breed::Moose {
+        draw_moose_head(ink, lk, p, var);
+        return;
+    }
     let ant = 0.88 + 0.26 * var;
     let antler = hex(0xe4d1a8);
     let beam = |ink: &mut Ink, ox: f32, oy: f32, col: Rgba| {
@@ -461,8 +483,61 @@ fn draw_deer_head(ink: &mut Ink, lk: &Look, p: &Pose, var: f32) {
     ink.ell(5.0, 1.6, 3.8, 2.9, lk.coat);
     ink.details(true);
     ink.ell(5.6, 2.1, 3.0, 2.0, shade(lk.coat, 0.82));
-    ink.ell(8.4, 1.0, 1.6, 1.35, lk.dark);
+    if b == Breed::Rudolph {
+        ink.details(false);
+        ink.circle(8.6, 1.0, 2.0, hex(0xe0242a));
+        ink.details(true);
+        ink.circle(8.0, 0.3, 0.6, hex(0xffb0a8));
+        ink.glow(8.6, 1.0, 9.0 + 1.5 * (p.t * 2.2).sin(), hex(0xff3a30), 0.7);
+    } else {
+        ink.ell(8.4, 1.0, 1.6, 1.35, lk.dark);
+    }
     eye(ink, 1.3, -1.3, 1.1, lk.eye, p.blink);
+    ink.details(false);
+}
+
+/// A moose's head: broad flat antlers, a long overhanging muzzle and the bell
+/// hanging under the throat.
+fn draw_moose_head(ink: &mut Ink, lk: &Look, p: &Pose, var: f32) {
+    let antler = hex(0xd9c49a);
+    let s = 0.9 + 0.2 * var;
+    // a broad flat palm sweeping back and up off each side of the head, its outer
+    // edge broken into a row of points
+    let palm = |ink: &mut Ink, ox: f32, oy: f32, col: Rgba| {
+        let pts = [
+            (-0.5, -3.0),
+            (-3.5, -6.5),
+            (-2.0, -10.0),
+            (-1.0, -14.5),
+            (-3.4, -12.6),
+            (-4.6, -17.0),
+            (-6.4, -13.8),
+            (-8.4, -17.6),
+            (-9.8, -14.2),
+            (-12.4, -17.0),
+            (-13.2, -13.2),
+            (-16.6, -14.4),
+            (-15.6, -10.6),
+            (-19.0, -10.4),
+            (-16.4, -7.4),
+            (-11.0, -6.0),
+            (-5.6, -4.6),
+            (-2.4, -1.6),
+        ];
+        let v: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x * s + ox, y * s + oy)).collect();
+        ink.poly(&v, col);
+    };
+    palm(ink, 3.0, -0.6, shade(antler, 0.78));
+    palm(ink, 0.0, 0.0, antler);
+    ink.ell_rot(-3.0, -2.4, 3.0, 1.6, -0.5 + p.ear, lk.coat);
+    // the bell under the chin
+    ink.ell(1.5, 6.5, 1.6, 3.4, lk.coat);
+    ink.ell(0.0, 0.0, 6.0, 4.8, lk.coat);
+    ink.ell_rot(7.0, 2.6, 5.0, 3.4, 0.25, lk.coat);
+    ink.details(true);
+    ink.ell_rot(8.5, 3.8, 3.0, 1.8, 0.25, shade(lk.coat, 0.75));
+    ink.ell(10.6, 3.2, 0.9, 0.7, lk.dark);
+    eye(ink, 1.4, -1.6, 1.05, lk.eye, p.blink);
     ink.details(false);
 }
 

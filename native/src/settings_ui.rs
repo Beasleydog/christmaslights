@@ -9,7 +9,6 @@ use crate::anim::{self, hash, Quirks};
 use crate::config::{self, BulbStyle, PaletteId, Pattern, Placement, Settings, Snow, SnowTint, WireColor, SNOW_PRESETS};
 use crate::flakes::{self, Seg};
 use crate::platform;
-use crate::snowman;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
     Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -198,15 +197,29 @@ struct SettingsApp {
 struct YardView {
     painter: Option<crate::album::Painter>,
     pics: std::collections::HashMap<String, egui::TextureHandle>,
-    album: crate::yard::Album,
+    found: Vec<String>,
     read_at: Instant,
     stamp: Option<std::time::SystemTime>,
     confirm_clear: bool,
 }
 
-const HAT_NAMES: [&str; 7] = ["No hat", "Top hat", "Bucket", "Beanie", "Earmuffs", "Saucepan", "Crown"];
-const EXTRA_NAMES: [&str; 5] = ["Nothing", "Scarf", "Mittens", "Broom", "String of lights"];
-const FRIEND_NAMES: [&str; 3] = ["Reindeer", "Cone pup", "Black dog"];
+/// A little padlock over a tile whose day hasn't come yet.
+fn padlock(p: &egui::Painter, c: Pos2) {
+    let col = Color32::from_rgb(120, 116, 108);
+    let body = Rect::from_center_size(c + vec2(0.0, 5.0), vec2(20.0, 15.0));
+    // the shackle: a half ring on two short legs
+    let (r, top) = (6.0_f32, c.y - 2.0);
+    let mut pts = vec![pos2(c.x - r, body.top())];
+    for i in 0..=12 {
+        let a = std::f32::consts::PI * (1.0 + i as f32 / 12.0);
+        pts.push(pos2(c.x + r * a.cos(), top + r * a.sin()));
+    }
+    pts.push(pos2(c.x + r, body.top()));
+    p.add(egui::Shape::line(pts, Stroke::new(2.6_f32, col)));
+    p.rect_filled(body, CornerRadius::same(3), col);
+    p.circle_filled(body.center() - vec2(0.0, 1.0), 2.0, SURFACE2);
+    p.line_segment([body.center(), body.center() + vec2(0.0, 3.5)], Stroke::new(1.6_f32, SURFACE2));
+}
 
 fn yard_stamp() -> Option<std::time::SystemTime> {
     std::fs::metadata(config::config_dir().join("yard.json")).and_then(|m| m.modified()).ok()
@@ -882,18 +895,18 @@ impl SettingsApp {
     }
 
     fn yard_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        if let Some(on) = self.page_header(ui, "Yard", "Snowballs, snowmen, a sleigh with presents, and the animals you find", Some(self.s.yard.enabled)) {
+        if let Some(on) = self.page_header(ui, "Yard", "A sleigh with presents, and a new find for every day of December", Some(self.s.yard.enabled)) {
             self.s.yard.enabled = on;
         }
         if !self.s.yard.enabled {
             note(ui, "The yard is off. Everything in it is kept for when you turn it back on.");
         }
 
-        // what's in the yard, re-read whenever it changes on disk
+        // what's been found, re-read whenever the yard writes it down
         let view = self.yard.get_or_insert_with(|| YardView {
             painter: None,
             pics: Default::default(),
-            album: crate::yard::album(),
+            found: crate::yard::found(),
             read_at: Instant::now(),
             stamp: yard_stamp(),
             confirm_clear: false,
@@ -903,147 +916,78 @@ impl SettingsApp {
             let st = yard_stamp();
             if st != view.stamp {
                 view.stamp = st;
-                view.album = crate::yard::album();
+                view.found = crate::yard::found();
             }
         }
         if view.painter.is_none() {
             view.painter = crate::album::Painter::new(&self.s.palette.colors(&self.s.custom_colors));
         }
         let ppp = ctx.pixels_per_point();
-        let mut pic = |key: String, pts: f32, make: &mut dyn FnMut(&mut crate::album::Painter, u32) -> Option<crate::album::Pic>| -> Option<egui::TextureHandle> {
-            if let Some(t) = view.pics.get(&key) {
-                return Some(t.clone());
-            }
-            let px = (pts * ppp).round() as u32;
-            let p = make(view.painter.as_mut()?, px)?;
-            let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
-            let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
-            view.pics.insert(key, t.clone());
-            Some(t)
-        };
-        let found = view.album.found.clone();
-        let have = |n: &str| found.iter().any(|f| f == n);
 
         section(ui, "How it works", "");
         card(ui, |ui| {
-            hint(ui, "Snowballs drop into the snow now and then. Push two about the same size together and they make a bigger one; push a small one hard into a bigger one and it hops on top. Three high comes alive.");
             hint(ui, "Every few hours a sleigh flies over and drops presents. Click one to open it.");
-            hint(ui, "Drag snowmen and animals to move them.");
+            hint(ui, "Each day of December opens up one more thing that can come out of them, and they get better the closer it gets to Christmas.");
+            hint(ui, "Drag anything in the yard to move it, or click it to see what it does.");
         });
 
-        // ---- the snowmen, to dress
-        let men = view.album.snowmen.clone();
-        section(ui, "Your snowmen", if men.is_empty() { "" } else { "Dress them in anything you've found" });
-        let mut dress: Option<(u32, u8, u8)> = None;
-        if men.is_empty() {
-            card(ui, |ui| hint(ui, "No snowmen yet. Stack three snowballs to build one."));
-        } else {
-            let hats: Vec<u8> = (0..snowman::HATS).filter(|&h| h == 0 || snowman::hat_name(h).is_some_and(|n| have(n))).collect();
-            let extras: Vec<u8> = (0..snowman::EXTRAS).filter(|&e| e == 0 || snowman::extra_name(e).is_some_and(|n| have(n))).collect();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                for (uid, r, parts) in &men {
-                    let key = format!("man{}-{}-{}-{}-{}", uid, parts.hat, parts.extra, parts.body, parts.seed);
-                    let tex = pic(key, 110.0, &mut |p, px| p.snowman(px, *r, parts));
-                    egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                        ui.set_width(170.0);
-                        ui.vertical_centered(|ui| {
-                            if let Some(t) = &tex {
-                                ui.add(egui::Image::new((t.id(), vec2(110.0, 110.0))));
-                            } else {
-                                ui.add_space(110.0);
-                            }
-                        });
-                        // step through what's been found (and whatever it's wearing now)
-                        let cycle = |ui: &mut Ui, list: &[u8], cur: u8, names: &[&str]| -> Option<u8> {
-                            let mut opts = list.to_vec();
-                            if !opts.contains(&cur) {
-                                opts.push(cur);
-                                opts.sort();
-                            }
-                            let at = opts.iter().position(|&o| o == cur).unwrap_or(0);
-                            let mut out = None;
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(opts.len() > 1, egui::Button::new("<").min_size(vec2(24.0, 22.0))).clicked() {
-                                    out = Some(opts[(at + opts.len() - 1) % opts.len()]);
-                                }
-                                let name = names.get(cur as usize).copied().unwrap_or("");
-                                ui.add_sized(vec2(102.0, 22.0), egui::Label::new(RichText::new(name).size(12.5)));
-                                if ui.add_enabled(opts.len() > 1, egui::Button::new(">").min_size(vec2(24.0, 22.0))).clicked() {
-                                    out = Some(opts[(at + 1) % opts.len()]);
-                                }
-                            });
-                            out
-                        };
-                        if let Some(h) = cycle(ui, &hats, parts.hat, &HAT_NAMES) {
-                            dress = Some((*uid, h, parts.extra));
-                        }
-                        if let Some(e) = cycle(ui, &extras, parts.extra, &EXTRA_NAMES) {
-                            dress = Some((*uid, parts.hat, e));
-                        }
-                    });
-                }
-            });
+        // ---- the calendar: found ones in full, the rest as shadows, locked till their day
+        let cal = crate::advent::calendar(crate::advent::season_year());
+        let open = crate::advent::open_days();
+        let have = |key: &str| view.found.iter().any(|f| f == key);
+        let n_found = cal.iter().filter(|it| have(it.key)).count();
+        section(ui, "Gifts", &format!("{} of {} found", n_found, cal.len()));
+        const TILE: f32 = 84.0;
+        let mut tiles = Vec::new();
+        for (i, item) in cal.iter().enumerate() {
+            let day = i + 1;
+            let state = if have(item.key) { 0 } else if day <= open { 1 } else { 2 };
+            let key = format!("find-{}-{}", item.key, state);
+            let tex = match view.pics.get(&key) {
+                Some(t) => Some(t.clone()),
+                None => (|| {
+                    let px = ((TILE - 12.0) * ppp).round() as u32;
+                    let full = view.painter.as_mut()?.find(px, item.find, 0.0)?;
+                    let p = match state {
+                        0 => full,
+                        1 => crate::album::shadow(&full, 120, 0.5, 0.06),
+                        _ => crate::album::shadow(&full, 130, 0.35, 0.11),
+                    };
+                    let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
+                    let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+                    view.pics.insert(key, t.clone());
+                    Some(t)
+                })(),
+            };
+            tiles.push((day, *item, state, tex));
         }
-        if let Some((uid, hat, extra)) = dress {
-            let json = format!("{{\"uid\":{uid},\"hat\":{hat},\"extra\":{extra}}}");
-            platform::send_copydata(platform::COPY_DRESS, json.as_bytes());
-            // show it straight away; the yard writes it down a moment later
-            if let Some(m) = view.album.snowmen.iter_mut().find(|m| m.0 == uid) {
-                m.2.hat = hat;
-                m.2.extra = extra;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for (day, item, state, tex) in tiles {
+                let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE), Sense::hover());
+                let pt = ui.painter();
+                pt.rect_filled(rect, CornerRadius::same(12), if state == 0 { SURFACE } else { SURFACE2 });
+                pt.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+                if let Some(t) = &tex {
+                    pt.image(t.id(), rect.shrink(6.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                pt.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, day.to_string(), egui::FontId::proportional(11.0), if state == 0 { MUTED } else { FAINT });
+                if state == 2 {
+                    padlock(pt, rect.center() + vec2(0.0, 3.0));
+                }
+                resp.on_hover_text(match state {
+                    0 => item.name.to_string(),
+                    1 => "Not found yet".to_string(),
+                    _ => format!("Opens December {day}"),
+                });
             }
-        }
-
-        // ---- the collection: found ones in full, the rest as soft shadows
-        let grid = |ui: &mut Ui, items: Vec<(String, String, bool)>, pic: &mut dyn FnMut(&str, bool) -> Option<egui::TextureHandle>| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for (key, name, got) in items {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(12), if got { SURFACE } else { SURFACE2 });
-                    ui.painter().rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
-                    if let Some(t) = pic(&key, got) {
-                        ui.painter().image(t.id(), rect.shrink(6.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    }
-                    resp.on_hover_text(if got { name } else { "Not found yet".to_string() });
-                }
-            });
-        };
-        let n_things = snowman::COSMETICS.iter().filter(|c| have(c.0)).count();
-        section(ui, "Snowman things", &format!("{} of {} found", n_things, snowman::COSMETICS.len()));
-        let things: Vec<(String, String, bool)> = snowman::COSMETICS
-            .iter()
-            .map(|c| {
-                let name = if c.1 != 0 { HAT_NAMES[c.1 as usize] } else { EXTRA_NAMES[c.2 as usize] };
-                (c.0.to_string(), name.to_string(), have(c.0))
-            })
-            .collect();
-        grid(ui, things, &mut |key, got| {
-            let i = snowman::COSMETICS.iter().position(|c| c.0 == key)?;
-            let k = format!("thing-{key}-{got}");
-            pic(k, 72.0, &mut |p, px| {
-                let full = p.cosmetic(px, i)?;
-                Some(if got { full } else { crate::album::shadow(&full, 120, 0.55) })
-            })
-        });
-        let n_friends = crate::yard::FRIENDS.iter().filter(|f| have(f.0)).count();
-        section(ui, "Animals", &format!("{} of {} found", n_friends, crate::yard::FRIENDS.len()));
-        let friends: Vec<(String, String, bool)> = crate::yard::FRIENDS.iter().enumerate().map(|(i, f)| (f.0.to_string(), FRIEND_NAMES[i].to_string(), have(f.0))).collect();
-        grid(ui, friends, &mut |key, got| {
-            let breed = crate::yard::FRIENDS.iter().find(|f| f.0 == key)?.1;
-            let k = format!("friend-{key}-{got}");
-            pic(k, 72.0, &mut |p, px| {
-                let full = p.animal(px, breed)?;
-                Some(if got { full } else { crate::album::shadow(&full, 120, 0.55) })
-            })
         });
 
         // ---- start over
         section(ui, "Start over", "");
         card(ui, |ui| {
             if !view.confirm_clear {
-                hint(ui, "Clear away every snowball, snowman, present and animal. What you've found stays in your collection.");
+                hint(ui, "Clear away every snowman, present and find in the yard. What you've found stays in your collection.");
                 if ui.button("Clear the yard").clicked() {
                     view.confirm_clear = true;
                 }
@@ -1053,7 +997,6 @@ impl SettingsApp {
                     if ui.button("Clear it").clicked() {
                         platform::send_copydata(platform::COPY_CLEAR_YARD, &[]);
                         view.confirm_clear = false;
-                        view.album.snowmen.clear();
                     }
                     if ui.button("Keep it").clicked() {
                         view.confirm_clear = false;

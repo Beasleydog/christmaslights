@@ -30,35 +30,9 @@ pub struct Parts {
 pub const HATS: u8 = 7;
 pub const EXTRAS: u8 = 5;
 
-/// Everything a snowman can wear, as (name, hat, extra), in the order the collection
-/// shows them. Presents hold these; once found they can go on any snowman.
-pub const COSMETICS: [(&str, u8, u8); 10] = [
-    ("hat1", 1, 0),
-    ("hat2", 2, 0),
-    ("hat3", 3, 0),
-    ("hat4", 4, 0),
-    ("hat5", 5, 0),
-    ("hat6", 6, 0),
-    ("scarf", 0, 1),
-    ("mittens", 0, 2),
-    ("broom", 0, 3),
-    ("lights", 0, 4),
-];
-
-/// The collection name of a hat (1..) or an extra (1..).
-pub fn hat_name(hat: u8) -> Option<&'static str> {
-    COSMETICS.iter().find(|c| c.1 == hat && hat != 0).map(|c| c.0)
-}
-pub fn extra_name(extra: u8) -> Option<&'static str> {
-    COSMETICS.iter().find(|c| c.2 == extra && extra != 0).map(|c| c.0)
-}
-
 impl Parts {
-    /// A new snowman: its own build, face and nose, but nothing to wear yet.
-    pub fn bare(seed: u32) -> Parts {
-        Parts { hat: 0, extra: 0, ..Parts::random(seed) }
-    }
-
+    /// A snowman of its own, with whatever it happens to be wearing.
+    #[allow(dead_code)] // nothing builds snowmen just now; kept for when something does
     pub fn random(seed: u32) -> Parts {
         let h = |k: u32| hash(seed, k);
         let pick = |v: f32, n: u8| ((v * n as f32) as u8).min(n - 1);
@@ -522,20 +496,5 @@ fn hat(ink: &mut Ink, kind: u8, r: f32, c0: Rgba, c1: Rgba) {
         }
         _ => {}
     }
-}
-
-/// A hat on its own (flying out of a present onto a snowman). Origin at the brim.
-/// A snowman standing still, smiling, feet at (x, y): for showing something off.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_still(ink: &mut Ink, gpu: &Gpu, x: f32, y: f32, r: [f32; 3], parts: &Parts, palette: &[Rgba], line: f32, fade: f32, t: f32) {
-    let pose = Pose { t, born: 1.0, twinkle: 1.0, ..Default::default() };
-    ink.begin(crate::ink::Xf { x, y, ..crate::ink::Xf::ID }, hex(INK), line, fade);
-    draw(ink, gpu, r, parts, &pose, palette);
-}
-
-/// A plain little snowman wearing one thing from `COSMETICS`.
-pub fn model(i: usize) -> Parts {
-    let (_, hat, extra) = COSMETICS[i.min(COSMETICS.len() - 1)];
-    Parts { body: 0, hat, face: 0, nose: 0, extra, c0: 0, c1: 1, seed: 7 }
 }
 

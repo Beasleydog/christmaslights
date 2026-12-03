@@ -1170,12 +1170,6 @@ impl App {
             }
             Ev::Copy(COPY_QUIT, _) => return false,
             Ev::Copy(COPY_CLEAR_YARD, _) => self.snow.clear_yard(),
-            Ev::Copy(COPY_DRESS, bytes) => {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-                    self.snow.dress(n("uid") as u32, n("hat").min(255) as u8, n("extra").min(255) as u8);
-                }
-            }
             Ev::Copy(..) => {}
             Ev::Display => self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400)),
             Ev::ShowSettings => self.show_settings(),

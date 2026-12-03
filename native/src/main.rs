@@ -9,6 +9,8 @@ mod platform;
 mod settings_ui;
 mod snow;
 mod album;
+mod advent;
+mod decor;
 mod ground;
 mod ink;
 mod critter;

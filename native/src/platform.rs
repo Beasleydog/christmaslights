@@ -19,8 +19,6 @@ pub const COPY_SETTINGS: usize = 1;
 pub const COPY_QUIT: usize = 2;
 /// Empty the yard (from the settings window).
 pub const COPY_CLEAR_YARD: usize = 3;
-/// Dress a snowman: JSON `{"uid": u32, "hat": u8, "extra": u8}`.
-pub const COPY_DRESS: usize = 4;
 
 pub fn controller_hwnd() -> Option<HWND> {
     unsafe { FindWindowW(MSG_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }

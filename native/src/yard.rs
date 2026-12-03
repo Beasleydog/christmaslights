@@ -1,26 +1,27 @@
 //! The snow yard: life in the drift along the bottom of the screen.
 //!
-//! - Now and then a snowball drops out of the sky and thumps into the pile in a burst
-//!   of snow. Nobody can make snowballs; you can only push the ones that fall. They
-//!   roll, follow the slope, pick up snow as they go (leaving a groove), and knock
-//!   into each other. Push a smaller ball into a bigger one fast enough and it hops on
-//!   top. Three high, the stack comes alive as a snowman.
-//! - Rarely a sleigh flies over and drops presents that plunge into the snow. Click one
-//!   to open it: a snowman kit, a new hat, a reindeer, a pup in a cone, or (rarely) the
-//!   little black dog. The animals stay, walking the drift, and the collection grows.
+//! - Now and then a sleigh flies over and drops presents that plunge into the snow.
+//!   Click one to open it: what's inside is shown off big in the middle of the screen,
+//!   then shrinks and flies down to its place in the yard. What a present can hold
+//!   comes from the advent calendar (`advent`): one new find for each day of December.
+//! - The finds stay: animals walk the drift, little creatures hop and waddle about,
+//!   decorations stand in the snow and glow. Everything can be picked up and moved,
+//!   and does something when clicked.
 //!
 //! Everything here lives in the snow windows and shares their frame clock: it costs
-//! nothing while snow is off, and next to nothing while the yard is quiet.
+//! nothing while the yard is off, and next to nothing while it's quiet.
 
+use crate::advent::{self, Find, Item};
 use crate::anim::hash;
 use crate::config::Snow;
 use crate::critter::{self, Breed};
 use crate::gfx::Gpu;
 use crate::ink::{alpha, hex, lerp, mix, pop, shade, smoothstep, Ink, Rgba, Spring, Xf};
 use crate::sleigh;
+use crate::decor::{self, Deco, Thing};
 use crate::ground::{Event, Feet, Legs};
 use crate::snow::{Pile, Rng};
-use crate::snowman::{self, Parts};
+use crate::snowman;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
@@ -54,36 +55,26 @@ struct Saved {
     critters: Vec<SavedPet>,
     snowmen: Vec<SavedMan>,
     gifts: Vec<SavedGift>,
-    balls: Vec<SavedBall>,
+    things: Vec<SavedThing>,
     /// when the sleigh comes next (seconds since 1970), so restarts don't reset it
     next_sleigh: u64,
-    /// everything ever found in a present (`snowman::COSMETICS` and `FRIENDS` names)
+    /// everything ever found in a present (`advent` keys)
     found: Vec<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct SavedBall {
+struct SavedThing {
     mon: usize,
+    /// across the monitor, 0..1
     x: f32,
-    /// radius and any stacked on top, in DIPs
-    r: f32,
-    stack: Vec<f32>,
+    kind: u8,
+    seed: u32,
 }
 
-/// The animals a present can hold, in the order the collection shows them.
-pub const FRIENDS: [(&str, Breed); 3] = [("reindeer", Breed::Reindeer), ("conepup", Breed::ConePup), ("blackdog", Breed::BlackDog)];
-
-/// What the settings window shows: everything found so far, and every snowman.
-pub struct Album {
-    pub found: Vec<String>,
-    /// (id, ball radii in DIPs, what it looks like and wears)
-    pub snowmen: Vec<(u32, [f32; 3], Parts)>,
-}
-
-pub fn album() -> Album {
-    let s = load_saved();
-    Album { found: s.found, snowmen: s.snowmen.iter().map(|m| (m.uid, m.r, m.parts)).collect() }
+/// What the settings window shows: everything found so far.
+pub fn found() -> Vec<String> {
+    load_saved().found
 }
 
 fn unix_now() -> u64 {
@@ -100,14 +91,12 @@ struct SavedPet {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SavedMan {
-    /// lasting id, so the settings window can dress this one
-    uid: u32,
     mon: usize,
     /// across the monitor, 0..1
     x: f32,
     /// ball radii in DIPs
     r: [f32; 3],
-    parts: Parts,
+    parts: snowman::Parts,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -115,6 +104,8 @@ struct SavedMan {
 struct SavedGift {
     mon: usize,
     x: f32,
+    /// what's inside (an `advent` key; empty for presents from before the calendar)
+    find: String,
     rarity: u8,
     seed: u32,
     /// width in DIPs
@@ -159,8 +150,10 @@ pub struct Ctx<'a> {
 pub struct Shared {
     rng: Rng,
     pub palette: Vec<Rgba>,
-    ball_in: f32,
     sleigh_in: f32,
+    /// menorah candles lit tonight, and when to look at the date again
+    candles: u8,
+    date_check: f32,
     saved: Saved,
     save_due: bool,
     /// the last thing written to yard.json, so an unchanged yard isn't rewritten
@@ -173,15 +166,16 @@ pub struct Shared {
 
 impl Shared {
     pub fn new() -> Shared {
-        // HL_YARD_FAST=1: snowballs every few seconds and a sleigh every half minute
+        // HL_YARD_FAST=1: a sleigh every half minute
         let fast = std::env::var_os("HL_YARD_FAST").is_some_and(|v| v != "0");
         let mut rng = Rng(0x5107_BA11 ^ (std::process::id().wrapping_mul(2654435761)));
         let _ = rng.next();
         let mut sh = Shared {
             rng,
             palette: vec![hex(0xc23a2f), hex(0x2f8f5b), hex(0xe3b34c), hex(0x2446a8)],
-            ball_in: 0.0,
             sleigh_in: 0.0,
+            candles: advent::candles(),
+            date_check: 60.0,
             saved: load_saved(),
             save_due: false,
             last_json: String::new(),
@@ -190,7 +184,6 @@ impl Shared {
             ink: Ink::new(),
             next_id: 1,
         };
-        sh.ball_in = sh.next_ball();
         let now = unix_now();
         let due = sh.saved.next_sleigh;
         sh.sleigh_in = if fast {
@@ -229,10 +222,42 @@ impl Shared {
         }
     }
 
-    fn next_ball(&mut self) -> f32 {
-        let mean = if self.fast { 4.0 } else { 55.0 };
-        // never two right on top of each other, otherwise a random wait
-        mean * (0.35 + -(1.0 - self.rng.next()).max(1e-4).ln() * 0.65)
+    /// What the next present holds: something from a day of the calendar that has
+    /// come, more likely one not found yet, and not more of something the yard
+    /// already has plenty of.
+    fn pick_find(&self, rng: &mut Rng) -> &'static Item {
+        let cal = advent::calendar(advent::season_year());
+        let open = &cal[..advent::open_days().min(cal.len())];
+        let saved = &self.saved;
+        let have = |k: &str| saved.found.iter().any(|f| f == k);
+        let weights: Vec<f32> = open
+            .iter()
+            .map(|it| {
+                let full = match it.find {
+                    Find::Thing(d) => saved.things.iter().filter(|t| t.kind == d.to_u8()).count() >= d.most(),
+                    Find::Pet(b) => saved.critters.iter().filter(|c| c.breed == b.to_u8()).count() >= 3 || saved.critters.len() >= 12,
+                };
+                if full {
+                    0.0
+                } else if have(it.key) {
+                    1.0
+                } else {
+                    5.0
+                }
+            })
+            .collect();
+        let total: f32 = weights.iter().sum();
+        if total <= 0.0 {
+            return open[(rng.next() * open.len() as f32) as usize % open.len()];
+        }
+        let mut v = rng.next() * total;
+        for (it, w) in open.iter().zip(&weights) {
+            if v < *w {
+                return it;
+            }
+            v -= w;
+        }
+        open[open.len() - 1]
     }
 
     pub fn set_palette(&mut self, p: &[[u8; 3]]) {
@@ -241,8 +266,13 @@ impl Shared {
         }
     }
 
-    /// Advance the yard's clocks. Returns which window gets a snowball and which gets the sleigh.
-    pub fn tick(&mut self, dt: f32, widths: &[f32], busy_sleigh: bool) -> (Option<usize>, Option<usize>) {
+    /// Advance the yard's clocks. Returns which window gets the sleigh, if it's time.
+    pub fn tick(&mut self, dt: f32, widths: &[f32], busy_sleigh: bool) -> Option<usize> {
+        self.date_check -= dt;
+        if self.date_check <= 0.0 {
+            self.date_check = 60.0;
+            self.candles = advent::candles();
+        }
         let pick = |rng: &mut Rng| -> Option<usize> {
             let total: f32 = widths.iter().sum();
             if total <= 0.0 {
@@ -257,12 +287,6 @@ impl Shared {
             }
             Some(widths.len() - 1)
         };
-        let mut ball = None;
-        self.ball_in -= dt;
-        if self.ball_in <= 0.0 {
-            self.ball_in = self.next_ball();
-            ball = pick(&mut self.rng);
-        }
         let mut sleigh = None;
         if !busy_sleigh {
             self.sleigh_in -= dt;
@@ -273,7 +297,7 @@ impl Shared {
                 sleigh = pick(&mut self.rng);
             }
         }
-        (ball, sleigh)
+        sleigh
     }
 }
 
@@ -284,14 +308,14 @@ enum Target {
     Gift(u32),
     Man(u32),
     Pet(u32),
+    Thing(u32),
 }
 
 pub struct Win {
-    balls: Vec<Ball>,
-    hops: Vec<Hop>,
     men: Vec<Man>,
     gifts: Vec<Gift>,
     pets: Vec<Pet>,
+    things: Vec<Thing>,
     bits: Vec<Bit>,
     unwraps: Vec<Unwrap>,
     rays: Vec<Ray>,
@@ -311,11 +335,10 @@ pub struct Win {
 impl Win {
     pub fn new() -> Win {
         Win {
-            balls: vec![],
-            hops: vec![],
             men: vec![],
             gifts: vec![],
             pets: vec![],
+            things: vec![],
             bits: vec![],
             unwraps: vec![],
             rays: vec![],
@@ -346,70 +369,13 @@ struct Drag {
     moved: bool,
 }
 
-struct Ball {
-    id: u32,
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    r: f32,
-    rot: f32,
-    spin: f32,
-    /// resting on something this frame (snow, the taskbar, a present, another ball)
-    ground: bool,
-    was_ground: bool,
-    /// fastest it hit anything this frame, px/s
-    impact: f32,
-    /// smaller balls stacked on this one, bottom up
-    stack: Vec<f32>,
-    squash: Spring,
-    idle: f32,
-}
-
-impl Ball {
-    fn new(id: u32, x: f32, y: f32, r: f32, rot: f32) -> Ball {
-        Ball { id, x, y, vx: 0.0, vy: 0.0, r, rot, spin: 1.0, ground: false, was_ground: false, impact: 0.0, stack: vec![], squash: Spring::default(), idle: 0.0 }
-    }
-    fn mass(&self) -> f32 {
-        self.r * self.r + self.stack.iter().map(|r| r * r).sum::<f32>()
-    }
-    /// Every ball in this stack as (x, y, r), bottom up.
-    fn circles(&self) -> Vec<(f32, f32, f32)> {
-        let mut v = vec![(self.x, self.y, self.r)];
-        let mut y = self.y;
-        let mut r = self.r;
-        for &s in &self.stack {
-            y -= r * 0.8 + s * 0.85;
-            r = s;
-            v.push((self.x, y, s));
-        }
-        v
-    }
-    fn top(&self) -> (f32, f32, f32) {
-        *self.circles().last().unwrap()
-    }
-    fn can_take(&self, r: f32) -> bool {
-        // a clearly smaller ball stacks; one about the same size merges instead
-        self.stack.len() < 2 && r < self.top().2 * MERGE_RATIO
-    }
-}
-
-struct Hop {
-    r: f32,
-    from: (f32, f32),
-    rot: f32,
-    t: f32,
-    onto: u32,
-}
-
 struct Man {
     id: u32,
-    uid: u32,
     x: f32,
     y: f32,
     placed: bool,
     r: [f32; 3],
-    parts: Parts,
+    parts: snowman::Parts,
     born: f32,
     /// balls popping into place (presents), 0..1
     assemble: f32,
@@ -417,8 +383,6 @@ struct Man {
     melting: bool,
     age: f32,
     lean: Spring,
-    /// hardest a ball hit it this frame (signed, px/s): one wobble per hit
-    bump: f32,
     pop: Spring,
     tilt: Spring,
     hat_lift: Spring,
@@ -447,10 +411,9 @@ struct Man {
 }
 
 impl Man {
-    fn new(id: u32, x: f32, r: [f32; 3], parts: Parts, rng: &mut Rng) -> Man {
+    fn new(id: u32, x: f32, r: [f32; 3], parts: snowman::Parts, rng: &mut Rng) -> Man {
         Man {
             id,
-            uid: ((rng.next() * 4.0e9) as u32).max(1),
             x,
             y: 0.0,
             placed: false,
@@ -462,7 +425,6 @@ impl Man {
             melting: false,
             age: 0.0,
             lean: Spring::default(),
-            bump: 0.0,
             pop: Spring::default(),
             tilt: Spring::default(),
             hat_lift: Spring::default(),
@@ -509,6 +471,8 @@ enum GState {
 
 struct Gift {
     id: u32,
+    /// what's inside (presents saved before the calendar find out when opened)
+    find: Option<&'static Item>,
     x: f32,
     y: f32,
     /// bottom of the box once it has landed (it stays put as snow builds around it)
@@ -631,10 +595,13 @@ impl Pet {
         Legs { half: self.breed.half_len() * unit, step: tall * 0.45, jump: (tall * 2.2).max(70.0 * sc), sink: 1.5 * unit, top_speed: self.breed.run_speed() * unit * 1.3 }
     }
     fn size(&self) -> f32 {
-        if self.breed.is_dog() {
-            1.2
-        } else {
-            0.95
+        Pet::size_of(self.breed)
+    }
+    fn size_of(b: Breed) -> f32 {
+        match b {
+            Breed::Moose => 1.3,
+            _ if b.is_dog() => 1.2,
+            _ => 0.95,
         }
     }
 }
@@ -655,43 +622,61 @@ struct Bit {
     k: BitK,
 }
 
-/// Something to wear out of a present: it rises out of the box, is shown off big in
-/// the middle of the screen (on a little snowman), then shrinks away into the
-/// collection, ready to put on any snowman from the settings window.
+/// A find coming out of a present: it rises out of the box and is shown off big in
+/// the middle of the screen, then shrinks and flies down to its place in the yard,
+/// where it comes to life.
 struct Unwrap {
-    /// which of `snowman::COSMETICS`
-    item: usize,
+    item: &'static Item,
+    seed: u32,
+    /// the top of the open box
     from: (f32, f32),
+    /// where it'll stand (ground under its middle)
+    to: (f32, f32),
     t: f32,
     /// its first time out of a present
     new: bool,
 }
 
-/// When a shown-off find reaches the middle, stops being shown, and is gone, s.
-const SHOW_RISE: f32 = 0.55;
-const SHOW_HOLD: f32 = 1.7;
-const SHOW_END: f32 = 2.5;
+/// When a shown-off find reaches the middle, starts back down, and arrives, s.
+const SHOW_RISE: f32 = 0.6;
+const SHOW_HOLD: f32 = 2.0;
+const SHOW_END: f32 = 2.9;
 
-/// Where a shown-off find is at its time `u.t`: (x, y, size multiple, spin, how much
-/// it is on show 0..1, fade). Out of the box up to the middle of the screen, growing;
-/// a moment there, bobbing; then it shrinks and floats up and away, twinkling out.
-fn show_path(u: &Unwrap, w: f32, hgt: f32, sc: f32) -> (f32, f32, f32, f32, f32, f32) {
-    let big = 3.2;
-    let mid = (w * 0.5, hgt * 0.5);
+/// A find's (half width, height) at scale 1, px per sc.
+fn find_size(f: Find) -> (f32, f32) {
+    match f {
+        Find::Thing(d) => {
+            let (hw, h) = d.size();
+            (hw * decor::UNIT, h * decor::UNIT)
+        }
+        Find::Pet(b) => {
+            let k = Pet::size_of(b);
+            (b.half_len() * k * 1.3, b.height() * k * if b.is_dog() { 1.0 } else { 1.3 })
+        }
+    }
+}
+
+/// Where a shown-off find is at its time `u.t`: (x, ground y, size multiple, how much
+/// it's on show 0..1). Out of the box up to the middle of the screen, growing; a
+/// moment there, bobbing; then it shrinks back to life size on its way down.
+fn show_path(u: &Unwrap, w: f32, hgt: f32, sc: f32) -> (f32, f32, f32, f32) {
+    let (_, tall) = find_size(u.item.find);
+    let big = ((hgt * 0.3).min(320.0 * sc) / (tall * sc)).clamp(2.0, 6.0);
+    let mid = (w * 0.5, hgt * 0.5 + tall * sc * big * 0.5);
     let t = u.t;
-    let _ = sc;
     if t < SHOW_RISE {
         let k = smoothstep(0.0, SHOW_RISE, t);
         let x = lerp(u.from.0, mid.0, k);
         let y = lerp(u.from.1, mid.1, k) - (k * PI).sin() * 40.0 * sc;
-        (x, y, lerp(0.6, big, k), (1.0 - k) * 6.0, k, 1.0)
+        (x, y, lerp(0.4, big, k), k)
     } else if t < SHOW_HOLD {
         let s = t - SHOW_RISE;
         let bob = (s * 3.2).sin() * 5.0 * sc;
-        (mid.0, mid.1 + bob, big * (1.0 + 0.03 * (s * 4.0).sin()), (s * 2.0).sin() * 0.06, 1.0, 1.0)
+        (mid.0, mid.1 + bob, big * (1.0 + 0.03 * (s * 4.0).sin()), 1.0)
     } else {
         let k = smoothstep(SHOW_HOLD, SHOW_END, t);
-        (mid.0, mid.1 - k * 90.0 * sc, lerp(big, 0.4, k), 0.0, 1.0 - k, 1.0 - smoothstep(0.5, 1.0, k))
+        let arc = (k * PI).sin() * 60.0 * sc;
+        (lerp(mid.0, u.to.0, k), lerp(mid.1, u.to.1, k) - arc, lerp(big, 1.0, k), 1.0 - k)
     }
 }
 
@@ -744,9 +729,6 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
         let (w, sc) = dims[wi];
         let id = sh.id();
         let mut man = Man::new(id, (m.x * w).clamp(30.0 * sc, w - 30.0 * sc), [m.r[0] * sc, m.r[1] * sc, m.r[2] * sc], m.parts, &mut sh.rng);
-        if m.uid != 0 {
-            man.uid = m.uid;
-        }
         man.born = 1.0;
         man.age = 1.0;
         yards[wi].men.push(man);
@@ -756,19 +738,17 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
         let (w, sc) = dims[wi];
         let id = sh.id();
         let mut gift = new_gift(id, (g.x * w).clamp(30.0 * sc, w - 30.0 * sc), 0.0, g.rarity, g.seed, g.w.max(30.0) * sc);
+        gift.find = advent::by_key(&g.find);
         gift.state = GState::Land;
         gift.cap = g.cap;
         yards[wi].gifts.push(gift);
     }
-    for b in &saved.balls {
-        let wi = b.mon.min(last);
+    for t in &saved.things {
+        let wi = t.mon.min(last);
         let (w, sc) = dims[wi];
         let id = sh.id();
-        let r = b.r.max(4.0) * sc;
-        let mut ball = Ball::new(id, (b.x * w).clamp(r, w - r), -r, r, 0.0);
-        ball.stack = b.stack.iter().map(|s| s * sc).collect();
-        ball.vy = 0.0;
-        yards[wi].balls.push(ball);
+        let thing = Thing::new(id, Deco::from_u8(t.kind), t.seed, (t.x * w).clamp(30.0 * sc, w - 30.0 * sc));
+        yards[wi].things.push(thing);
     }
     let pw = primary.min(last);
     let (w, sc) = dims[pw];
@@ -786,28 +766,28 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
 pub fn snapshot(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
     let mut snowmen = Vec::new();
     let mut gifts = Vec::new();
-    let mut balls = Vec::new();
+    let mut things = Vec::new();
     for (wi, y) in yards.iter().enumerate() {
         let (w, sc) = dims[wi];
-        for b in &y.balls {
-            balls.push(SavedBall { mon: wi, x: b.x / w, r: b.r / sc, stack: b.stack.iter().map(|s| s / sc).collect() });
+        for t in &y.things {
+            things.push(SavedThing { mon: wi, x: t.x / w, kind: t.kind.to_u8(), seed: t.seed });
         }
         for m in &y.men {
             if m.melting {
                 continue;
             }
-            snowmen.push(SavedMan { uid: m.uid, mon: wi, x: m.x / w, r: [m.r[0] / sc, m.r[1] / sc, m.r[2] / sc], parts: m.parts });
+            snowmen.push(SavedMan { mon: wi, x: m.x / w, r: [m.r[0] / sc, m.r[1] / sc, m.r[2] / sc], parts: m.parts });
         }
         for g in &y.gifts {
             if g.state == GState::Open {
                 continue;
             }
-            gifts.push(SavedGift { mon: wi, x: g.x / w, rarity: g.rarity, seed: g.seed, w: g.w / sc, cap: g.cap });
+            gifts.push(SavedGift { mon: wi, x: g.x / w, find: g.find.map(|i| i.key.to_string()).unwrap_or_default(), rarity: g.rarity, seed: g.seed, w: g.w / sc, cap: g.cap });
         }
     }
     sh.saved.snowmen = snowmen;
     sh.saved.gifts = gifts;
-    sh.saved.balls = balls;
+    sh.saved.things = things;
 }
 
 /// Write the yard to disk now and then (and right away after something big), but only
@@ -845,47 +825,8 @@ pub fn save_now(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
     write_saved(sh);
 }
 
-/// Put a hat and an extra (0 for none) on the snowman with lasting id `uid`, as
-/// chosen in the settings window. Only things already found can be worn (or what it
-/// had on already).
-pub fn dress(sh: &mut Shared, yards: &mut [&mut Win], uid: u32, hat: u8, extra: u8) {
-    let have = |n: Option<&str>| n.map_or(true, |n| sh.saved.found.iter().any(|f| f == n));
-    let (hat_ok, extra_ok) = (hat == 0 || have(snowman::hat_name(hat)), extra == 0 || have(snowman::extra_name(extra)));
-    // the yard is off (nothing loaded): change what's saved
-    if !yards.iter().any(|y| y.men.iter().any(|m| m.uid == uid)) {
-        if let Some(m) = sh.saved.snowmen.iter_mut().find(|m| m.uid == uid) {
-            if hat_ok {
-                m.parts.hat = hat;
-            }
-            if extra_ok {
-                m.parts.extra = extra;
-            }
-            write_saved(sh);
-        }
-        return;
-    }
-    for y in yards.iter_mut() {
-        let t = y.t;
-        let Some(m) = y.men.iter_mut().find(|m| m.uid == uid) else { continue };
-        let sc = m.r[0] / 16.0;
-        if hat != m.parts.hat && hat_ok {
-            m.parts.hat = hat;
-            m.hat_lift.kick(-150.0 * sc);
-        }
-        if extra != m.parts.extra && extra_ok {
-            m.parts.extra = extra;
-            m.pop.kick(-120.0 * sc);
-        }
-        let head = m.head();
-        let r2 = m.r[2];
-        sparkle(&mut y.bits, &mut Rng(uid ^ (t * 1000.0) as u32), head.0, head.1 - r2, 8, r2, &sh.palette, sc);
-        y.lively = true;
-        sh.save_due = true;
-    }
-}
-
-/// Start over: no snowballs, snowmen, presents or animals. What's been found stays
-/// in the collection.
+/// Start over: no snowmen, presents, animals or decorations. What's been found
+/// stays in the collection.
 pub fn clear_all(sh: &mut Shared, yards: &mut [&mut Win], hwnds: &[isize]) {
     for (y, &h) in yards.iter_mut().zip(hwnds) {
         release(y, h);
@@ -894,13 +835,14 @@ pub fn clear_all(sh: &mut Shared, yards: &mut [&mut Win], hwnds: &[isize]) {
     sh.saved.critters.clear();
     sh.saved.snowmen.clear();
     sh.saved.gifts.clear();
-    sh.saved.balls.clear();
+    sh.saved.things.clear();
     write_saved(sh);
 }
 
 fn new_gift(id: u32, x: f32, y: f32, rarity: u8, seed: u32, w: f32) -> Gift {
     Gift {
         id,
+        find: None,
         x,
         y,
         y0: f32::NAN,
@@ -1009,7 +951,7 @@ fn confetti(bits: &mut Vec<Bit>, rng: &mut Rng, x: f32, y: f32, n: usize, cols: 
 }
 
 /// Advance one monitor's yard.
-pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, c: &Ctx, drop_ball: bool, start_sleigh: bool) {
+pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, c: &Ctx, start_sleigh: bool) {
     let dt = c.dt;
     if dt <= 0.0 {
         return;
@@ -1032,494 +974,20 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
         y.cv = (0.0, 0.0);
     }
 
-    if drop_ball {
-        spawn_ball(sh, y, pile, &mut rng, c);
-    }
     if start_sleigh && y.sleigh.is_none() {
         start_the_sleigh(y, &mut rng, c);
     }
 
     step_sleigh(sh, y, &mut rng, c, &mut lively);
-    step_balls(sh, y, pile, puffs, &mut rng, c, &mut lively);
     step_men(sh, y, pile, puffs, &mut rng, c, &mut lively);
     step_gifts(sh, y, pile, puffs, &mut rng, c, &mut lively);
     step_pets(y, pile, &mut rng, c, &mut lively);
+    step_things(sh, y, pile, puffs, &mut rng, c, &mut lively);
     step_bits(sh, y, pile, &mut rng, c, &mut lively);
     hover_and_click(sh, y, &mut rng, c);
 
     y.lively = lively;
     sh.rng = rng;
-}
-
-fn spawn_ball(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx) {
-    let sc = c.sc;
-    if y.balls.len() + y.hops.len() >= 6 {
-        return;
-    }
-    let r = (10.0 + 7.0 * rng.next()) * sc;
-    // somewhere open: not on a snowman or a present
-    let mut x = c.w * 0.5;
-    for _ in 0..10 {
-        x = c.w * (0.06 + 0.88 * rng.next());
-        let clear = y.men.iter().all(|m| (m.x - x).abs() > m.r[0] + r + 30.0 * sc) && y.gifts.iter().all(|g| (g.x - x).abs() > g.w * 0.5 + r + 20.0 * sc);
-        if clear {
-            break;
-        }
-    }
-    let _ = pile;
-    let mut b = Ball::new(sh.id(), x, -r - 8.0 * sc, r, rng.next() * TAU);
-    b.vy = 120.0 * sc;
-    b.spin = (rng.next() - 0.5) * 5.0;
-    y.balls.push(b);
-}
-
-/// Balls of about the same size merge when pushed together; a clearly smaller one
-/// hops on top of a bigger one instead.
-const MERGE_RATIO: f32 = 0.85;
-/// Physics step for the balls, seconds: small enough that nothing tunnels.
-const SUBSTEP: f32 = 1.0 / 240.0;
-
-/// Where something solid overlaps a circle: normal out of the obstacle toward the
-/// circle's centre, and how deep.
-#[derive(Clone, Copy)]
-struct Hit {
-    nx: f32,
-    ny: f32,
-    depth: f32,
-}
-
-fn hit_circle(x: f32, y: f32, r: f32, ox: f32, oy: f32, or: f32) -> Option<Hit> {
-    let (dx, dy) = (x - ox, y - oy);
-    let d2 = dx * dx + dy * dy;
-    let rr = r + or;
-    if d2 >= rr * rr {
-        return None;
-    }
-    let d = d2.sqrt();
-    if d < 1e-4 {
-        return Some(Hit { nx: 0.0, ny: -1.0, depth: rr });
-    }
-    Some(Hit { nx: dx / d, ny: dy / d, depth: rr - d })
-}
-
-/// A circle against an axis-aligned box (x0, y0)-(x1, y1).
-fn hit_box(x: f32, y: f32, r: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<Hit> {
-    let (px, py) = (x.clamp(x0, x1), y.clamp(y0, y1));
-    if px == x && py == y {
-        // centre inside: out through the nearest side
-        let opts = [(x - x0, -1.0, 0.0), (x1 - x, 1.0, 0.0), (y - y0, 0.0, -1.0), (y1 - y, 0.0, 1.0)];
-        let (d, nx, ny) = opts.iter().cloned().fold((f32::MAX, 0.0, -1.0), |a, o| if o.0 < a.0 { o } else { a });
-        return Some(Hit { nx, ny, depth: d + r });
-    }
-    let (dx, dy) = (x - px, y - py);
-    let d2 = dx * dx + dy * dy;
-    if d2 >= r * r {
-        return None;
-    }
-    let d = d2.sqrt().max(1e-4);
-    Some(Hit { nx: dx / d, ny: dy / d, depth: r - d })
-}
-
-/// Push a ball out of something solid and take away the speed going into it.
-///
-/// The ground (snow, taskbar, presents, snowmen) is solid and doesn't move. Hitting
-/// something mostly from above, the ball stops (with a small bounce if it came in
-/// fast); against a wall, the push into it turns into lift instead, so a ball shoved
-/// against a step rides up its face and keeps its sideways speed over the top.
-/// Returns how fast it was going into the surface.
-fn collide_solid(b: &mut Ball, h: Hit, sc: f32, dt: f32) -> f32 {
-    b.x += h.nx * h.depth;
-    b.y += h.ny * h.depth;
-    if h.ny < -0.5 {
-        b.ground = true;
-    }
-    let vn = b.vx * h.nx + b.vy * h.ny;
-    if vn >= 0.0 {
-        return 0.0;
-    }
-    if h.ny > -0.5 && h.ny < 0.5 {
-        // a wall: lift, while the sideways push bleeds away against it
-        let lift = -vn * 0.9;
-        if b.vy > -lift {
-            b.vy = -lift;
-        }
-        let keep = (-5.0 * dt).exp();
-        b.vx -= h.nx * vn * (1.0 - keep);
-    } else {
-        let e = if -vn > 160.0 * sc { 0.18 } else { 0.0 };
-        b.vx -= h.nx * vn * (1.0 + e);
-        b.vy -= h.ny * vn * (1.0 + e);
-    }
-    -vn
-}
-
-#[derive(Clone, Copy)]
-enum Meet {
-    /// two about the same size pressed together: one bigger ball
-    Merge(u32, u32),
-    /// `small` came down onto `big`'s top: it settles there
-    Land(u32, u32),
-    /// `small` shoved hard into `big`'s side: it hops up on top
-    Hop(u32, u32),
-}
-
-impl Meet {
-    fn involves(&self, id: u32) -> bool {
-        let (Meet::Merge(p, q) | Meet::Land(p, q) | Meet::Hop(p, q)) = *self;
-        p == id || q == id
-    }
-}
-
-fn step_balls(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
-    let (dt, sc) = (c.dt, c.sc);
-    let g = crate::ground::GRAVITY * sc;
-    let max_r = 30.0 * sc;
-    let vmax = 1600.0 * sc;
-
-    // the cursor sweeps from where it was to where it is over the frame
-    let cur = y.cur.map(|cp| (y.prev.unwrap_or(cp), cp));
-    let cv = y.cv;
-    let cr = 6.0 * sc;
-    let sweep = cur.map_or(0.0, |(a, b)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt());
-    let n_sub = ((dt / SUBSTEP).ceil() as usize).max((sweep / (6.0 * sc)).ceil() as usize).clamp(1, 24);
-    let h = dt / n_sub as f32;
-
-    for b in y.balls.iter_mut() {
-        b.impact = 0.0;
-        b.was_ground = b.ground;
-    }
-    let mut meets: Vec<Meet> = Vec::new();
-    for sub in 0..n_sub {
-        for b in y.balls.iter_mut() {
-            b.vy = (b.vy + g * h).min(vmax);
-            b.vx = b.vx.clamp(-vmax, vmax);
-            b.x += b.vx * h;
-            b.y += b.vy * h;
-            b.ground = false;
-        }
-
-        // the cursor pushes (sideways and down: it never scoops a ball up into the air)
-        if let Some((p0, p1)) = cur {
-            let t = (sub + 1) as f32 / n_sub as f32;
-            let (qx, qy) = (p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
-            for b in y.balls.iter_mut() {
-                for (bx, by, br) in b.circles() {
-                    let Some(mut hc) = hit_circle(bx, by, br, qx, qy, cr) else { continue };
-                    if hc.ny < 0.0 {
-                        let l = hc.nx.abs();
-                        if l < 0.15 {
-                            break;
-                        }
-                        hc.ny = 0.0;
-                        hc.nx = hc.nx.signum();
-                        hc.depth *= l;
-                    }
-                    b.x += hc.nx * hc.depth;
-                    b.y += hc.ny * hc.depth;
-                    let rel = (b.vx - cv.0) * hc.nx + (b.vy - cv.1) * hc.ny;
-                    if rel < 0.0 {
-                        b.vx -= rel * hc.nx;
-                        b.vy -= rel * hc.ny;
-                    }
-                    b.idle = 0.0;
-                    *lively = true;
-                    break;
-                }
-            }
-        }
-
-        for _ in 0..2 {
-            // the ground, presents and snowmen
-            for b in y.balls.iter_mut() {
-                if let Some((nx, ny, depth)) = pile.circle_contact(b.x, b.y, b.r, 0.5) {
-                    let v = collide_solid(b, Hit { nx, ny, depth }, sc, h);
-                    b.impact = b.impact.max(v);
-                }
-                for gf in y.gifts.iter().filter(|g| g.state != GState::Fall) {
-                    let (bot, half) = (gf.bottom(), gf.w * 0.5);
-                    if let Some(hb) = hit_box(b.x, b.y, b.r, gf.x - half, bot - gf.h(), gf.x + half, bot) {
-                        let v = collide_solid(b, hb, sc, h);
-                        b.impact = b.impact.max(v * 0.5);
-                    }
-                }
-                for m in y.men.iter_mut().filter(|m| m.alive()) {
-                    let cs = snowman::centres(m.r, &m.parts, m.melt);
-                    for (k, (ox, oy)) in cs.iter().enumerate() {
-                        let (mx, my, mr) = (m.x + ox, m.y + oy, m.r[k] * 0.95);
-                        // any ball of the stack against any ball of the snowman
-                        for (bx, by, br) in b.circles() {
-                            if let Some(hm) = hit_circle(bx, by, br, mx, my, mr) {
-                                let vn = -(b.vx * hm.nx + b.vy * hm.ny);
-                                // remember the hardest hit; it wobbles once, after the physics
-                                let v = -hm.nx * vn;
-                                if vn > 30.0 * sc && v.abs() > m.bump.abs() {
-                                    m.bump = v;
-                                }
-                                let v = collide_solid(b, hm, sc, h);
-                                b.impact = b.impact.max(v * 0.5);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // balls against each other
-            let n = y.balls.len();
-            for i in 0..n {
-                for j in i + 1..n {
-                    let (l, r) = y.balls.split_at_mut(j);
-                    let (a, b) = (&mut l[i], &mut r[0]);
-                    let (ca, cb) = (a.circles(), b.circles());
-                    let mut hit: Option<(Hit, usize, usize)> = None;
-                    for (ia, &(ax, ay, ar)) in ca.iter().enumerate() {
-                        for (ib, &(bx, by, br)) in cb.iter().enumerate() {
-                            if let Some(hb) = hit_circle(bx, by, br, ax, ay, ar) {
-                                if hit.map_or(true, |(h0, _, _)| hb.depth > h0.depth) {
-                                    hit = Some((hb, ia, ib));
-                                }
-                            }
-                        }
-                    }
-                    // the normal points from a toward b
-                    let Some((hb, ia, ib)) = hit else { continue };
-                    let vn = (b.vx - a.vx) * hb.nx + (b.vy - a.vy) * hb.ny;
-                    let (ra, rb) = (ca[ia].2, cb[ib].2);
-                    if !meets.iter().any(|m| m.involves(a.id) || m.involves(b.id)) {
-                        let single = a.stack.is_empty() && b.stack.is_empty();
-                        if single && ra.min(rb) >= ra.max(rb) * MERGE_RATIO && -vn > 15.0 * sc && ra.max(rb) < max_r * 0.97 {
-                            meets.push(Meet::Merge(a.id, b.id));
-                            continue;
-                        }
-                        // a lone ball coming down onto the top of another's stack settles there
-                        if b.stack.is_empty() && ia + 1 == ca.len() && hb.ny < -0.6 && a.can_take(rb) {
-                            meets.push(Meet::Land(b.id, a.id));
-                            continue;
-                        }
-                        if a.stack.is_empty() && ib + 1 == cb.len() && hb.ny > 0.6 && b.can_take(ra) {
-                            meets.push(Meet::Land(a.id, b.id));
-                            continue;
-                        }
-                        // shoved hard into the side of a bigger one: it hops up on top
-                        if -vn > 70.0 * sc && hb.ny.abs() < 0.6 {
-                            if a.stack.is_empty() && b.can_take(ra) {
-                                meets.push(Meet::Hop(a.id, b.id));
-                                continue;
-                            }
-                            if b.stack.is_empty() && a.can_take(rb) {
-                                meets.push(Meet::Hop(b.id, a.id));
-                                continue;
-                            }
-                        }
-                    }
-                    let (ma, mb) = (a.mass(), b.mass());
-                    let (wa, wb) = (mb / (ma + mb), ma / (ma + mb));
-                    a.x -= hb.nx * hb.depth * wa;
-                    a.y -= hb.ny * hb.depth * wa;
-                    b.x += hb.nx * hb.depth * wb;
-                    b.y += hb.ny * hb.depth * wb;
-                    if vn < 0.0 {
-                        let e = if -vn > 60.0 * sc { 0.25 } else { 0.0 };
-                        let jimp = -(1.0 + e) * vn / (1.0 / ma + 1.0 / mb);
-                        a.vx -= jimp / ma * hb.nx;
-                        a.vy -= jimp / ma * hb.ny;
-                        b.vx += jimp / mb * hb.nx;
-                        b.vy += jimp / mb * hb.ny;
-                        a.idle = 0.0;
-                        b.idle = 0.0;
-                    }
-                    // resting on another ball counts as standing on something
-                    if hb.ny > 0.5 {
-                        a.ground = true;
-                    } else if hb.ny < -0.5 {
-                        b.ground = true;
-                    }
-                }
-            }
-        }
-        if !meets.is_empty() {
-            for m in std::mem::take(&mut meets) {
-                meet(sh, y, m, puffs, rng, sc, max_r);
-            }
-            *lively = true;
-        }
-    }
-
-    // snowmen that were hit rock once, a little, however long a ball pressed on them
-    for m in y.men.iter_mut() {
-        if m.bump != 0.0 {
-            if m.lean.v.abs() < 1.0 {
-                m.lean.kick(m.bump.signum() * (m.bump.abs() / sc * 0.0015).min(0.9));
-            }
-            m.bump = 0.0;
-        }
-    }
-
-    // once a frame: rolling, packing snow on, landing, settling
-    let w = c.w;
-    for b in y.balls.iter_mut() {
-        if b.x < b.r {
-            b.x = b.r;
-            b.vx = b.vx.abs() * 0.3;
-        } else if b.x > w - b.r {
-            b.x = w - b.r;
-            b.vx = -b.vx.abs() * 0.3;
-        }
-        b.squash.step(0.0, 18.0, 0.3, dt);
-        if b.ground {
-            // rolling resistance, more in deep snow; a ball on the flat comes to rest
-            let d = pile.depth_at(b.x);
-            let res = (160.0 + 620.0 * (d / b.r).min(1.2)) * sc;
-            b.vx = if b.vx.abs() <= res * dt { 0.0 } else { b.vx - b.vx.signum() * res * dt };
-            b.vx *= (-0.6 * dt).exp();
-            let dx = b.vx * dt;
-            b.rot += dx / b.r;
-            b.spin = b.vx / b.r;
-            // rolling through snow packs it on, leaving a groove behind
-            if dx.abs() > 0.05 && d > 0.3 && b.r < max_r {
-                let half = b.r * 0.55;
-                let x0 = b.x;
-                let k = dx.abs() * 0.22;
-                let area = pile.carve(x0 - half, x0 + half, |cx| {
-                    let u = (cx - x0) / half;
-                    k * (1.0 - u * u).max(0.0)
-                });
-                b.r = (b.r * b.r + area * 0.4 / PI).sqrt().min(max_r);
-            }
-        } else {
-            b.rot += b.spin * dt;
-        }
-        b.idle += dt;
-        if b.idle > 600.0 && b.stack.is_empty() {
-            // an untouched ball slowly melts back into the drift
-            b.r -= 0.12 * sc * dt;
-        }
-        if !b.ground || b.vx.abs() > 1.0 || b.vy.abs() > 1.0 || b.squash.x.abs() > 0.003 || b.squash.v.abs() > 0.01 {
-            *lively = true;
-        }
-    }
-    // hitting the snow hard: a crater, banked rims and a burst of powder
-    let landings: Vec<(f32, f32, f32)> = y.balls.iter().filter(|b| !b.was_ground && b.impact > 220.0 * sc).map(|b| (b.x, b.r, b.impact)).collect();
-    for (x, r, v) in landings {
-        let force = (v / (1100.0 * sc)).clamp(0.3, 1.2);
-        thump(pile, puffs, &mut y.bits, rng, c, x, r, r * 0.45 * force, force);
-    }
-    for b in y.balls.iter_mut().filter(|b| !b.was_ground && b.impact > 120.0 * sc) {
-        b.squash.v = -6.0 * (b.impact / (1100.0 * sc)).clamp(0.3, 1.2);
-    }
-    y.balls.retain(|b| b.r > 4.0 * sc && b.y < c.h + 200.0 * sc);
-
-    // hops onto stacks
-    let mut i = 0;
-    while i < y.hops.len() {
-        *lively = true;
-        let hp = &mut y.hops[i];
-        hp.t += dt / 0.34;
-        hp.rot += dt * 6.0;
-        let Some(ti) = y.balls.iter().position(|b| b.id == hp.onto) else {
-            // what it was hopping onto is gone: just drop
-            let hp = y.hops.remove(i);
-            let id = sh.id();
-            y.balls.push(Ball::new(id, hp.from.0, hp.from.1, hp.r, hp.rot));
-            continue;
-        };
-        if hp.t < 1.0 {
-            i += 1;
-            continue;
-        }
-        let hp = y.hops.remove(i);
-        if !y.balls[ti].can_take(hp.r) {
-            let b = &y.balls[ti];
-            let (x, yy) = (b.x + b.r + hp.r, hp.from.1);
-            let id = sh.id();
-            let mut nb = Ball::new(id, x, yy, hp.r, hp.rot);
-            nb.vx = 80.0 * sc;
-            y.balls.push(nb);
-            continue;
-        }
-        stack_onto(sh, y, ti, hp.r, puffs, rng, sc);
-    }
-}
-
-/// Two balls meet in one of the ways that changes them.
-fn meet(sh: &mut Shared, y: &mut Win, m: Meet, puffs: &mut Vec<Puff>, rng: &mut Rng, sc: f32, max_r: f32) {
-    let find = |y: &Win, id: u32| y.balls.iter().position(|b| b.id == id);
-    match m {
-        Meet::Merge(p, q) => {
-            let (Some(i), Some(j)) = (find(y, p), find(y, q)) else { return };
-            let (keep, gone) = if y.balls[i].r >= y.balls[j].r { (i, j) } else { (j, i) };
-            let o = y.balls.remove(gone);
-            let keep = if gone < keep { keep - 1 } else { keep };
-            let b = &mut y.balls[keep];
-            let (ma, mb) = (b.r * b.r, o.r * o.r);
-            b.x = (b.x * ma + o.x * mb) / (ma + mb);
-            b.y = (b.y * ma + o.y * mb) / (ma + mb);
-            b.vx = (b.vx * ma + o.vx * mb) / (ma + mb);
-            b.vy = (b.vy * ma + o.vy * mb) / (ma + mb);
-            let nr = (ma + mb).sqrt().min(max_r);
-            // it grows up from where it sits
-            b.y -= nr - b.r;
-            b.r = nr;
-            b.squash.v = -5.0;
-            b.idle = 0.0;
-            let (x, yy, r) = (b.x, b.y, b.r);
-            for _ in 0..14 {
-                let a = rng.next() * PI * 2.0;
-                puffs.push(Puff { x: x + a.cos() * r * 0.8, y: yy + a.sin() * r * 0.8, vx: a.cos() * (80.0 + 160.0 * rng.next()) * sc, vy: (a.sin() * 120.0 - 90.0 * rng.next()) * sc, r: (0.8 + 1.4 * rng.next()) * sc });
-            }
-        }
-        Meet::Land(small, big) => {
-            let Some(si) = find(y, small) else { return };
-            let r = y.balls.remove(si).r;
-            let Some(ti) = find(y, big) else { return };
-            stack_onto(sh, y, ti, r, puffs, rng, sc);
-        }
-        Meet::Hop(small, big) => {
-            let (Some(si), Some(bi)) = (find(y, small), find(y, big)) else { return };
-            // the big one carries on with a little of the small one's push
-            let (sv, sm) = (y.balls[si].vx, y.balls[si].mass());
-            let om = y.balls[bi].mass();
-            y.balls[bi].vx = (y.balls[bi].vx * om + sv * sm * 0.5) / (om + sm);
-            let b = y.balls.remove(si);
-            y.hops.push(Hop { r: b.r, from: (b.x, b.y), rot: b.rot, t: 0.0, onto: big });
-        }
-    }
-}
-
-/// Put a ball of radius `r` on top of ball `ti`'s stack; three high comes alive.
-fn stack_onto(sh: &mut Shared, y: &mut Win, ti: usize, r: f32, puffs: &mut Vec<Puff>, rng: &mut Rng, sc: f32) {
-    let b = &mut y.balls[ti];
-    b.stack.push(r);
-    b.squash.v = -3.5;
-    let (tx, ty, tr) = b.top();
-    for _ in 0..8 {
-        puffs.push(Puff { x: tx + (rng.next() - 0.5) * tr * 1.6, y: ty + tr * 0.7, vx: (rng.next() - 0.5) * 160.0 * sc, vy: -(60.0 + 120.0 * rng.next()) * sc, r: (0.8 + 1.2 * rng.next()) * sc });
-    }
-    if b.stack.len() == 2 {
-        let b = y.balls.remove(ti);
-        let mut r = [b.r, b.stack[0], b.stack[1]];
-        r.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-        let id = sh.id();
-        let seed = (rng.next() * 4e9) as u32;
-        let mut man = Man::new(id, b.x, r, Parts::bare(seed), rng);
-        man.y = b.y + b.r;
-        man.placed = true;
-        let head = man.head();
-        sparkle(&mut y.bits, rng, head.0, head.1, 14, r[2] * 1.5, &sh.palette, sc);
-        add_man(sh, y, man);
-    }
-}
-
-fn add_man(sh: &mut Shared, y: &mut Win, man: Man) {
-    y.men.push(man);
-    // no more than four at a time: the oldest melts back into the drift
-    let alive = y.men.iter().filter(|m| m.alive()).count();
-    if alive > 4 {
-        if let Some(m) = y.men.iter_mut().filter(|m| m.alive()).max_by(|a, b| a.age.partial_cmp(&b.age).unwrap_or(std::cmp::Ordering::Equal)) {
-            m.melting = true;
-        }
-    }
-    sh.save_due = true;
 }
 
 fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
@@ -1724,7 +1192,7 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
 
 fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
     let (dt, sc) = (c.dt, c.sc);
-    let mut rewards: Vec<(f32, f32, u8, f32)> = Vec::new();
+    let mut rewards: Vec<(f32, f32, Option<&'static Item>)> = Vec::new();
     for gi in 0..y.gifts.len() {
         let g = &mut y.gifts[gi];
         match g.state {
@@ -1820,7 +1288,7 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                 if g.rarity >= 2 {
                     y.rays.push(Ray { x: g.x, y: top, t: 0.0, rarity: g.rarity });
                 }
-                rewards.push((g.x, top, g.rarity, g.w));
+                rewards.push((g.x, top, g.find));
             }
             if !g.lid_on {
                 g.lid_v.1 += 1100.0 * sc * dt;
@@ -1835,56 +1303,75 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
     if y.gifts.len() != before {
         sh.save_due = true;
     }
-    for (x, top, rarity, w) in rewards {
-        give_reward(sh, y, rng, c, x, top, rarity, w);
+    for (x, top, find) in rewards {
+        give_reward(sh, y, pile, rng, c, x, top, find);
         sh.save_due = true;
     }
 }
 
-fn give_reward(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx, x: f32, top: f32, rarity: u8, w: f32) {
+/// A present opened at `x` (its top at `top`): out comes its find, to be shown off
+/// and then put down beside the box.
+#[allow(clippy::too_many_arguments)]
+fn give_reward(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, x: f32, top: f32, find: Option<&'static Item>) {
     let sc = c.sc;
-    match rarity {
-        0 => {
-            // something to wear, more likely one not found yet
-            let have = |n: &str| sh.saved.found.iter().any(|f| f == n);
-            let weights: Vec<f32> = snowman::COSMETICS.iter().map(|c| if have(c.0) { 1.0 } else { 3.0 }).collect();
-            let mut v = rng.next() * weights.iter().sum::<f32>();
-            let mut item = 0;
-            for (k, wt) in weights.iter().enumerate() {
-                if v < *wt {
-                    item = k;
-                    break;
-                }
-                v -= wt;
-            }
-            let new = !have(snowman::COSMETICS[item].0);
-            sh.discover(snowman::COSMETICS[item].0);
-            y.unwraps.push(Unwrap { item, from: (x, top), t: 0.0, new });
-            let _ = (c, w);
+    let item = find.unwrap_or_else(|| sh.pick_find(rng));
+    let new = !sh.saved.found.iter().any(|f| f == item.key);
+    sh.discover(item.key);
+    let (hw, _) = find_size(item.find);
+    let half = hw * sc;
+    let side = if rng.next() < 0.5 { -1.0 } else { 1.0 };
+    let tx = (x + side * (half + 34.0 * sc)).clamp(half + 20.0 * sc, c.w - half - 20.0 * sc);
+    let ty = pile.support_y(tx - half * 0.5, tx + half * 0.5);
+    y.unwraps.push(Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, top), to: (tx, ty), t: 0.0, new });
+}
+
+/// A shown-off find reaches its spot and comes to life there.
+fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, u: &Unwrap) {
+    let sc = c.sc;
+    let (x, gy) = u.to;
+    let id = sh.id();
+    match u.item.find {
+        Find::Thing(d) => {
+            let mut t = Thing::new(id, d, u.seed, x);
+            t.place(pile, sc);
+            t.wob.kick(1.5);
+            y.things.push(t);
+            // counted straight away, so the next present knows (the save fills in where)
+            sh.saved.things.push(SavedThing { mon: 0, x: 0.0, kind: d.to_u8(), seed: u.seed });
         }
-        _ => {
-            let breed = match rarity {
-                1 => Breed::Reindeer,
-                2 => Breed::ConePup,
-                _ => Breed::BlackDog,
-            };
-            let seed = (rng.next() * 4e9) as u32;
-            let id = sh.id();
-            let mut p = Pet::new(id, breed, seed, x, rng);
-            p.y = top;
-            let side = if x < c.w * 0.5 { 1.0 } else { -1.0 };
-            p.dir = side;
-            p.turn = Spring::new(side);
-            p.feet.launch(&mut p.vx, side * 110.0 * sc, -420.0 * sc);
+        Find::Pet(b) => {
+            let mut p = Pet::new(id, b, u.seed, x, rng);
+            p.y = gy - 2.0 * sc;
+            p.feet.launch(&mut p.vx, 0.0, -160.0 * sc);
             p.happy = 1.0;
             y.pets.push(p);
-            sh.saved.critters.push(SavedPet { breed: breed.to_u8(), seed });
-            sh.discover(match breed {
-                Breed::Reindeer => "reindeer",
-                Breed::ConePup => "conepup",
-                Breed::BlackDog => "blackdog",
-            });
+            sh.saved.critters.push(SavedPet { breed: b.to_u8(), seed: u.seed });
         }
+    }
+    let (_, tall) = find_size(u.item.find);
+    sparkle(&mut y.bits, rng, x, gy - tall * sc * 0.5, if u.new { 18 } else { 10 }, tall * sc * 0.5, &sh.palette, sc);
+    sh.save_due = true;
+}
+
+fn step_things(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
+    let sc = c.sc;
+    let mut lands = Vec::new();
+    {
+        let sleigh = y.sleigh.as_ref().map(|s| (s.x, s.y(sc)));
+        let env = decor::Env { pile, sc, w: c.w, dt: c.dt, cursor: y.cur, sleigh };
+        for t in y.things.iter_mut() {
+            let (land, busy) = t.step(&env, rng);
+            if busy {
+                *lively = true;
+            }
+            if let Some(v) = land {
+                lands.push((t.x, t.kind.size().0 * decor::UNIT * sc, v));
+            }
+        }
+    }
+    for (x, half, v) in lands {
+        thump(pile, puffs, &mut y.bits, rng, c, x, half * 0.6, 0.0, (v / (1000.0 * sc)).clamp(0.2, 0.8));
+        sh.save_due = true;
     }
 }
 
@@ -2113,20 +1600,14 @@ fn step_sleigh(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx, lively: &mu
         let px = s.drops[i];
         if (s.dir > 0.0 && sack.0 >= px) || (s.dir < 0.0 && sack.0 <= px) {
             s.drops.remove(i);
-            let r = rng.next();
-            let rarity = if r < 0.55 {
-                0
-            } else if r < 0.83 {
-                1
-            } else if r < 0.95 {
-                2
-            } else {
-                3
-            };
+            // what's inside decides how special the wrapping is
+            let item = sh.pick_find(rng);
+            let day = advent::calendar(advent::season_year()).iter().position(|i| i.key == item.key).map_or(1, |d| d + 1);
             let seed = (rng.next() * 4e9) as u32;
             let w = (40.0 + 12.0 * rng.next()) * sc;
             let id = sh.id();
-            let mut g = new_gift(id, sack.0, sack.1, rarity, seed, w);
+            let mut g = new_gift(id, sack.0, sack.1, advent::tier(day), seed, w);
+            g.find = Some(item);
             g.vx = s.dir * s.speed * 0.3;
             g.vy = -60.0 * sc;
             g.vrot = s.dir * (1.0 + rng.next());
@@ -2161,7 +1642,6 @@ fn step_sleigh(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx, lively: &mu
 fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
     let (dt, sc) = (c.dt, c.sc);
     let cap = c.s.pile_depth * sc * 1.3;
-    let _ = rng;
     for b in y.bits.iter_mut() {
         b.life -= dt;
         match &mut b.k {
@@ -2208,17 +1688,18 @@ fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &C
         *lively = true;
     }
 
-    // finds out of presents being shown off
-    for u in y.unwraps.iter_mut() {
-        u.t += dt;
+    // finds out of presents being shown off, then put down
+    let mut i = 0;
+    while i < y.unwraps.len() {
+        y.unwraps[i].t += dt;
         *lively = true;
-        if u.t >= SHOW_END {
-            // twinkles away into the collection
-            let (x, yy, _, _, _, _) = show_path(u, c.w, c.h, sc);
-            sparkle(&mut y.bits, &mut Rng(u.item as u32 * 7919 + 13), x, yy, if u.new { 16 } else { 8 }, 14.0 * sc, &sh.palette, sc);
+        if y.unwraps[i].t < SHOW_END {
+            i += 1;
+            continue;
         }
+        let u = y.unwraps.remove(i);
+        arrive(sh, y, pile, rng, c, &u);
     }
-    y.unwraps.retain(|u| u.t < SHOW_END);
 }
 
 fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
@@ -2240,6 +1721,14 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 let r = [p.x - hl, p.y - p.breed.height() * u, p.x + hl, p.y];
                 if inside(r) {
                     hov = Some((Target::Pet(p.id), r));
+                }
+            }
+        }
+        if hov.is_none() {
+            for t in y.things.iter() {
+                let r = t.rect(sc);
+                if inside(r) {
+                    hov = Some((Target::Thing(t.id), r));
                 }
             }
         }
@@ -2293,6 +1782,11 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 Target::Man(id) => {
                     if let Some(m) = y.men.iter().find(|m| m.id == id) {
                         y.drag = Some(Drag { target: tgt, off: (m.x - cp.0, m.y - cp.1), from: cp, moved: false });
+                    }
+                }
+                Target::Thing(id) => {
+                    if let Some(t) = y.things.iter().find(|t| t.id == id) {
+                        y.drag = Some(Drag { target: tgt, off: (t.x - cp.0, t.y - cp.1), from: cp, moved: false });
                     }
                 }
             }
@@ -2378,6 +1872,34 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 return;
             }
         }
+        Target::Thing(id) => {
+            let Some(t) = y.things.iter_mut().find(|t| t.id == id) else {
+                y.drag = None;
+                return;
+            };
+            if held && d.moved {
+                if let Some(cp) = y.cur {
+                    let u = t.unit(sc);
+                    let (hw, h) = t.kind.size();
+                    let tx = (cp.0 + d.off.0).clamp(hw * u, c.w - hw * u);
+                    let ty = (cp.1 + d.off.1).clamp(h * u, c.h);
+                    t.x += (tx - t.x) * k;
+                    t.y += (ty - t.y) * k;
+                }
+                t.held = true;
+                // it swings as it's carried
+                t.wob.x = (-cv.0 / (sc * 300.0)).clamp(-2.5, 2.5) * 0.3 + t.wob.x * 0.7;
+            } else if !held {
+                if d.moved {
+                    t.drop_from_hand((cv.0 * 0.4).clamp(-400.0 * sc, 400.0 * sc), (cv.1 * 0.4).clamp(-400.0 * sc, 400.0 * sc));
+                } else {
+                    t.poke(sc);
+                }
+                y.drag = None;
+                sh.save_due = true;
+                return;
+            }
+        }
         Target::Gift(_) => {
             y.drag = None;
             return;
@@ -2420,6 +1942,7 @@ pub fn release(y: &mut Win, hwnd: isize) {
 /// Things that stand in the drift: drawn before the pile so the snow covers their feet.
 pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     let sc = c.sc;
+    let candles = sh.candles;
     let ink = &mut sh.ink;
     let pal = &sh.palette;
     let line = 1.25 * sc;
@@ -2429,6 +1952,9 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     }
     for g in &y.gifts {
         draw_gift(ink, gpu, g, pal, y.t, line, sc);
+    }
+    for t in &y.things {
+        t.draw(ink, gpu, sc, line, pal, y.t, candles);
     }
     for m in &y.men {
         let pose = snowman::Pose {
@@ -2456,9 +1982,6 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
         let r = [m.r[0] * k(0.0).max(0.05), m.r[1] * k(0.8).max(0.05), m.r[2] * k(1.6).max(0.05)];
         snowman::draw(ink, gpu, r, &m.parts, &pose, pal);
     }
-    for b in y.balls.iter() {
-        draw_ball(ink, gpu, b.x, b.y, b.r, b.rot, b.squash.x, &b.stack, line);
-    }
     for p in &y.pets {
         draw_pet(ink, gpu, p, y.t, line, sc);
     }
@@ -2467,42 +1990,28 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
 /// Things in the air: drawn over the snow.
 pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     let sc = c.sc;
+    let candles = sh.candles;
     let ink = &mut sh.ink;
     let pal = &sh.palette;
     let line = 1.25 * sc;
-    for h in &y.hops {
-        let Some(t) = y.balls.iter().find(|b| b.id == h.onto) else { continue };
-        let (tx, ty, tr) = t.top();
-        let land = (tx, ty - (tr * 0.8 + h.r * 0.85));
-        let u = h.t.clamp(0.0, 1.0);
-        let e = u * u * (3.0 - 2.0 * u);
-        let arc = (u * PI).sin() * (26.0 * sc + (land.0 - h.from.0).abs() * 0.25);
-        let x = lerp(h.from.0, land.0, e);
-        let yy = lerp(h.from.1, land.1, e) - arc;
-        draw_ball(ink, gpu, x, yy, h.r, h.rot, 0.0, &[], line);
-    }
     for u in &y.unwraps {
-        let (x, yy, k, spin, show, fade) = show_path(u, c.w, c.h, sc);
+        let (x, gy, k, show) = show_path(u, c.w, c.h, sc);
         let col = |i: usize| if pal.is_empty() { hex(0xc23a2f) } else { pal[i % pal.len()] };
-        let r0 = 12.0 * sc;
-        let r = [r0 * k, r0 * 0.74 * k, r0 * 0.56 * k];
-        let tall = snowman::height(r, &snowman::model(u.item));
+        let (_, tall) = find_size(u.item.find);
+        let hgt = tall * sc * k;
         // a soft halo behind it while it's on show, brighter the first time
         if show > 0.01 {
-            let warm = if u.new { 0.7 } else { 0.45 };
-            ink.begin(Xf { x, y: yy, ..Xf::ID }, hex(snowman::INK), 0.0, show);
-            ink.glow(0.0, 0.0, tall * 0.9, hex(0xfff3c4), warm);
+            ink.begin(Xf { x, y: gy - hgt * 0.5, ..Xf::ID }, hex(snowman::INK), 0.0, show);
+            ink.glow(0.0, 0.0, hgt * 0.85, hex(0xfff3c4), if u.new { 0.7 } else { 0.45 });
             for i in 0..6 {
                 let a = i as f32 / 6.0 * TAU + u.t * 0.9;
-                let d = tall * (0.62 + 0.04 * (u.t * 5.0 + i as f32).sin());
+                let d = hgt * (0.62 + 0.04 * (u.t * 5.0 + i as f32).sin());
                 let tw = 0.5 + 0.5 * (u.t * 7.0 + i as f32 * 1.7).sin();
-                ink.glow(a.cos() * d, a.sin() * d, 3.5 * sc * (0.6 + tw), col(i), 0.9 * tw);
+                ink.glow(a.cos() * d, a.sin() * d, 3.5 * sc * (0.6 + tw) * k.sqrt(), col(i), 0.9 * tw);
             }
             ink.flush(gpu);
         }
-        // standing on nothing in mid-air: feet half its height below the middle
-        let _ = spin;
-        snowman::draw_still(ink, gpu, x, yy + tall * 0.5, r, &snowman::model(u.item), pal, line * k.sqrt(), fade, y.t);
+        draw_find(ink, gpu, u.item.find, (x, gy), k, sc, line, pal, y.t, u.seed, candles);
     }
     if let Some(s) = &y.sleigh {
         sleigh::draw(ink, gpu, s.xf(sc), line, s.t, s.phase, s.wave.x, pal);
@@ -2540,41 +2049,23 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     }
 }
 
-fn draw_ball(ink: &mut Ink, gpu: &Gpu, x: f32, y: f32, r: f32, rot: f32, squash: f32, stack: &[f32], line: f32) {
-    ink.begin(Xf::ID, hex(snowman::INK), line, 1.0);
-    let sq = squash.clamp(-0.35, 0.35);
-    // squashed from the bottom up
-    let base = y + r;
-    let one = |ink: &mut Ink, cx: f32, cy: f32, rr: f32, rot: f32| {
-        ink.save();
-        ink.translate(cx, cy);
-        ink.circle(0.0, 0.0, rr, hex(0xf4f7fb));
-        ink.details(true);
-        ink.ell(0.17 * rr, 0.2 * rr, 0.76 * rr, 0.72 * rr, alpha(hex(0xd6e0ec), 0.75));
-        ink.ell(-0.12 * rr, -0.1 * rr, 0.62 * rr, 0.58 * rr, hex(0xf4f7fb));
-        // packed-snow flecks turn as it rolls
-        for k in 0..5 {
-            let a = rot + k as f32 * TAU / 5.0 + (k % 2) as f32 * 0.4;
-            let d = rr * (0.45 + 0.12 * (k % 3) as f32);
-            ink.ell_rot(a.cos() * d, a.sin() * d, rr * 0.11, rr * 0.07, a, alpha(hex(0xc3d0e0), 0.9));
+/// A find standing at `at` (ground under its middle), `k` times life size.
+#[allow(clippy::too_many_arguments)]
+fn draw_find(ink: &mut Ink, gpu: &Gpu, f: Find, at: (f32, f32), k: f32, sc: f32, line: f32, pal: &[Rgba], t: f32, seed: u32, candles: u8) {
+    match f {
+        Find::Thing(d) => {
+            let u = sc * decor::UNIT * k;
+            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(0x24170f), line * k.sqrt(), 1.0);
+            let p = decor::Pose { t, candles, ..decor::Pose::still(seed) };
+            decor::draw(ink, gpu, d, &p, pal);
         }
-        ink.ell(-0.38 * rr, -0.42 * rr, 0.13 * rr, 0.08 * rr, hex(0xffffff));
-        ink.details(false);
-        ink.restore();
-    };
-    ink.save();
-    ink.translate(x, base);
-    ink.scale(1.0 + sq * 0.6, 1.0 - sq);
-    ink.translate(-x, -base);
-    one(ink, x, y, r, rot);
-    let (mut cy, mut cr) = (y, r);
-    for (i, &s) in stack.iter().enumerate() {
-        cy -= cr * 0.8 + s * 0.85;
-        cr = s;
-        one(ink, x, cy, s, rot * 0.3 + i as f32);
+        Find::Pet(b) => {
+            let u = sc * Pet::size_of(b) * k;
+            ink.begin(Xf { x: at.0, y: at.1, a: u, d: u, ..Xf::ID }, hex(0x24170f), line * k.sqrt(), 1.0);
+            let p = critter::Pose { seed, t, blink: (t * 0.6).fract() < 0.04, ..Default::default() };
+            critter::draw(ink, gpu, b, &p, false);
+        }
     }
-    ink.restore();
-    ink.flush(gpu);
 }
 
 fn draw_pet(ink: &mut Ink, gpu: &Gpu, p: &Pet, t: f32, line: f32, sc: f32) {
