@@ -976,14 +976,11 @@ impl SettingsApp {
                 None => (|| {
                     let _t = crate::timing::span("settings.yard_tile");
                     let px = ((TILE - 12.0) * ppp).round() as u32;
-                    // a shadow comes back padded for its blur: draw it smaller to match
-                    let (soft, grey, strength) = if state == 1 { (0.03, 110, 0.55) } else { (0.05, 125, 0.32) };
                     let painter = view.painter.as_mut()?;
-                    let p = if state == 0 {
-                        painter.find(px, item.find, 0.0)?
-                    } else {
-                        let inner = (px as f32 / (1.0 + 5.0 * soft)).round() as u32;
-                        crate::album::shadow(&painter.find(inner, item.find, 0.0)?, grey, strength, soft)
+                    let p = match state {
+                        0 => painter.find(px, item.find, 0.0)?,
+                        1 => crate::album::hidden(painter, px, item.find, crate::album::UNFOUND)?,
+                        _ => crate::album::hidden(painter, px, item.find, crate::album::LOCKED)?,
                     };
                     let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
                     let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);

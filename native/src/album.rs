@@ -173,6 +173,19 @@ fn paint_find(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: 
     }
 }
 
+/// How the Yard page hides what isn't found yet, as (blur reach, grey, strength):
+/// a soft smudge with no telling shape, fainter still when its day hasn't come.
+pub const UNFOUND: (f32, u8, f32) = (0.14, 100, 1.15);
+pub const LOCKED: (f32, u8, f32) = (0.18, 118, 0.8);
+
+/// A find drawn `px` across the way the Yard page shows it unfound (`UNFOUND` or
+/// `LOCKED`): smaller, so it comes back about `px` with the blur's padding.
+pub fn hidden(painter: &mut Painter, px: u32, find: Find, how: (f32, u8, f32)) -> Option<Pic> {
+    let (soft, grey, strength) = how;
+    let inner = (px as f32 / (1.0 + 5.0 * soft)).round() as u32;
+    Some(shadow(&painter.find(inner, find, 0.0)?, grey, strength, soft))
+}
+
 /// How much room `shadow` adds round each side of a picture `size` across.
 pub fn shadow_pad(size: u32, soft: f32) -> u32 {
     (blur_radius(size, soft) * 5 / 2) as u32
@@ -366,9 +379,8 @@ mod tests {
             let mut out = Vec::new();
             for item in crate::advent::all() {
                 let mut row: Vec<Pic> = vec![p.find(px, item.find, 0.0).unwrap()];
-                for (soft, grey, strength) in [(0.03, 110, 0.55), (0.05, 125, 0.32)] {
-                    let inner = (px as f32 / (1.0 + 5.0 * soft)).round() as u32;
-                    row.push(shadow(&p.find(inner, item.find, 0.0).unwrap(), grey, strength, soft));
+                for how in [UNFOUND, LOCKED] {
+                    row.push(hidden(&mut p, px, item.find, how).unwrap());
                 }
                 for y in 0..px as usize {
                     for pic in &row {
