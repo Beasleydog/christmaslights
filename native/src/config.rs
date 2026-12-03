@@ -254,7 +254,7 @@ impl Settings {
         if self.snow.enabled || !self.yard.enabled {
             return self.snow.clone();
         }
-        Snow { enabled: true, amount: 0.0, pile: true, cutouts: true, settle_on_windows: false, cursor_push: false, cursor_sweep: false, ..self.snow.clone() }
+        Snow { enabled: true, amount: 0.0, pile: true, cutouts: true, settle_on_windows: false, cursor_push: false, cursor_sweep: false, yard_only: true, ..self.snow.clone() }
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -457,6 +457,10 @@ pub struct Snow {
     pub edge: bool,
     /// How dark that edge is (0..1).
     pub edge_strength: f32,
+    /// Snow is off and this layer is only there for the yard to stand on: nothing in
+    /// the yard may throw or leave snow. Never saved; set by `Settings::snow_layer`.
+    #[serde(skip)]
+    pub yard_only: bool,
 }
 
 impl Default for Snow {
@@ -489,6 +493,7 @@ impl Default for Snow {
             cursor_sweep: true,
             edge: true,
             edge_strength: 0.6,
+            yard_only: false,
         };
         SNOW_PRESETS[1].apply(&mut s);
         s

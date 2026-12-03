@@ -241,34 +241,46 @@ fn monitors() -> Vec<MonitorInfo> {
 /// True when another app's window has focus and covers its whole monitor
 /// (borderless games, fullscreen video). Ignores our own windows and the desktop.
 fn foreground_is_fullscreen() -> bool {
+    fullscreen_monitor().is_some()
+}
+
+/// The monitor a fullscreen window (a video, a game, a slideshow) is covering, if the
+/// window in front is one.
+pub(crate) fn fullscreen_monitor() -> Option<HMONITOR> {
     unsafe {
         let fg = GetForegroundWindow();
-        // maximized != fullscreen (with an auto-hide taskbar it covers the monitor too)
-        if fg.0.is_null() || IsZoomed(fg).as_bool() {
-            return false;
+        if fg.0.is_null() {
+            return None;
+        }
+        // maximized isn't fullscreen (with an auto-hide taskbar it covers the monitor
+        // too), but a maximized browser that goes fullscreen still says it's maximized:
+        // what tells them apart is that fullscreen drops the title bar and frame
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        if style & WS_CAPTION.0 == WS_CAPTION.0 {
+            return None;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
         if pid == GetCurrentProcessId() {
-            return false;
+            return None;
         }
         let mut cls = [0u16; 64];
         let n = GetClassNameW(fg, &mut cls) as usize;
         let cls = String::from_utf16_lossy(&cls[..n]);
         if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-            return false;
+            return None;
         }
         let mut r = RECT::default();
         if GetWindowRect(fg, &mut r).is_err() {
-            return false;
+            return None;
         }
         let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            return false;
+            return None;
         }
         let m = mi.rcMonitor;
-        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+        (r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom).then_some(mon)
     }
 }
 
@@ -965,10 +977,11 @@ impl App {
         // trips it, which would make us hide/show in a loop. So for that case check the
         // foreground window ourselves.
         let busy = if self.settings.hide_fullscreen {
+            // Windows doesn't always call a browser's fullscreen video "busy", so look at
+            // the window in front every time too
             match unsafe { SHQueryUserNotificationState() } {
                 Ok(QUNS_RUNNING_D3D_FULL_SCREEN) | Ok(QUNS_PRESENTATION_MODE) => true,
-                Ok(QUNS_BUSY) => foreground_is_fullscreen(),
-                _ => false,
+                _ => foreground_is_fullscreen(),
             }
         } else {
             false
@@ -1325,6 +1338,9 @@ pub fn run() {
 
         let (mut next_lights, mut last_lights) = (Instant::now(), Instant::now());
         let (mut next_snow, mut last_snow) = (Instant::now(), Instant::now());
+        // what a snow frame (step and draw) has been costing lately, s: on a machine
+        // that can't keep up, a busy yard stays at the normal rate instead of 60 fps
+        let mut snow_cost = 0.0f32;
         let mut next_house = Instant::now() + Duration::from_millis(1500);
         let mut msg = MSG::default();
         'main: loop {
@@ -1374,7 +1390,7 @@ pub fn run() {
             let full = if app.settings.smooth { 16_667 } else { 33_333 };
             let lights_us = if app.settings.smooth || physics_live || app.settings.needs_full_rate() { full } else { 50_000 };
             let lights_interval = Duration::from_micros(lights_us);
-            let snow_interval = Duration::from_micros(if app.snow.lively() { 16_667 } else { full });
+            let snow_interval = Duration::from_micros(if app.snow.lively() && snow_cost < 0.008 { 16_667 } else { full });
             if lights_animating {
                 if now >= next_lights {
                     let dt = now.saturating_duration_since(last_lights).as_secs_f32().min(0.05);
@@ -1402,11 +1418,13 @@ pub fn run() {
                     let mut pt = POINT::default();
                     let cursor = if GetCursorPos(&mut pt).is_ok() { Some(pt) } else { None };
                     let snow_settings = app.settings.snow_layer();
+                    let began = Instant::now();
                     {
                         let _t = crate::timing::span("snow.step");
                         app.snow.step(&snow_settings, dt, cursor);
                     }
                     app.render_snow();
+                    snow_cost += (began.elapsed().as_secs_f32() - snow_cost) * 0.05;
                     next_snow += snow_interval;
                     if next_snow <= now || next_snow > now + snow_interval {
                         next_snow = now + snow_interval;

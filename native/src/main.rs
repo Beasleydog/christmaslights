@@ -28,6 +28,11 @@ fn main() {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
     if has("--uninstall") {
         install::uninstall();
+    } else if let Some(cmd) = std::env::args().skip_while(|a| a != "--admin").nth(1) {
+        // dev builds: hand the running copy an admin command (see yard::Shared::admin)
+        if updater::dev_build() {
+            platform::send_copydata(platform::COPY_ADMIN, cmd.as_bytes());
+        }
     } else if has("--settings") {
         settings_ui::run();
     } else {

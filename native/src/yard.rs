@@ -268,12 +268,11 @@ impl Shared {
         }
     }
 
-    /// What the next present holds: something from a day of the calendar that has
-    /// come, more likely one not found yet, and not more of something the yard
-    /// already has plenty of.
+    /// What the next present holds: now and then a snowman, otherwise something from
+    /// a day of the calendar that has come, five times likelier if it's not found yet.
+    /// No limits: the yard can fill up as much as it likes.
     fn pick_find(&self, rng: &mut Rng) -> &'static Item {
-        // now and then a snowman instead, while there's room for one
-        if self.saved.snowmen.len() < MAX_MEN && rng.next() < 0.2 {
+        if rng.next() < 0.2 {
             return &advent::SNOWMAN;
         }
         let cal = advent::calendar(advent::season_year());
@@ -282,25 +281,9 @@ impl Shared {
         let have = |k: &str| saved.found.iter().any(|f| f == k);
         let weights: Vec<f32> = open
             .iter()
-            .map(|it| {
-                let full = match it.find {
-                    Find::Thing(d) => saved.things.iter().filter(|t| t.kind == d.to_u8()).count() >= d.most(),
-                    Find::Pet(b) => saved.critters.iter().filter(|c| c.breed == b.to_u8()).count() >= 3 || saved.critters.len() >= 12,
-                    Find::Snowman => false,
-                };
-                if full {
-                    0.0
-                } else if have(it.key) {
-                    1.0
-                } else {
-                    5.0
-                }
-            })
+            .map(|it| if have(it.key) { 1.0 } else { 5.0 })
             .collect();
         let total: f32 = weights.iter().sum();
-        if total <= 0.0 {
-            return open[(rng.next() * open.len() as f32) as usize % open.len()];
-        }
         let mut v = rng.next() * total;
         for (it, w) in open.iter().zip(&weights) {
             if v < *w {
@@ -354,7 +337,7 @@ impl Shared {
 
 // ---- one monitor's yard ------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Target {
     Gift(u32),
     Man(u32),
@@ -382,6 +365,7 @@ pub struct Win {
     pub lively: bool,
     t: f32,
 }
+
 
 impl Win {
     pub fn new() -> Win {
@@ -419,9 +403,6 @@ struct Drag {
     from: (f32, f32),
     moved: bool,
 }
-
-/// Snowmen standing at once; past this the oldest melts back into the drift.
-const MAX_MEN: usize = 4;
 
 struct Man {
     id: u32,
@@ -927,6 +908,10 @@ fn new_gift(id: u32, x: f32, y: f32, rarity: u8, seed: u32, w: f32) -> Gift {
 /// and throw powder and clumps.
 #[allow(clippy::too_many_arguments)]
 fn thump(pile: &mut Pile, puffs: &mut Vec<Puff>, bits: &mut Vec<Bit>, rng: &mut Rng, c: &Ctx, x: f32, half: f32, dig: f32, force: f32) {
+    // with the snow off there's nothing to dig or throw
+    if c.s.yard_only {
+        return;
+    }
     let sc = c.sc;
     let surf = pile.support_y(x - half, x + half);
     let reach = half * 1.4;
@@ -1229,7 +1214,9 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
             m.melt = (m.melt + dt / 8.0).min(1.0);
             // the snow goes back into the drift
             let vol = (m.r[0] * m.r[0] + m.r[1] * m.r[1] + m.r[2] * m.r[2]) * 1.6;
-            pile.heap(m.x, vol * (m.melt - before), m.r[0] * 1.4, c.s.pile_depth * sc * 1.2);
+            if !c.s.yard_only {
+                pile.heap(m.x, vol * (m.melt - before), m.r[0] * 1.4, c.s.pile_depth * sc * 1.2);
+            }
         }
     }
     for (x, r, force) in thumps {
@@ -1277,9 +1264,11 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
                     g.placed = true;
                     let (x, half) = (g.x, g.w * 0.5);
                     // the box pushes snow out to both sides
-                    let cap = c.s.pile_depth * sc * 1.4;
-                    pile.heap(x - half - 5.0 * sc, sink * g.w * 0.28, 7.0 * sc, cap);
-                    pile.heap(x + half + 5.0 * sc, sink * g.w * 0.28, 7.0 * sc, cap);
+                    if !c.s.yard_only {
+                        let cap = c.s.pile_depth * sc * 1.4;
+                        pile.heap(x - half - 5.0 * sc, sink * g.w * 0.28, 7.0 * sc, cap);
+                        pile.heap(x + half + 5.0 * sc, sink * g.w * 0.28, 7.0 * sc, cap);
+                    }
                     thump(pile, puffs, &mut y.bits, rng, c, x, half * 0.8, 0.0, force);
                     sh.save_due = true;
                 }
@@ -1459,13 +1448,6 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, u: 
             m.born = 1.0;
             m.pop.v = -4.0;
             y.men.push(m);
-            // no more than a few at a time: the oldest melts back into the drift
-            let alive = y.men.iter().filter(|m| m.alive()).count();
-            if alive > MAX_MEN {
-                if let Some(old) = y.men.iter_mut().filter(|m| m.alive()).max_by(|a, b| a.age.total_cmp(&b.age)) {
-                    old.melting = true;
-                }
-            }
             sh.saved.snowmen.push(SavedMan { mon: 0, x: 0.0, r, parts });
         }
     }
@@ -1772,7 +1754,9 @@ fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &C
                 b.x += b.vx * dt;
                 b.y += b.vy * dt;
                 if b.vy > 0.0 && b.y >= pile.support_y(b.x, b.x) {
-                    pile.heap(b.x, PI * *r * *r, *r * 2.0, cap);
+                    if !c.s.yard_only {
+                        pile.heap(b.x, PI * *r * *r, *r * 2.0, cap);
+                    }
                     b.life = 0.0;
                 }
             }
@@ -2078,30 +2062,43 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
         draw_rays(ink, gpu, r, sc);
     }
     for layer in layers(y, sc) {
-        match layer.what {
-            Target::Gift(id) => {
-                if let Some(g) = y.gifts.iter().find(|g| g.id == id) {
-                    draw_gift(ink, gpu, g, pal, y.t, line, sc);
-                }
+        let _t = crate::timing::span(match layer.what {
+            Target::Gift(_) => "yard.draw.gift",
+            Target::Thing(_) => "yard.draw.thing",
+            Target::Pet(_) => "yard.draw.pet",
+            Target::Man(_) => "yard.draw.man",
+        });
+        draw_one(ink, gpu, y, layer.what, sc, line, pal, candles);
+    }
+}
+
+/// One thing in the yard, drawn live.
+#[allow(clippy::too_many_arguments)]
+fn draw_one(ink: &mut Ink, gpu: &Gpu, y: &Win, what: Target, sc: f32, line: f32, pal: &[Rgba], candles: u8) {
+    match what {
+        Target::Gift(id) => {
+            if let Some(g) = y.gifts.iter().find(|g| g.id == id) {
+                draw_gift(ink, gpu, g, pal, y.t, line, sc);
             }
-            Target::Thing(id) => {
-                if let Some(t) = y.things.iter().find(|t| t.id == id) {
-                    t.draw(ink, gpu, sc, line, pal, y.t, candles);
-                }
+        }
+        Target::Thing(id) => {
+            if let Some(t) = y.things.iter().find(|t| t.id == id) {
+                t.draw(ink, gpu, sc, line, pal, y.t, candles);
             }
-            Target::Pet(id) => {
-                if let Some(p) = y.pets.iter().find(|p| p.id == id) {
-                    draw_pet(ink, gpu, p, y.t, line, sc);
-                }
+        }
+        Target::Pet(id) => {
+            if let Some(p) = y.pets.iter().find(|p| p.id == id) {
+                draw_pet(ink, gpu, p, y.t, line, sc);
             }
-            Target::Man(id) => {
-                if let Some(m) = y.men.iter().find(|m| m.id == id) {
-                    draw_man(ink, gpu, m, y.t, line, pal);
-                }
+        }
+        Target::Man(id) => {
+            if let Some(m) = y.men.iter().find(|m| m.id == id) {
+                draw_man(ink, gpu, m, y.t, line, pal);
             }
         }
     }
 }
+
 
 fn draw_man(ink: &mut Ink, gpu: &Gpu, m: &Man, t: f32, line: f32, pal: &[Rgba]) {
     {

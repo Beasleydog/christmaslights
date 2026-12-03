@@ -506,6 +506,10 @@ impl SnowWin {
     fn target(&self, s: &Snow) -> usize {
         let sc = self.scale();
         let mp = self.w() * self.h() / (sc * sc) / 1_000_000.0;
+        // none at all when the snow is off (the layer may still be up for the yard)
+        if s.yard_only || s.amount <= 0.0 {
+            return 0;
+        }
         ((s.amount * mp) as usize).clamp(1, MAX_FLAKES)
     }
 }
@@ -994,6 +998,10 @@ impl SnowLayer {
             };
             self.puffs.clear();
             yard::step(&mut self.yard, &mut win.yard, &mut win.pile, &mut self.puffs, &ctx, sleigh == Some(wi));
+            // with the snow off, nothing the yard kicks up may turn into falling snow
+            if s.yard_only {
+                self.puffs.clear();
+            }
             for p in &self.puffs {
                 if win.flakes.len() >= MAX_FLAKES {
                     break;
@@ -1436,9 +1444,14 @@ fn taskbar_watcher(out: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>, want: Arc<AtomicBool
                 continue;
             };
             let mut found = Vec::new();
+            // a fullscreen window hides the taskbar under it: no ledges there
+            let covered = crate::overlay::fullscreen_monitor();
             for bar in taskbar_windows() {
                 let mut br = RECT::default();
                 if GetWindowRect(bar, &mut br).is_err() || !IsWindowVisible(bar).as_bool() {
+                    continue;
+                }
+                if covered.is_some_and(|m| windows::Win32::Graphics::Gdi::MonitorFromWindow(bar, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) == m) {
                     continue;
                 }
                 let items = (|| -> windows::core::Result<Vec<RECT>> {
