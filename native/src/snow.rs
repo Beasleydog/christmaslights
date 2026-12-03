@@ -705,6 +705,11 @@ impl SnowLayer {
         yard::clear_all(&mut self.yard, &mut yards, &hwnds);
     }
 
+    /// A command from a dev build's admin panel.
+    pub fn yard_admin(&mut self, cmd: &str) {
+        self.yard.admin(cmd);
+    }
+
     /// The snow itself was turned off (the yard may stay): clear the drift and flakes.
     pub fn clear_snow(&mut self) {
         for w in &mut self.wins {

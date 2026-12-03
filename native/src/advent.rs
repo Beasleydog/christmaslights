@@ -102,19 +102,36 @@ pub fn by_key(key: &str) -> Option<&'static Item> {
     all().chain(std::iter::once(&SNOWMAN)).find(|i| i.key == key)
 }
 
-/// Today on the local calendar: (year, month, day).
+/// A December day to pretend it is (dev builds' admin panel), 0 for the real date.
+static PRETEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Pretend it's December `day` of this season (0 goes back to the real date).
+pub fn pretend(day: u8) {
+    PRETEND.store(day.min(31), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The December day being pretended: the admin panel's, else `HL_ADVENT_DAY=n`, else 0.
+pub fn pretend_day() -> u8 {
+    match PRETEND.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => std::env::var("HL_ADVENT_DAY").ok().and_then(|v| v.trim().parse::<u8>().ok()).map_or(0, |d| d.min(31)),
+        d => d,
+    }
+}
+
+/// Today on the local calendar: (year, month, day), or the day being pretended.
 pub fn today() -> (i32, u16, u16) {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    (t.wYear as i32, t.wMonth, t.wDay)
+    let (y, m, d) = (t.wYear as i32, t.wMonth, t.wDay);
+    match pretend_day() {
+        0 => (y, m, d),
+        p => (if m < 7 { y - 1 } else { y }, 12, p as u16),
+    }
 }
 
 /// How many days of the calendar have come (1..=25). In December it's the date; from
 /// Christmas on, and outside the season, everything is open. Before December only
-/// the first day's find turns up. `HL_ADVENT_DAY=n` pretends it's December n.
+/// the first day's find turns up.
 pub fn open_days() -> usize {
-    if let Some(v) = std::env::var("HL_ADVENT_DAY").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        return v.clamp(1, 25);
-    }
     let (_, month, day) = today();
     match month {
         12 => (day as usize).clamp(1, 25),

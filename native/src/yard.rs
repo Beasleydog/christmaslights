@@ -162,6 +162,20 @@ pub struct Shared {
     fast: bool,
     ink: Ink,
     next_id: u32,
+    /// admin commands waiting for the next step (they need a window and its snow)
+    admin: Vec<Admin>,
+}
+
+/// What a dev build's admin panel can ask of the yard.
+enum Admin {
+    /// a present holding this drops out of the sky
+    Gift(&'static Item),
+    /// straight out of a present: shown off, then put down
+    Show(&'static Item),
+    /// put straight down in the yard
+    Place(&'static Item),
+    /// every calendar find, put down in a row
+    PlaceAll,
 }
 
 impl Shared {
@@ -180,6 +194,7 @@ impl Shared {
             save_due: false,
             last_json: String::new(),
             save_check: 0.0,
+            admin: Vec::new(),
             fast,
             ink: Ink::new(),
             next_id: 1,
@@ -203,6 +218,37 @@ impl Shared {
     fn id(&mut self) -> u32 {
         self.next_id = self.next_id.wrapping_add(1);
         self.next_id
+    }
+
+    /// A dev build's admin command: `sleigh`, `day N` (0 = the real date),
+    /// `findall`, `forget`, `gift KEY`, `show KEY`, `place KEY`, `placeall`.
+    pub fn admin(&mut self, cmd: &str) {
+        let mut words = cmd.split_whitespace();
+        let verb = words.next().unwrap_or("");
+        let item = words.next().and_then(advent::by_key);
+        match (verb, item) {
+            ("sleigh", _) => self.sleigh_in = 0.0,
+            ("day", _) => {
+                let d = cmd.split_whitespace().nth(1).and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+                advent::pretend(d);
+                self.candles = advent::candles();
+            }
+            ("findall", _) => {
+                for it in advent::all() {
+                    self.discover(it.key);
+                }
+                write_saved(self);
+            }
+            ("forget", _) => {
+                self.saved.found.clear();
+                write_saved(self);
+            }
+            ("gift", Some(it)) => self.admin.push(Admin::Gift(it)),
+            ("show", Some(it)) => self.admin.push(Admin::Show(it)),
+            ("place", Some(it)) => self.admin.push(Admin::Place(it)),
+            ("placeall", _) => self.admin.push(Admin::PlaceAll),
+            _ => {}
+        }
     }
 
     /// Seconds until the sleigh comes again: about five hours, give or take two.
@@ -986,6 +1032,10 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
     if start_sleigh && y.sleigh.is_none() {
         start_the_sleigh(y, &mut rng, c);
     }
+    for cmd in std::mem::take(&mut sh.admin) {
+        run_admin(sh, y, pile, &mut rng, c, cmd);
+        lively = true;
+    }
 
     step_sleigh(sh, y, &mut rng, c, &mut lively);
     step_men(sh, y, pile, puffs, &mut rng, c, &mut lively);
@@ -1335,6 +1385,49 @@ fn give_reward(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx
     let tx = (x + side * (half + 34.0 * sc)).clamp(half + 20.0 * sc, c.w - half - 20.0 * sc);
     let ty = pile.support_y(tx - half * 0.5, tx + half * 0.5);
     y.unwraps.push(Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, top), to: (tx, ty), t: 0.0, new });
+}
+
+/// Carry out an admin command in this window.
+fn run_admin(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, cmd: Admin) {
+    let sc = c.sc;
+    let somewhere = |rng: &mut Rng| c.w * (0.25 + 0.5 * rng.next());
+    let put = |sh: &mut Shared, y: &mut Win, rng: &mut Rng, item: &'static Item, x: f32| {
+        if item.find != Find::Snowman {
+            sh.discover(item.key);
+        }
+        let ty = pile.support_y(x - 4.0 * sc, x + 4.0 * sc);
+        let u = Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, ty), to: (x, ty), t: SHOW_END, new: false };
+        arrive(sh, y, pile, rng, c, &u);
+    };
+    match cmd {
+        Admin::Gift(item) => {
+            let day = advent::calendar(advent::season_year()).iter().position(|i| i.key == item.key).map_or(1, |d| d + 1);
+            let id = sh.id();
+            let seed = (rng.next() * 4e9) as u32;
+            let w = (40.0 + 12.0 * rng.next()) * sc;
+            let mut g = new_gift(id, somewhere(rng), -40.0 * sc, advent::tier(day), seed, w);
+            g.find = Some(item);
+            g.vrot = rng.next() - 0.5;
+            y.gifts.push(g);
+        }
+        Admin::Show(item) => {
+            let x = somewhere(rng);
+            let top = pile.support_y(x - 4.0 * sc, x + 4.0 * sc) - 20.0 * sc;
+            give_reward(sh, y, pile, rng, c, x, top, Some(item));
+        }
+        Admin::Place(item) => {
+            let x = somewhere(rng);
+            put(sh, y, rng, item, x);
+        }
+        Admin::PlaceAll => {
+            let cal = advent::calendar(advent::season_year());
+            let n = cal.len() as f32;
+            for (i, item) in cal.iter().enumerate() {
+                put(sh, y, rng, item, c.w * (0.04 + 0.92 * (i as f32 + 0.5) / n));
+            }
+        }
+    }
+    sh.save_due = true;
 }
 
 /// A shown-off find reaches its spot and comes to life there.

@@ -198,6 +198,9 @@ struct YardView {
     painter: Option<crate::album::Painter>,
     pics: std::collections::HashMap<String, egui::TextureHandle>,
     found: Vec<String>,
+    /// the admin panel (dev builds): which find is picked, and the day being pretended
+    admin_pick: usize,
+    admin_day: u8,
     read_at: Instant,
     stamp: Option<std::time::SystemTime>,
     confirm_clear: bool,
@@ -907,6 +910,8 @@ impl SettingsApp {
             painter: None,
             pics: Default::default(),
             found: crate::yard::found(),
+            admin_pick: 0,
+            admin_day: crate::advent::pretend_day(),
             read_at: Instant::now(),
             stamp: yard_stamp(),
             confirm_clear: false,
@@ -983,6 +988,79 @@ impl SettingsApp {
                 });
             }
         });
+
+        // ---- admin, for trying things out (only in builds run from cargo's target folder)
+        if crate::updater::dev_build() {
+            section(ui, "Admin", "Dev build only");
+            let send = |cmd: String| {
+                platform::send_copydata(platform::COPY_ADMIN, cmd.as_bytes());
+            };
+            card(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                // the date
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Pretend it's December").size(13.0));
+                    let mut d = view.admin_day.max(1) as i32;
+                    let real = view.admin_day == 0;
+                    let changed = ui.add_enabled(!real, egui::Slider::new(&mut d, 1..=25)).changed();
+                    let mut use_real = real;
+                    let toggled = ui.checkbox(&mut use_real, "Real date").changed();
+                    if changed || toggled {
+                        let nd = if use_real { 0 } else { d as u8 };
+                        view.admin_day = nd;
+                        crate::advent::pretend(nd);
+                        send(format!("day {nd}"));
+                    }
+                });
+                let (_, m, day) = crate::advent::today();
+                hint(ui, &format!("{} of 25 days open, {} candles tonight ({}/{})", crate::advent::open_days(), crate::advent::candles(), m, day));
+
+                // one find
+                let items: Vec<(String, &'static str)> = cal
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| (format!("{:>2}  {}", i + 1, it.name), it.key))
+                    .chain(std::iter::once(("Snowman".to_string(), crate::advent::SNOWMAN.key)))
+                    .collect();
+                view.admin_pick = view.admin_pick.min(items.len() - 1);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("admin-find").width(190.0).selected_text(items[view.admin_pick].0.clone()).show_ui(ui, |ui| {
+                        for (i, (name, _)) in items.iter().enumerate() {
+                            ui.selectable_value(&mut view.admin_pick, i, name.as_str());
+                        }
+                    });
+                    let key = items[view.admin_pick].1;
+                    if ui.button("Drop in a present").on_hover_text("A present holding it falls from the sky; click it to open").clicked() {
+                        send(format!("gift {key}"));
+                    }
+                    if ui.button("Unwrap it").on_hover_text("Shown off big, then put down").clicked() {
+                        send(format!("show {key}"));
+                    }
+                    if ui.button("Put it down").clicked() {
+                        send(format!("place {key}"));
+                    }
+                });
+
+                // everything else
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Send the sleigh").clicked() {
+                        send("sleigh".into());
+                    }
+                    if ui.button("Put every find down").clicked() {
+                        send("placeall".into());
+                    }
+                    if ui.button("Find everything").clicked() {
+                        send("findall".into());
+                    }
+                    if ui.button("Forget everything found").clicked() {
+                        send("forget".into());
+                    }
+                    if ui.button("Clear the yard now").clicked() {
+                        platform::send_copydata(platform::COPY_CLEAR_YARD, &[]);
+                    }
+                });
+            });
+        }
 
         // ---- start over
         section(ui, "Start over", "");
