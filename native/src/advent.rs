@@ -1,10 +1,13 @@
-//! The advent calendar: one new thing a present can hold for each day of December,
-//! up to Christmas Day. A day's find only starts turning up in presents once that day
-//! has come, and they get grander as Christmas gets closer: little things in the
-//! first week, animals and lit-up pieces in the middle, the showpieces at the end.
+//! The advent calendar: new things a present can hold for each day of December, up
+//! to Christmas Day, three a day. A day's finds only start turning up in presents
+//! once that day has come, and they get grander as Christmas gets closer: little
+//! things in the first week, animals and lit-up pieces in the middle, the showpieces
+//! (and the twelve days of Christmas) at the end.
 //!
-//! The menorah doesn't keep a fixed day: it comes on the first night of Hanukkah,
-//! whenever that falls, and the rest of the calendar shuffles round it.
+//! Each day has one headline find (the big pieces in `FIXED`) and up to two smaller
+//! ones (`EXTRA`, pinned to a date). The menorah doesn't keep a fixed day: it comes on
+//! the first night of Hanukkah, whenever that falls, and the other headliners shuffle
+//! round it; the smaller finds keep their dates.
 
 use crate::critter::Breed;
 use crate::decor::Deco;
@@ -64,12 +67,88 @@ pub const FIXED: [Item; 24] = [
     it("santa", "Santa", Find::Thing(Deco::Santa)),
 ];
 
-/// This year's calendar: day 1 first, 25 items.
-pub fn calendar(year: i32) -> Vec<&'static Item> {
+/// The smaller finds, each pinned to its December date: two a day.
+pub const EXTRA: [(u8, Item); 50] = [
+    (1, it("peppermint", "Peppermint", Find::Thing(Deco::Peppermint))),
+    (1, it("wrappedcandy", "Wrapped candy", Find::Thing(Deco::WrappedCandy))),
+    (2, it("lollipop", "Lollipop", Find::Thing(Deco::Lollipop))),
+    (2, it("gingerstar", "Gingerbread star", Find::Thing(Deco::GingerStar))),
+    (3, it("candle", "Candle", Find::Thing(Deco::Candle))),
+    (3, it("cocoa", "Hot cocoa", Find::Thing(Deco::Cocoa))),
+    (4, it("holly", "Holly", Find::Thing(Deco::Holly))),
+    (4, it("bow", "Christmas bow", Find::Thing(Deco::Bow))),
+    (5, it("mitten", "Mitten", Find::Thing(Deco::Mitten))),
+    (5, it("knithat", "Knit hat", Find::Thing(Deco::KnitHat))),
+    (6, it("ornament", "Ornament", Find::Thing(Deco::Ornament))),
+    (6, it("starornament", "Star ornament", Find::Thing(Deco::StarOrnament))),
+    (7, it("jinglebell", "Jingle bell", Find::Thing(Deco::JingleBell))),
+    (7, it("pear", "Pear", Find::Thing(Deco::Pear))),
+    (8, it("drum", "Toy drum", Find::Thing(Deco::Drum))),
+    (8, it("top", "Spinning top", Find::Thing(Deco::Top))),
+    (9, it("skates", "Ice skates", Find::Thing(Deco::Skates))),
+    (9, it("snowballs", "Snowballs", Find::Thing(Deco::Snowballs))),
+    (10, it("gingertree", "Gingerbread tree", Find::Thing(Deco::GingerTree))),
+    (11, it("mistletoe", "Mistletoe", Find::Thing(Deco::Mistletoe))),
+    (11, it("stocking", "Stocking", Find::Thing(Deco::Stocking))),
+    (12, it("shovel", "Snow shovel", Find::Thing(Deco::Shovel))),
+    (12, it("sled", "Sled", Find::Thing(Deco::Sled))),
+    (13, it("rockinghorse", "Rocking horse", Find::Thing(Deco::RockingHorse))),
+    (14, it("santahat", "Santa hat", Find::Thing(Deco::SantaHat))),
+    (15, it("elfhat", "Elf hat", Find::Thing(Deco::ElfHat))),
+    (15, it("jackinthebox", "Jack-in-the-box", Find::Thing(Deco::JackInBox))),
+    (16, it("sweater", "Ugly sweater", Find::Thing(Deco::Sweater))),
+    (17, it("yulelog", "Yule log", Find::Thing(Deco::YuleLog))),
+    (18, it("minitree", "Little tree", Find::Thing(Deco::MiniTree))),
+    (18, it("nutcracker", "Nutcracker", Find::Thing(Deco::Nutcracker))),
+    (19, it("doves", "Two turtle doves", Find::Thing(Deco::Doves))),
+    (20, it("rings", "Five golden rings", Find::Thing(Deco::Rings))),
+    (21, it("goose", "Goose and golden egg", Find::Thing(Deco::Goose))),
+    (22, it("angel", "Angel", Find::Thing(Deco::Angel))),
+    (22, it("swan", "Swan", Find::Thing(Deco::Swan))),
+    (23, it("partridge", "Partridge in a pear tree", Find::Thing(Deco::Partridge))),
+    (23, it("piper", "Piper", Find::Thing(Deco::Piper))),
+    (24, it("cookieplate", "Cookies for Santa", Find::Thing(Deco::CookiePlate))),
+    (24, it("drummer", "Drummer", Find::Thing(Deco::Drummer))),
+    (10, it("gumdrops", "Gumdrops", Find::Thing(Deco::Gumdrops))),
+    (13, it("snowfort", "Snow fort", Find::Thing(Deco::SnowFort))),
+    (14, it("train", "Toy train", Find::Thing(Deco::Train))),
+    (16, it("kettle", "Kettle", Find::Thing(Deco::Kettle))),
+    (17, it("fox", "Fox", Find::Thing(Deco::Fox))),
+    (19, it("grinch", "Grinch", Find::Thing(Deco::Grinch))),
+    (20, it("musicbox", "Music box", Find::Thing(Deco::MusicBox))),
+    (21, it("giftsack", "Santa's sack", Find::Thing(Deco::GiftSack))),
+    (25, it("presents", "Presents", Find::Thing(Deco::Presents))),
+    (25, it("fireplace", "Fireplace", Find::Thing(Deco::Fireplace))),
+];
+
+/// How many finds a day can open, at most.
+pub const PER_DAY: usize = 3;
+
+/// This year's calendar, a day at a time: 25 days, each its headliner first, then
+/// its smaller finds.
+pub fn days(year: i32) -> Vec<Vec<&'static Item>> {
     let m = menorah_day(year);
-    let mut v: Vec<&Item> = FIXED.iter().collect();
-    v.insert(m - 1, &MENORAH);
-    v
+    let mut heads: Vec<&Item> = FIXED.iter().collect();
+    heads.insert(m - 1, &MENORAH);
+    heads
+        .into_iter()
+        .enumerate()
+        .map(|(i, head)| {
+            let mut day = vec![head];
+            day.extend(EXTRA.iter().filter(|(d, _)| *d as usize == i + 1).map(|(_, it)| it));
+            day
+        })
+        .collect()
+}
+
+/// This year's calendar as one list, day 1's finds first.
+pub fn calendar(year: i32) -> Vec<&'static Item> {
+    days(year).concat()
+}
+
+/// Which day (1-based) `key` opens on this year, 1 if it's not on the calendar.
+pub fn day_of(year: i32, key: &str) -> usize {
+    days(year).iter().position(|d| d.iter().any(|i| i.key == key)).map_or(1, |d| d + 1)
 }
 
 /// Which December day the menorah comes on: the first night of Hanukkah (Nov starts
@@ -95,7 +174,7 @@ pub fn tier(day: usize) -> u8 {
 
 /// Every find, whatever day it falls on this year.
 pub fn all() -> impl Iterator<Item = &'static Item> {
-    FIXED.iter().chain(std::iter::once(&MENORAH))
+    FIXED.iter().chain(std::iter::once(&MENORAH)).chain(EXTRA.iter().map(|(_, it)| it))
 }
 
 pub fn by_key(key: &str) -> Option<&'static Item> {
@@ -253,11 +332,24 @@ mod tests {
     #[test]
     fn the_calendar_always_ends_with_santa() {
         for y in 2020..2060 {
-            let c = calendar(y);
-            assert_eq!(c.len(), 25);
-            assert_eq!(c[24].key, "santa");
-            assert_eq!(c.iter().filter(|i| i.key == "menorah").count(), 1);
+            let d = days(y);
+            assert_eq!(d.len(), 25);
+            assert_eq!(d[24][0].key, "santa");
+            assert!(d.iter().all(|day| day.len() == PER_DAY));
+            assert_eq!(calendar(y).iter().filter(|i| i.key == "menorah").count(), 1);
         }
-        assert_eq!(calendar(2026)[3].key, "menorah");
+        assert_eq!(days(2026)[3][0].key, "menorah");
+    }
+
+    #[test]
+    fn every_find_has_its_own_key_and_thing() {
+        let all: Vec<_> = all().collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.key, b.key);
+                assert_ne!(a.find, b.find, "{} and {}", a.key, b.key);
+            }
+        }
+        assert!(EXTRA.iter().all(|(d, _)| (1..=25).contains(d)));
     }
 }

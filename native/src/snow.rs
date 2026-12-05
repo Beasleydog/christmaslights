@@ -742,10 +742,6 @@ impl SnowLayer {
     }
 
     /// Something in the yard is moving, so frames should come at full rate.
-    pub fn lively(&self) -> bool {
-        self.yard_on && self.wins.iter().any(|w| w.yard.lively)
-    }
-
     fn ensure_taskbar_thread(&mut self, s: &Snow) {
         self.taskbar_want.store(s.enabled && s.pile && s.cutouts, Ordering::Relaxed);
         if self.taskbar_thread {

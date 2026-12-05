@@ -1412,7 +1412,9 @@ pub fn run() {
             let full = if app.settings.smooth { 16_667 } else { 33_333 };
             let lights_us = if app.settings.smooth || physics_live || app.settings.needs_full_rate() { full } else { 50_000 };
             let lights_interval = Duration::from_micros(lights_us);
-            let snow_interval = Duration::from_micros(if app.snow.lively() && snow_cost < 0.008 { 16_667 } else { full });
+            // the yard and snow follow the same setting: 30 fps, or 60 with "Extra smooth"
+            // (dropping back to 30 on a machine that can't keep up)
+            let snow_interval = Duration::from_micros(if app.settings.smooth && snow_cost >= 0.008 { 33_333 } else { full });
             if lights_animating {
                 if now >= next_lights {
                     let dt = now.saturating_duration_since(last_lights).as_secs_f32().min(0.05);

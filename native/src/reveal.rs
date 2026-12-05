@@ -137,9 +137,10 @@ pub(super) fn start(sh: &mut Shared, y: &mut Win, mut g: Gift, rng: &mut Rng, c:
     let new = item.find != Find::Snowman && !have(item.key);
 
     // on the reel: what the calendar's given out so far, and snowmen
-    let cal = advent::calendar(advent::season_year());
-    let open: Vec<&'static Item> = cal[..advent::open_days().min(cal.len())].to_vec();
-    let mut pool = open.clone();
+    let days = advent::days(advent::season_year());
+    let n = advent::open_days().clamp(1, days.len());
+    let today: Vec<&'static Item> = days[n - 1].clone();
+    let mut pool = days[..n].concat();
     pool.push(&advent::SNOWMAN);
     if !pool.iter().any(|i| i.key == item.key) {
         pool.push(item);
@@ -154,11 +155,14 @@ pub(super) fn start(sh: &mut Shared, y: &mut Win, mut g: Gift, rng: &mut Rng, c:
         }
         tiles.push(Tile { item: it, seed: (rng.next() * 4e9) as u32, hidden: it.find != Find::Snowman && !have(it.key) });
     }
-    let seed = (rng.next() * 4e9) as u32;
+    // its colour: one there's least of in the yard
+    let seed = sh.tint_seed(item, (rng.next() * 4e9) as u32);
     tiles[land] = Tile { item, seed, hidden: new };
     let mut nudge = (rng.next() - 0.5) * 0.6;
-    // so close: today's, still to be found, now and then stops right next to it
-    if let Some(today) = open.last().filter(|t| !have(t.key) && t.key != item.key) {
+    // so close: one of today's, still to be found, now and then stops right next to it
+    let missing: Vec<&'static Item> = today.iter().copied().filter(|t| !have(t.key) && t.key != item.key).collect();
+    if !missing.is_empty() {
+        let today = missing[(rng.next() * missing.len() as f32) as usize % missing.len()];
         if rng.next() < 0.5 {
             let side = if rng.next() < 0.5 { -1.0 } else { 1.0 };
             let j = (land as i64 + side as i64) as usize;

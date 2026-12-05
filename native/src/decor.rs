@@ -36,9 +36,61 @@ pub enum Deco {
     Tree,
     Santa,
     Menorah,
+    // the smaller finds that fill out each day (drawn in `trinkets`); new ones go on
+    // the end, since a saved yard stores each thing as its place in `ALL`
+    Lollipop,
+    WrappedCandy,
+    Peppermint,
+    GingerStar,
+    GingerTree,
+    YuleLog,
+    Cocoa,
+    CookiePlate,
+    Candle,
+    Stocking,
+    Mitten,
+    KnitHat,
+    SantaHat,
+    ElfHat,
+    Sweater,
+    Ornament,
+    StarOrnament,
+    JingleBell,
+    Bow,
+    Holly,
+    Mistletoe,
+    MiniTree,
+    Angel,
+    Nutcracker,
+    RockingHorse,
+    Drum,
+    JackInBox,
+    Top,
+    Sled,
+    Skates,
+    Shovel,
+    Snowballs,
+    Partridge,
+    Doves,
+    Rings,
+    Goose,
+    Swan,
+    Piper,
+    Drummer,
+    Pear,
+    Gumdrops,
+    SnowFort,
+    Train,
+    MusicBox,
+    Fox,
+    Presents,
+    Fireplace,
+    GiftSack,
+    Kettle,
+    Grinch,
 }
 
-const ALL: [Deco; 20] = [
+const ALL: [Deco; 70] = [
     Deco::CandyCane,
     Deco::Gingerbread,
     Deco::Lantern,
@@ -59,6 +111,56 @@ const ALL: [Deco; 20] = [
     Deco::Tree,
     Deco::Santa,
     Deco::Menorah,
+    Deco::Lollipop,
+    Deco::WrappedCandy,
+    Deco::Peppermint,
+    Deco::GingerStar,
+    Deco::GingerTree,
+    Deco::YuleLog,
+    Deco::Cocoa,
+    Deco::CookiePlate,
+    Deco::Candle,
+    Deco::Stocking,
+    Deco::Mitten,
+    Deco::KnitHat,
+    Deco::SantaHat,
+    Deco::ElfHat,
+    Deco::Sweater,
+    Deco::Ornament,
+    Deco::StarOrnament,
+    Deco::JingleBell,
+    Deco::Bow,
+    Deco::Holly,
+    Deco::Mistletoe,
+    Deco::MiniTree,
+    Deco::Angel,
+    Deco::Nutcracker,
+    Deco::RockingHorse,
+    Deco::Drum,
+    Deco::JackInBox,
+    Deco::Top,
+    Deco::Sled,
+    Deco::Skates,
+    Deco::Shovel,
+    Deco::Snowballs,
+    Deco::Partridge,
+    Deco::Doves,
+    Deco::Rings,
+    Deco::Goose,
+    Deco::Swan,
+    Deco::Piper,
+    Deco::Drummer,
+    Deco::Pear,
+    Deco::Gumdrops,
+    Deco::SnowFort,
+    Deco::Train,
+    Deco::MusicBox,
+    Deco::Fox,
+    Deco::Presents,
+    Deco::Fireplace,
+    Deco::GiftSack,
+    Deco::Kettle,
+    Deco::Grinch,
 ];
 
 /// Everything is drawn a touch bigger than its sketch units.
@@ -71,6 +173,14 @@ fn gait(kind: Deco) -> (f32, f32) {
         Deco::Elf => (30.0, 15.0),
         Deco::Yeti => (24.0, 30.0),
         Deco::Santa => (14.0, 16.0),
+        Deco::Nutcracker => (12.0, 11.0),
+        Deco::Drummer => (13.0, 11.0),
+        Deco::Piper => (11.0, 12.0),
+        Deco::Goose => (15.0, 13.0),
+        Deco::Top => (26.0, 22.0),
+        Deco::Train => (20.0, 15.0),
+        Deco::Fox => (32.0, 14.0),
+        Deco::Grinch => (13.0, 13.0),
         _ => (0.0, 1.0),
     }
 }
@@ -105,19 +215,28 @@ impl Deco {
             Deco::Tree => (27.0, 80.0),
             Deco::Santa => (12.0, 49.0),
             Deco::Menorah => (20.0, 37.0),
+            k => crate::trinkets::size(k),
         }
     }
     /// Hops about.
     pub fn hops(self) -> bool {
-        matches!(self, Deco::Bunny | Deco::Cardinal)
+        matches!(self, Deco::Bunny | Deco::Cardinal | Deco::Doves | Deco::JackInBox)
     }
     /// Walks about.
     pub fn walks(self) -> bool {
-        matches!(self, Deco::Penguin | Deco::Elf | Deco::Yeti | Deco::Santa)
+        matches!(self, Deco::Penguin | Deco::Elf | Deco::Yeti | Deco::Santa | Deco::Nutcracker | Deco::Drummer | Deco::Piper | Deco::Goose | Deco::Top | Deco::Train | Deco::Fox | Deco::Grinch)
     }
     /// Gets about on its own (and turns to face where it's going).
     pub fn moves(self) -> bool {
         self.hops() || self.walks()
+    }
+    /// How many colour options it comes in (1: always the same look).
+    pub fn colors(self) -> u32 {
+        crate::trinkets::colors(self)
+    }
+    /// One of the smaller finds drawn in `trinkets`.
+    pub fn is_trinket(self) -> bool {
+        self.to_u8() > Deco::Menorah.to_u8()
     }
 }
 
@@ -238,7 +357,7 @@ impl Thing {
                 let up = if self.kind.walks() { 220.0 } else { 300.0 };
                 self.feet.launch(&mut self.vx, 0.0, -up * sc);
             }
-        } else if matches!(self.kind, Deco::CandyCane | Deco::Gingerbread | Deco::Wreath | Deco::SnowGlobe | Deco::Garland | Deco::RemNote) {
+        } else if matches!(self.kind, Deco::CandyCane | Deco::Gingerbread | Deco::Wreath | Deco::SnowGlobe | Deco::Garland | Deco::RemNote) || self.kind.is_trinket() {
             self.wob.kick(if hash(self.seed, (self.age * 10.0) as u32) < 0.5 { -2.2 } else { 2.2 });
         }
     }
@@ -298,6 +417,7 @@ impl Thing {
         let near_edge = self.x < 60.0 * sc || self.x > e.w - 60.0 * sc;
         if self.kind.hops() {
             let bird = self.kind == Deco::Cardinal;
+            let small = matches!(self.kind, Deco::Cardinal | Deco::Doves);
             if free && self.timer <= 0.0 {
                 if self.hops == 0 {
                     // what's next: a run of hops, a flight, or a rest
@@ -323,7 +443,12 @@ impl Thing {
                 }
                 if self.hops > 0 && (self.turn.x - self.dir).abs() < 0.2 {
                     self.hops -= 1;
-                    let (vx, vy) = if bird { (55.0, 170.0) } else { (95.0, 250.0) };
+                    let (vx, vy) = match self.kind {
+                        _ if small => (55.0, 170.0),
+                        // the jack-in-the-box boings along, high and short
+                        Deco::JackInBox => (60.0, 300.0),
+                        _ => (95.0, 250.0),
+                    };
                     let (mut vx, mut vy) = (vx * sc * (0.8 + 0.4 * rng.next()), vy * sc);
                     // a step up in the way (the taskbar's edge): hop high enough to clear
                     // it, or, if it's too tall, turn round
@@ -346,7 +471,7 @@ impl Thing {
                         vx = vx.max(legs.half * 1.6 * g / (2.0 * vy));
                     }
                     self.feet.launch(&mut self.vx, self.dir * vx, -vy);
-                    self.timer = if bird { 0.12 } else { 0.18 } + 0.15 * rng.next();
+                    self.timer = if small { 0.12 } else { 0.18 } + 0.15 * rng.next();
                     if self.hops == 0 {
                         self.timer = 1.0 + 3.5 * rng.next();
                     }
@@ -504,16 +629,16 @@ impl Pose {
     }
 }
 
-const INK: u32 = 0x24170f;
-const SNOW: u32 = 0xf4f7fb;
-const SNOW_SHADE: u32 = 0xd6e0ec;
-const WOOD: u32 = 0x9a6438;
-const IRON: u32 = 0x2b2f38;
-const WARM: u32 = 0xffd98a;
-const GOLD: u32 = 0xe3b34c;
-const RED: u32 = 0xc8322b;
-const GREEN: u32 = 0x2f7a4a;
-const SKIN: u32 = 0xf2c9a4;
+pub(crate) const INK: u32 = 0x24170f;
+pub(crate) const SNOW: u32 = 0xf4f7fb;
+pub(crate) const SNOW_SHADE: u32 = 0xd6e0ec;
+pub(crate) const WOOD: u32 = 0x9a6438;
+pub(crate) const IRON: u32 = 0x2b2f38;
+pub(crate) const WARM: u32 = 0xffd98a;
+pub(crate) const GOLD: u32 = 0xe3b34c;
+pub(crate) const RED: u32 = 0xc8322b;
+pub(crate) const GREEN: u32 = 0x2f7a4a;
+pub(crate) const SKIN: u32 = 0xf2c9a4;
 
 pub fn draw(ink: &mut Ink, gpu: &Gpu, kind: Deco, p: &Pose, pal: &[Rgba]) {
     match kind {
@@ -537,6 +662,7 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, kind: Deco, p: &Pose, pal: &[Rgba]) {
         Deco::Tree => tree(ink, p, pal),
         Deco::Santa => santa(ink, p),
         Deco::Menorah => menorah(ink, p),
+        k => crate::trinkets::draw(ink, k, p, pal),
     }
     ink.flush(gpu);
 }
@@ -547,7 +673,8 @@ pub fn fit(kind: Deco) -> (f32, f32) {
     let (hw, h) = kind.size();
     let extra = match kind {
         Deco::GingerHouse => 12.0,
-        Deco::Lamppost | Deco::Lantern | Deco::Menorah => 5.0,
+        Deco::Lamppost | Deco::Lantern | Deco::Menorah | Deco::Candle | Deco::StarOrnament => 5.0,
+        Deco::Cocoa | Deco::Piper | Deco::Kettle | Deco::Train => 8.0,
         _ => 2.0,
     };
     (hw + 2.0, h + extra)
@@ -557,7 +684,7 @@ pub fn fit(kind: Deco) -> (f32, f32) {
 /// `stride` either way while `moving`. A foot is lifted while it swings forward and
 /// planted while the body passes over it. Far leg first (in `far`), then near.
 #[allow(clippy::too_many_arguments)]
-fn walk_legs(ink: &mut Ink, p: &Pose, hip_y: f32, spread: f32, len: f32, w: f32, stride: f32, col: Rgba, far: Rgba, stripes: Option<Rgba>, foot: &dyn Fn(&mut Ink, f32, f32, bool)) {
+pub(crate) fn walk_legs(ink: &mut Ink, p: &Pose, hip_y: f32, spread: f32, len: f32, w: f32, stride: f32, col: Rgba, far: Rgba, stripes: Option<Rgba>, foot: &dyn Fn(&mut Ink, f32, f32, bool)) {
     for near in [false, true] {
         let a = p.phase * TAU + if near { 0.0 } else { PI };
         let mut fx = a.sin() * stride * p.moving;
@@ -585,7 +712,7 @@ fn walk_legs(ink: &mut Ink, p: &Pose, hip_y: f32, spread: f32, len: f32, w: f32,
 }
 
 /// How high a walker bobs this frame (negative is up).
-fn walk_bob(p: &Pose, amount: f32) -> f32 {
+pub(crate) fn walk_bob(p: &Pose, amount: f32) -> f32 {
     -(p.phase * TAU * 2.0).cos().mul_add(-0.5, 0.5) * amount * p.moving
 }
 
@@ -649,7 +776,7 @@ fn wreath(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
 }
 
 fn teddy(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
-    let fur = if hash(p.seed, 3) < 0.7 { hex(0xa8703f) } else { hex(0xd9b48a) };
+    let fur = hex(crate::trinkets::pick(p, &crate::trinkets::TEDDY_FUR));
     let light = mix(fur, hex(0xfff1dc), 0.45);
     let flop = if p.poked < 3.2 { smoothstep(0.0, 0.35, p.poked) * (1.0 - smoothstep(2.2, 3.2, p.poked)) } else { 0.0 };
     let side = if hash(p.seed, 9) < 0.5 { -1.0 } else { 1.0 };
@@ -1081,7 +1208,7 @@ fn menorah(ink: &mut Ink, p: &Pose) {
     }
 }
 
-fn pc(pal: &[Rgba], i: u32) -> Rgba {
+pub(crate) fn pc(pal: &[Rgba], i: u32) -> Rgba {
     if pal.is_empty() {
         [hex(RED), hex(GREEN), hex(GOLD), hex(0x2446a8)][i as usize % 4]
     } else {
@@ -1090,13 +1217,13 @@ fn pc(pal: &[Rgba], i: u32) -> Rgba {
 }
 
 /// A slow candle flicker, 0.8..1.
-fn flicker(t: f32, seed: u32) -> f32 {
+pub(crate) fn flicker(t: f32, seed: u32) -> f32 {
     let s = hash(seed, 77) * 10.0;
     0.9 + 0.05 * (t * 7.3 + s).sin() + 0.035 * (t * 13.1 + s * 2.0).sin() + 0.015 * (t * 23.0).sin()
 }
 
 /// A little cap of snow sitting on top of something `w` wide at `y`.
-fn cap(ink: &mut Ink, x: f32, y: f32, w: f32, h: f32) {
+pub(crate) fn cap(ink: &mut Ink, x: f32, y: f32, w: f32, h: f32) {
     ink.ell(x, y, w, h, hex(SNOW));
     ink.details(true);
     ink.ell(x, y + h * 0.45, w * 0.8, h * 0.4, alpha(hex(SNOW_SHADE), 0.7));
@@ -1104,7 +1231,7 @@ fn cap(ink: &mut Ink, x: f32, y: f32, w: f32, h: f32) {
 }
 
 /// Smoke or steam puffing from `(x, y)`: soft rising rings, `n` in the air.
-fn puffs(ink: &mut Ink, x: f32, y: f32, t: f32, n: usize, rise: f32, r: f32, col: Rgba, strength: f32) {
+pub(crate) fn puffs(ink: &mut Ink, x: f32, y: f32, t: f32, n: usize, rise: f32, r: f32, col: Rgba, strength: f32) {
     ink.details(true);
     for i in 0..n {
         let s = (t * 0.32 + i as f32 / n as f32).fract();
@@ -1130,7 +1257,7 @@ fn candy_cane(ink: &mut Ink, p: &Pose) {
     ink.details(true);
     for (i, s) in pts.windows(2).enumerate() {
         if i % 2 == 0 {
-            ink.line(s[0].0, s[0].1, s[1].0, s[1].1, 4.6, hex(0xd2262e));
+            ink.line(s[0].0, s[0].1, s[1].0, s[1].1, 4.6, hex(crate::trinkets::pick(p, &crate::trinkets::CANE_STRIPES)));
         }
     }
     ink.line(-1.0, -2.0, -1.0, -22.0, 1.0, alpha(hex(0xffffff), 0.6));
@@ -1220,7 +1347,7 @@ fn lantern(ink: &mut Ink, p: &Pose) {
 }
 
 fn bunny(ink: &mut Ink, p: &Pose) {
-    let fur = if hash(p.seed, 5) < 0.75 { hex(0xf7f5f0) } else { hex(0xb89474) };
+    let fur = hex(crate::trinkets::pick(p, &crate::trinkets::BUNNY_FUR));
     let inner = hex(0xf2b8c0);
     let air = if p.air { 1.0 } else { 0.0 };
     let tilt = -0.35 * p.climb * air;
@@ -1336,7 +1463,7 @@ fn garland(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     }
 }
 
-fn penguin(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
+fn penguin(ink: &mut Ink, p: &Pose, _pal: &[Rgba]) {
     let black = hex(0x1d2129);
     let white = hex(0xfafafa);
     let orange = hex(0xf09a2a);
@@ -1373,7 +1500,7 @@ fn penguin(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     ink.details(true);
     ink.ell(2.0, -9.0, 4.6, 8.4, white);
     ink.details(false);
-    let sc = pc(pal, p.seed % 4);
+    let sc = hex(crate::trinkets::pick(p, &crate::trinkets::PENGUIN_SCARF));
     ink.ell(1.0, -14.6, 5.8, 1.6, sc);
     ink.line(-3.0, -14.0, -5.0 - 0.5 * (p.t * 2.0).sin(), -9.5 - flap, 1.8, sc);
     ink.ell_rot(-2.0, -11.5, 1.8, 5.6, 0.25 + flap, black);
@@ -1636,7 +1763,7 @@ fn tree(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
 }
 
 fn snow_globe(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
-    let base = hex(0x7a2a24);
+    let base = hex(crate::trinkets::pick(p, &crate::trinkets::GLOBE_BASE));
     let shake = if p.poked < 6.0 { (-p.poked * 0.7).exp() } else { 0.0 };
     ink.rect(-13.0, -7.0, 26.0, 7.0, 2.0, base);
     ink.details(true);
@@ -1689,7 +1816,7 @@ fn snow_globe(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
 
 /// 0..1..0 over `len` seconds once every `period` (offset by `seed`): for idle
 /// fidgets that come round now and then.
-fn every(t: f32, period: f32, len: f32, seed: u32) -> f32 {
+pub(crate) fn every(t: f32, period: f32, len: f32, seed: u32) -> f32 {
     let s = ((t + hash(seed, 91) * period) % period) / len;
     if s < 1.0 {
         (s * PI).sin()
@@ -1699,6 +1826,6 @@ fn every(t: f32, period: f32, len: f32, seed: u32) -> f32 {
 }
 
 /// Breathing: a slow rise and fall, `amount` of the height.
-fn breath(p: &Pose, amount: f32) -> f32 {
+pub(crate) fn breath(p: &Pose, amount: f32) -> f32 {
     1.0 + amount * (p.t * 1.9 + hash(p.seed, 92) * 6.0).sin()
 }

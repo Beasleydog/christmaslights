@@ -176,6 +176,7 @@ fn paint_find(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: 
 /// How the Yard page hides what isn't found yet, as (blur reach, grey, strength):
 /// a soft smudge with no telling shape, fainter still when its day hasn't come.
 pub const UNFOUND: (f32, u8, f32) = (0.14, 100, 1.15);
+#[cfg(test)]
 pub const LOCKED: (f32, u8, f32) = (0.18, 118, 0.8);
 
 /// A find drawn `px` across the way the Yard page shows it unfound (`UNFOUND` or
@@ -346,7 +347,8 @@ mod tests {
         let (size, fps, secs) = (160u32, 15.0f32, 6.0f32);
         let n = (fps * secs) as usize;
         let mut index = String::new();
-        for (day, item) in crate::advent::calendar(2026).iter().enumerate() {
+        let found: Vec<(usize, &crate::advent::Item)> = crate::advent::days(2026).iter().enumerate().flat_map(|(d, items)| items.iter().map(move |it| (d, *it))).collect();
+        for (day, item) in found {
             let mut out = Vec::with_capacity((size * size * 4) as usize * n);
             for f in 0..n {
                 let pic = clip(size, &mut p, item.find, f as f32 / fps).expect("drawn");
@@ -363,6 +365,54 @@ mod tests {
         std::fs::write(dir.join("index.tsv"), format!("{size}\t{n}\t{fps}\n{index}")).unwrap();
     }
 
+    /// HL_SHEET=path: every find as found, on a grid (raw straight-alpha RGBA, with
+    /// `path.txt` giving the width, height and the keys in order), to look them over.
+    #[test]
+    fn render_a_contact_sheet() {
+        let Some(path) = std::env::var_os("HL_SHEET") else { return };
+        let mut p = Painter::new(&[[230, 60, 60], [60, 180, 90], [240, 190, 70], [70, 120, 230]]).expect("a Direct2D device");
+        let only = std::env::var("HL_SHEET_ONLY").unwrap_or_default();
+        let picked: Vec<_> = crate::advent::all().filter(|i| only.is_empty() || only.split(',').any(|k| k == i.key)).collect();
+        let t: f32 = std::env::var("HL_SHEET_T").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        // HL_SHEET_COLOURS=1: every colour option of each, side by side
+        let colours = std::env::var_os("HL_SHEET_COLOURS").is_some();
+        let mut items: Vec<(&crate::advent::Item, Option<u32>)> = Vec::new();
+        for it in picked {
+            match it.find {
+                Find::Thing(d) if colours && d.colors() > 1 => items.extend((0..d.colors()).map(|v| (it, Some(17 - 17 % d.colors() + v)))),
+                _ => items.push((it, None)),
+            }
+        }
+        let (px, cols) = (160usize, 8usize);
+        let rows = items.len().div_ceil(cols);
+        let (w, h) = (px * cols, px * rows);
+        let mut out = vec![0u8; w * h * 4];
+        for (i, (item, seed)) in items.iter().enumerate() {
+            let pic = match (item.find, seed) {
+                (Find::Thing(d), Some(seed)) => p.thing(px as u32, d, &decor::Pose { t, ..decor::Pose::still(*seed) }, 0.0, false),
+                _ => clip(px as u32, &mut p, item.find, t),
+            }
+            .expect("drawn");
+            let (ox, oy) = ((i % cols) * px, (i / cols) * px);
+            let n = pic.size as usize;
+            for y in 0..px.min(n) {
+                for x in 0..px.min(n) {
+                    let c = &pic.rgba[(y * n + x) * 4..(y * n + x) * 4 + 4];
+                    let a = c[3] as f32 / 255.0;
+                    let un = |v: u8| if a > 0.0 { ((v as f32 / a).min(255.0)) as u8 } else { 0 };
+                    let o = ((oy + y) * w + ox + x) * 4;
+                    out[o..o + 4].copy_from_slice(&[un(c[0]), un(c[1]), un(c[2]), c[3]]);
+                }
+            }
+        }
+        std::fs::write(&path, out).unwrap();
+        let keys: Vec<&str> = items.iter().map(|(i, _)| i.key).collect();
+        let mut txt = std::path::PathBuf::from(&path).into_os_string();
+        txt.push(".txt");
+        std::fs::write(txt, format!("{w} {h}
+{}", keys.join(" "))).unwrap();
+    }
+
     /// HL_BENCH=1: how long one find takes to draw, and where the time goes.
     #[test]
     fn bench_drawing_a_find() {
@@ -372,7 +422,14 @@ mod tests {
         let mut p = Painter::new(&[[255, 60, 60], [80, 200, 255]]).expect("a Direct2D device");
         let size = 160u32;
         let target = p.gpu.target_bitmap(size, size).unwrap();
-        for key in ["gingerhouse", "reindeer", "santa", "bunny", "tree"] {
+        // HL_BENCH=all: every find; HL_BENCH=a,b: just those
+        let which = std::env::var("HL_BENCH").unwrap_or_default();
+        let keys: Vec<&str> = match which.as_str() {
+            "all" => crate::advent::all().map(|i| i.key).collect(),
+            "1" | "" => vec!["gingerhouse", "reindeer", "santa", "bunny", "tree"],
+            list => list.split(',').collect(),
+        };
+        for key in keys {
             let item = crate::advent::by_key(key).unwrap();
             let b = p.find_bounds(item.find).unwrap();
             let k = (size as f32 * 0.8 / (b[2] - b[0])).min(size as f32 * 0.8 / (b[3] - b[1]));

@@ -934,7 +934,7 @@ impl SettingsApp {
     fn yard_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         // the page's width, before anything on it can stretch it
         let page_w = ui.available_width();
-        if let Some(on) = self.page_header(ui, "Yard", "A sleigh with presents, and a new find for every day of December", Some(self.s.yard.enabled)) {
+        if let Some(on) = self.page_header(ui, "Yard", "A sleigh with presents, and three new finds for every day of December", Some(self.s.yard.enabled)) {
             self.s.yard.enabled = on;
         }
         if !self.s.yard.enabled {
@@ -971,72 +971,109 @@ impl SettingsApp {
         section(ui, "How it works", "");
         card(ui, |ui| {
             para(ui, "Every few hours a sleigh flies over and drops presents. Click one to open it.");
-            para(ui, "Each day of December opens up one more thing that can come out of them. Now and then one holds a snowman.");
+            para(ui, "Each day of December opens up three more things that can come out of them. Now and then one holds a snowman.");
             para(ui, "Drag anything in the yard to move it, or click it to see what it does.");
         });
 
-        // ---- the calendar: found ones in full, the rest as shadows, locked till their day
-        let cal = crate::advent::calendar(crate::advent::season_year());
-        let open = crate::advent::open_days();
+        // ---- the calendar, a card for each day: found ones in full, the rest as
+        // shadows, days still to come locked
+        let days = crate::advent::days(crate::advent::season_year());
+        let cal: Vec<&'static crate::advent::Item> = days.concat();
+        let open = crate::advent::open_days().clamp(1, days.len());
         let have = |key: &str| view.found.iter().any(|f| f == key);
         let n_found = cal.iter().filter(|it| have(it.key)).count();
-        section(ui, "Gifts", &format!("{} of {} found", n_found, cal.len()));
-        const TILE: f32 = 84.0;
-        let mut tiles = Vec::new();
-        for (i, item) in cal.iter().enumerate() {
-            let day = i + 1;
-            let state = if have(item.key) { 0 } else if day <= open { 1 } else { 2 };
-            let key = format!("find-{}-{}", item.key, state);
-            let tex = match view.pics.get(&key) {
-                Some(t) => Some(t.clone()),
-                None => (|| {
-                    let _t = crate::timing::span("settings.yard_tile");
-                    let px = ((TILE - 12.0) * ppp).round() as u32;
-                    let painter = view.painter.as_mut()?;
-                    let p = match state {
-                        0 => painter.find(px, item.find, 0.0)?,
-                        1 => crate::album::hidden(painter, px, item.find, crate::album::UNFOUND)?,
-                        _ => crate::album::hidden(painter, px, item.find, crate::album::LOCKED)?,
-                    };
-                    let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
-                    let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
-                    view.pics.insert(key, t.clone());
-                    Some(t)
-                })(),
-            };
-            tiles.push((day, *item, state, tex));
-        }
-        let gap = 8.0;
-        let cols = (((page_w + gap) / (TILE + gap)).floor() as usize).max(1);
-        let mut tiles = tiles.into_iter().peekable();
-        while tiles.peek().is_some() {
+        let today = &days[open - 1];
+        let today_found = today.iter().filter(|it| have(it.key)).count();
+        let in_season = crate::advent::today().1 == 12 && crate::advent::today().2 <= 25;
+        let sub = if in_season {
+            format!("{} of {} found · today {} of {}", n_found, cal.len(), today_found, today.len())
+        } else {
+            format!("{} of {} found", n_found, cal.len())
+        };
+        section(ui, "Gifts", &sub);
+        let gap = 10.0;
+        let (pad, head, tgap) = (8.0, 24.0, 4.0);
+        let min_card = pad * 2.0 + 58.0 * 3.0 + tgap * 2.0;
+        let cols = (((page_w + gap) / (min_card + gap)).floor() as usize).clamp(1, 5);
+        let card_w = ((page_w - gap * (cols - 1) as f32) / cols as f32).floor();
+        let tile = ((card_w - pad * 2.0 - tgap * 2.0) / 3.0).floor().min(84.0);
+        let card_h = head + tile + pad;
+        let mut days_iter = days.iter().enumerate().peekable();
+        while days_iter.peek().is_some() {
           ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, gap);
-            for (day, item, state, tex) in tiles.by_ref().take(cols) {
-                let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE), if state == 0 { Sense::click() } else { Sense::hover() });
-                if state == 0 {
-                    if resp.clicked() {
-                        view.zoom = Some(Zoom { item, day, start: Instant::now(), bounds: None, tex: None });
+            for (i, items) in days_iter.by_ref().take(cols) {
+                let day = i + 1;
+                let locked = day > open;
+                let is_today = in_season && day == open;
+                let (card, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
+                let pt = ui.painter().clone();
+                pt.rect_filled(card, CornerRadius::same(12), if locked { SURFACE2 } else { SURFACE });
+                pt.rect_stroke(card, CornerRadius::same(12), if is_today { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) }, StrokeKind::Inside);
+                // the header: the date, and how many of the day's finds you have
+                let got = items.iter().filter(|it| have(it.key)).count();
+                let title = card.left_top() + vec2(pad + 2.0, 6.0);
+                pt.text(title, egui::Align2::LEFT_TOP, format!("Dec {day}"), semibold(12.5), if locked { FAINT } else { TEXT });
+                let right = card.right_top() + vec2(-pad - 2.0, 7.0);
+                if locked {
+                    pt.text(right, egui::Align2::RIGHT_TOP, "Locked", egui::FontId::proportional(11.0), FAINT);
+                } else if is_today {
+                    let g = pt.layout_no_wrap(format!("Today · {got}/{}", items.len()), egui::FontId::proportional(11.0), ACCENT_INK);
+                    let chip = Rect::from_min_size(right - vec2(g.size().x + 12.0, 2.0), g.size() + vec2(12.0, 4.0));
+                    pt.rect_filled(chip, CornerRadius::same(8), ACCENT);
+                    pt.galley(chip.min + vec2(6.0, 2.0), g, ACCENT_INK);
+                } else {
+                    let done = got == items.len();
+                    pt.text(right, egui::Align2::RIGHT_TOP, format!("{got}/{}", items.len()), egui::FontId::proportional(11.0), if done { ACCENT } else { MUTED });
+                }
+                // three slots; a day with fewer finds leaves the rest empty
+                for k in 0..crate::advent::PER_DAY {
+                    let r = Rect::from_min_size(card.left_top() + vec2(pad + k as f32 * (tile + tgap), head), vec2(tile, tile));
+                    let Some(item) = items.get(k).copied() else {
+                        continue;
+                    };
+                    if locked {
+                        pt.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+                        continue;
                     }
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let state = if have(item.key) { 0 } else { 1 };
+                    let key = format!("find-{}-{}", item.key, state);
+                    let tex = match view.pics.get(&key) {
+                        Some(t) => Some(t.clone()),
+                        None => (|| {
+                            let _t = crate::timing::span("settings.yard_tile");
+                            let px = ((tile - 8.0) * ppp).round() as u32;
+                            let painter = view.painter.as_mut()?;
+                            let p = match state {
+                                0 => painter.find(px, item.find, 0.0)?,
+                                _ => crate::album::hidden(painter, px, item.find, crate::album::UNFOUND)?,
+                            };
+                            let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
+                            let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+                            view.pics.insert(key, t.clone());
+                            Some(t)
+                        })(),
+                    };
+                    let resp = ui.interact(r, ui.id().with(("gift", item.key)), if state == 0 { Sense::click() } else { Sense::hover() });
+                    let lit = state == 0 && resp.hovered();
+                    pt.rect_filled(r, CornerRadius::same(10), if state == 0 { if lit { ACCENT_SOFT } else { HOVER } } else { SURFACE2 });
+                    if let Some(t) = &tex {
+                        pt.image(t.id(), r.shrink(4.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     }
+                    if state == 0 {
+                        if resp.clicked() {
+                            view.zoom = Some(Zoom { item, day, start: Instant::now(), bounds: None, tex: None });
+                        }
+                        if lit {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                    }
+                    resp.on_hover_text(if state == 0 { format!("{} (click to see it bigger)", item.name) } else { "Not found yet".to_string() });
                 }
-                let pt = ui.painter();
-                pt.rect_filled(rect, CornerRadius::same(12), if state == 0 { SURFACE } else { SURFACE2 });
-                pt.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
-                if let Some(t) = &tex {
-                    pt.image(t.id(), rect.shrink(6.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if locked {
+                    padlock(&pt, card.left_top() + vec2(card_w * 0.5, head + tile * 0.5 - 4.0));
+                    card_resp.on_hover_text(format!("Opens December {day}"));
                 }
-                pt.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, day.to_string(), egui::FontId::proportional(11.0), if state == 0 { MUTED } else { FAINT });
-                if state == 2 {
-                    padlock(pt, rect.center() + vec2(0.0, 3.0));
-                }
-                resp.on_hover_text(match state {
-                    0 => format!("{} (click to see it bigger)", item.name),
-                    1 => "Not found yet".to_string(),
-                    _ => format!("Opens December {day}"),
-                });
             }
           });
           ui.add_space(gap - ui.spacing().item_spacing.y);
@@ -1152,10 +1189,10 @@ impl SettingsApp {
                 para(ui, &format!("{} of 25 days open, {} candles tonight ({}/{})", crate::advent::open_days(), crate::advent::candles(), m, day));
 
                 // one find
-                let items: Vec<(String, &'static str)> = cal
+                let items: Vec<(String, &'static str)> = days
                     .iter()
                     .enumerate()
-                    .map(|(i, it)| (format!("{:>2}  {}", i + 1, it.name), it.key))
+                    .flat_map(|(i, d)| d.iter().map(move |it| (format!("{:>2}  {}", i + 1, it.name), it.key)))
                     .chain(std::iter::once(("Snowman".to_string(), crate::advent::SNOWMAN.key)))
                     .collect();
                 view.admin_pick = view.admin_pick.min(items.len() - 1);

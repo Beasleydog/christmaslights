@@ -314,31 +314,31 @@ impl Shared {
         }
     }
 
-    /// What the next present holds. Until today's find turns up, every present has the
-    /// same fair shot at it (`TODAY_CHANCE`), on the first of December or the
-    /// twenty-fourth: about two in five sleighs, four days in five. Likely, never sure.
-    /// Otherwise now and then a snowman, or something from an earlier day of the
-    /// calendar, five times likelier if it's not found yet.
+    /// What the next present holds. While any of today's finds are still out there,
+    /// every present has the same fair shot at one of them, on the first of December
+    /// or the twenty-fourth: a quarter with one left to find, more with two or three
+    /// (`today_chance`). Likely, never sure: what's missed stays findable, and is
+    /// five times likelier than something already found.
+    /// Otherwise now and then a snowman, or something from an earlier day.
     /// No limits: the yard can fill up as much as it likes.
     fn pick_find(&self, rng: &mut Rng) -> &'static Item {
-        const TODAY_CHANCE: f32 = 0.25;
-        let cal = advent::calendar(advent::season_year());
-        let open = &cal[..advent::open_days().min(cal.len())];
+        let today_chance = |left: usize| 0.25 + 0.1 * (left.saturating_sub(1)) as f32;
+        let days = advent::days(advent::season_year());
+        let n = advent::open_days().clamp(1, days.len());
+        let open = days[..n].concat();
         let saved = &self.saved;
         let have = |k: &str| saved.found.iter().any(|f| f == k);
-        // today's is still out there: it gets its own draw, and none of the rest
-        let hunting = open.last().filter(|it| !have(it.key));
-        if let Some(today) = hunting {
-            if rng.next() < TODAY_CHANCE {
-                return today;
-            }
+        // today's still out there: they get their own draw, and none of the rest
+        let hunting: Vec<&'static Item> = days[n - 1].iter().copied().filter(|it| !have(it.key)).collect();
+        if !hunting.is_empty() && rng.next() < today_chance(hunting.len()) {
+            return hunting[(rng.next() * hunting.len() as f32) as usize % hunting.len()];
         }
         if rng.next() < 0.2 {
             return &advent::SNOWMAN;
         }
         let weights: Vec<f32> = open
             .iter()
-            .map(|it| if hunting.is_some_and(|t| t.key == it.key) { 0.0 } else if have(it.key) { 1.0 } else { 5.0 })
+            .map(|it| if hunting.iter().any(|t| t.key == it.key) { 0.0 } else if have(it.key) { 1.0 } else { 5.0 })
             .collect();
         let total: f32 = weights.iter().sum();
         if total <= 0.0 {
@@ -353,6 +353,25 @@ impl Shared {
             v -= w;
         }
         open.iter().zip(&weights).rev().find(|(_, w)| **w > 0.0).map_or(&advent::SNOWMAN, |(it, _)| it)
+    }
+
+    /// A seed for a new `item` that gives it the colour option there's least of in the
+    /// yard (a thing's option is `seed % options`), so getting one again brings a
+    /// different colour while there are colours still to have. Ties go either way.
+    fn tint_seed(&self, item: &Item, raw: u32) -> u32 {
+        let Find::Thing(d) = item.find else { return raw };
+        let n = d.colors();
+        if n <= 1 {
+            return raw;
+        }
+        let mut have = vec![0u32; n as usize];
+        for t in self.saved.things.iter().filter(|t| t.kind == d.to_u8()) {
+            have[(t.seed % n) as usize] += 1;
+        }
+        let least = have.iter().copied().min().unwrap_or(0);
+        let start = (raw / n) % n;
+        let want = (0..n).map(|i| (start + i) % n).find(|&v| have[v as usize] == least).unwrap_or(0);
+        raw - raw % n + want
     }
 
     pub fn set_limit(&mut self, on: bool) {
@@ -1424,7 +1443,8 @@ fn give_reward(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx
     let side = if rng.next() < 0.5 { -1.0 } else { 1.0 };
     let tx = (x + side * (half + 34.0 * sc)).clamp(half + 20.0 * sc, c.w - half - 20.0 * sc);
     let ty = pile.support_y(tx - half * 0.5, tx + half * 0.5);
-    y.unwraps.push(Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, top), to: (tx, ty), t: 0.0, new, start: None });
+    let seed = sh.tint_seed(item, (rng.next() * 4e9) as u32);
+    y.unwraps.push(Unwrap { item, seed, from: (x, top), to: (tx, ty), t: 0.0, new, start: None });
 }
 
 /// Carry out an admin command in this window.
@@ -1436,12 +1456,13 @@ fn run_admin(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, 
             sh.discover(item.key);
         }
         let ty = pile.support_y(x - 4.0 * sc, x + 4.0 * sc);
-        let u = Unwrap { item, seed: (rng.next() * 4e9) as u32, from: (x, ty), to: (x, ty), t: SHOW_END, new: false, start: None };
+        let seed = sh.tint_seed(item, (rng.next() * 4e9) as u32);
+        let u = Unwrap { item, seed, from: (x, ty), to: (x, ty), t: SHOW_END, new: false, start: None };
         arrive(sh, y, pile, rng, c, &u);
     };
     match cmd {
         Admin::Gift(item) => {
-            let day = advent::calendar(advent::season_year()).iter().position(|i| i.key == item.key).map_or(1, |d| d + 1);
+            let day = advent::day_of(advent::season_year(), item.key);
             let id = sh.id();
             let seed = (rng.next() * 4e9) as u32;
             let w = (40.0 + 12.0 * rng.next()) * sc;
@@ -1814,7 +1835,7 @@ fn step_sleigh(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx, lively: &mu
             s.drops.remove(i);
             // what's inside decides how special the wrapping is
             let item = sh.pick_find(rng);
-            let day = advent::calendar(advent::season_year()).iter().position(|i| i.key == item.key).map_or(1, |d| d + 1);
+            let day = advent::day_of(advent::season_year(), item.key);
             let seed = (rng.next() * 4e9) as u32;
             let w = (40.0 + 12.0 * rng.next()) * sc;
             let id = sh.id();
