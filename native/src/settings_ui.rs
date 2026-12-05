@@ -199,6 +199,10 @@ struct SettingsApp {
     scroll_to_room: bool,
     /// when the limit setting was last pointed out (it glows for a moment)
     room_flash: Option<Instant>,
+    /// the "Check for updates" button's progress, filled in by its thread
+    update: std::sync::Arc<std::sync::Mutex<crate::updater::Manual>>,
+    /// when a swapped-in update was handed to the app to restart into
+    update_sent: Option<Instant>,
 }
 
 /// The Yard page's pictures and what it last read from yard.json.
@@ -337,6 +341,8 @@ impl SettingsApp {
             limit_help: false,
             scroll_to_room: false,
             room_flash: None,
+            update: Default::default(),
+            update_sent: None,
         }
     }
 
@@ -1345,6 +1351,53 @@ impl SettingsApp {
         }
     }
 
+    /// "Check for updates": looks now, and if there's a newer version swaps it
+    /// in, hands the app over to restart into it, and closes this (old) window.
+    fn update_row(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        use crate::updater::Manual;
+        let state = self.update.lock().unwrap().clone();
+        let ver = env!("CARGO_PKG_VERSION");
+        let (hint, button) = match &state {
+            _ if crate::updater::dev_build() => ("Dev build: it never updates itself".to_string(), "Check now"),
+            Manual::Idle => (format!("You're on version {ver}"), "Check now"),
+            Manual::Checking => ("Looking for a newer version…".to_string(), "Checking…"),
+            Manual::UpToDate => (format!("You're on the newest version ({ver})"), "Check again"),
+            Manual::Failed => ("Couldn't reach the internet. Try again in a bit".to_string(), "Try again"),
+            Manual::Updating(v) => (format!("Updating to {v}. Holiday Lights will restart in a moment"), "Updating…"),
+        };
+        let busy = matches!(state, Manual::Checking | Manual::Updating(_));
+        section(ui, "", "");
+        card(ui, |ui| {
+            if action_row(ui, "Check for updates", &hint, button) && !busy {
+                let c = ctx.clone();
+                crate::updater::check_now(self.update.clone(), move || c.request_repaint());
+            }
+        });
+    }
+
+    /// Once "Check for updates" has swapped in a newer exe: save, have the app
+    /// restart into it, and close this window (it's the old version). Runs every
+    /// frame so leaving the General page doesn't stall it.
+    fn finish_update(&mut self, ctx: &egui::Context) {
+        if !matches!(*self.update.lock().unwrap(), crate::updater::Manual::Updating(_)) {
+            return;
+        }
+        match self.update_sent {
+            None => {
+                config::save(&self.s);
+                self.sent = self.s.clone();
+                self.save_at = None;
+                if !platform::send_copydata(platform::COPY_UPDATED, &[]) {
+                    platform::spawn_self(&[]); // the lights weren't running: just start the new one
+                }
+                self.update_sent = Some(Instant::now());
+                ctx.request_repaint_after(Duration::from_millis(1200));
+            }
+            Some(t) if t.elapsed() >= Duration::from_millis(1200) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(_) => ctx.request_repaint_after(Duration::from_millis(100)),
+        }
+    }
+
     fn general_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         self.page_header(ui, "General", "How Holiday Lights behaves on your PC", None);
 
@@ -1395,6 +1448,7 @@ impl SettingsApp {
                 });
             });
         });
+        self.update_row(ui, ctx);
         ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(format!("Holiday Lights {}  ·  closing this window keeps everything running", env!("CARGO_PKG_VERSION"))).size(11.0).color(FAINT));
@@ -2035,6 +2089,7 @@ fn style_titlebar() -> bool {
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _t = crate::timing::span("settings.frame");
+        self.finish_update(ctx);
         if !self.titlebar_done {
             self.titlebar_done = style_titlebar();
         }

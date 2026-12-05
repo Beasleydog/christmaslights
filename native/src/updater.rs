@@ -60,9 +60,35 @@ pub fn cleanup_old() {
     }
 }
 
+/// What one look at the latest release came to.
+enum Found {
+    /// nothing newer than this build
+    Current,
+    /// the newer exe is in place (this one is now `*.old`); restart to run it
+    Swapped(String),
+    /// couldn't reach GitHub, or the download didn't check out
+    Failed,
+}
+
 /// Check once; on success the new exe is already in place and the controller
 /// window has been told to restart. Returns the new version string if applied.
 fn check_and_apply(controller: isize) -> Option<String> {
+    match fetch_latest() {
+        Found::Swapped(tag) => {
+            unsafe {
+                let _ = PostMessageW(HWND(controller as *mut _), WM_APP_UPDATE_READY, WPARAM(0), LPARAM(0));
+            }
+            Some(tag)
+        }
+        _ => None,
+    }
+}
+
+fn fetch_latest() -> Found {
+    fetch_latest_inner().unwrap_or(Found::Failed)
+}
+
+fn fetch_latest_inner() -> Option<Found> {
     let dir = work_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
@@ -76,11 +102,11 @@ fn check_and_apply(controller: isize) -> Option<String> {
     let _ = std::fs::remove_file(&json_path);
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     if v["draft"].as_bool() == Some(true) || v["prerelease"].as_bool() == Some(true) {
-        return None;
+        return Some(Found::Current);
     }
     let tag = v["tag_name"].as_str()?.to_string();
     if parse_version(&tag)? <= current() {
-        return None;
+        return Some(Found::Current);
     }
     let asset = v["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(ASSET))?;
     let url = asset["browser_download_url"].as_str()?;
@@ -118,10 +144,44 @@ fn check_and_apply(controller: isize) -> Option<String> {
         return None;
     }
     let _ = std::fs::remove_file(&new_exe);
-    unsafe {
-        let _ = PostMessageW(HWND(controller as *mut _), WM_APP_UPDATE_READY, WPARAM(0), LPARAM(0));
-    }
-    Some(tag)
+    Some(Found::Swapped(tag))
+}
+
+/// Where a "Check for updates" click has got to (shown in settings).
+#[derive(Clone, PartialEq, Default)]
+pub enum Manual {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    /// the new exe is in place; the app is restarting into it
+    Updating(String),
+    Failed,
+}
+
+/// Check right now, from the settings window, ignoring the "Update
+/// automatically" setting. Runs on its own thread; `state` follows along and
+/// `wake` is called each time it changes. Once a newer exe is swapped in, the
+/// caller tells the app to restart (see `platform::COPY_UPDATED`).
+pub fn check_now(state: std::sync::Arc<std::sync::Mutex<Manual>>, wake: impl Fn() + Send + 'static) {
+    *state.lock().unwrap() = Manual::Checking;
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let started = std::time::Instant::now();
+        let found = if dev_build() { Found::Current } else { fetch_latest() };
+        // long enough to see that it looked
+        if let Some(rest) = std::time::Duration::from_millis(700).checked_sub(started.elapsed()) {
+            std::thread::sleep(rest);
+        }
+        *state.lock().unwrap() = match found {
+            Found::Current => Manual::UpToDate,
+            Found::Swapped(tag) => Manual::Updating(tag.trim_start_matches(['v', 'V']).to_string()),
+            Found::Failed => Manual::Failed,
+        };
+        wake();
+    });
 }
 
 /// The version named by the latest release's `version.txt` asset. This goes

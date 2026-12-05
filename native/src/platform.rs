@@ -23,6 +23,8 @@ pub const COPY_CLEAR_YARD: usize = 3;
 pub const COPY_ADMIN: usize = 4;
 /// take one find (by its `advent` key) out of the yard
 pub const COPY_YARD_REMOVE: usize = 5;
+/// the settings window swapped in a newer exe: restart into it and reopen settings
+pub const COPY_UPDATED: usize = 6;
 
 pub fn controller_hwnd() -> Option<HWND> {
     unsafe { FindWindowW(MSG_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
@@ -72,6 +74,11 @@ pub fn focus_settings_window() -> bool {
             _ => false,
         }
     }
+}
+
+/// Whether the settings window is open (without touching it).
+pub fn settings_window_open() -> bool {
+    unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(SETTINGS_TITLE)).map_or(false, |h| !h.is_invalid()) }
 }
 
 static EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();

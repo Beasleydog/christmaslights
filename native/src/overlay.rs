@@ -342,6 +342,8 @@ pub struct App {
     tray_icon: HICON,
     tray_added: bool,
     restart: bool,
+    /// after the restart, open settings again (the update was started from there)
+    reopen_settings: bool,
     hole_drawn: bool,
     /// bulb colour + level as last drawn, per strip; frames that would look the same are skipped
     last_state: Vec<Vec<([f32; 3], f32)>>,
@@ -1200,6 +1202,11 @@ impl App {
             Ev::Copy(COPY_CLEAR_YARD, _) => self.snow.clear_yard(),
             Ev::Copy(COPY_YARD_REMOVE, bytes) => self.snow.yard_remove(&String::from_utf8_lossy(&bytes)),
             Ev::Copy(COPY_ADMIN, bytes) => self.snow.yard_admin(&String::from_utf8_lossy(&bytes)),
+            Ev::Copy(COPY_UPDATED, _) => {
+                self.restart = true;
+                self.reopen_settings = true;
+                return false;
+            }
             Ev::Copy(..) => {}
             Ev::Display => self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400)),
             Ev::ShowSettings => self.show_settings(),
@@ -1309,6 +1316,7 @@ pub fn run() {
             tray_icon,
             tray_added: false,
             restart: false,
+            reopen_settings: false,
             hole_drawn: false,
             last_state: Vec::new(),
             lists: Vec::new(),
@@ -1333,6 +1341,16 @@ pub fn run() {
                 "Holiday Lights updated",
                 &format!("You're on version {} now. Same cozy glow, a little better.", env!("CARGO_PKG_VERSION")),
             );
+            if std::env::args().any(|a| a == "--open-settings") {
+                // the old settings window is closing itself; let it go before opening the new one
+                for _ in 0..30 {
+                    if !platform::settings_window_open() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                app.show_settings();
+            }
         }
         if !existed && !std::env::args().any(|a| a == "--installed") {
             app.balloon(
@@ -1495,7 +1513,7 @@ pub fn run() {
         let _ = DestroyWindow(controller);
         if app.restart {
             let _ = CloseHandle(mutex);
-            platform::spawn_self(&["--updated"]);
+            platform::spawn_self(if app.reopen_settings { &["--updated", "--open-settings"] } else { &["--updated"] });
         }
     }
 }
