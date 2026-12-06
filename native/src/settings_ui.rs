@@ -9,6 +9,7 @@ use crate::anim::{self, hash, Quirks};
 use crate::config::{self, BulbStyle, PaletteId, Pattern, Placement, Settings, Snow, SnowTint, WireColor, SNOW_PRESETS};
 use crate::flakes::{self, Seg};
 use crate::platform;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
     Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -191,6 +192,12 @@ struct SettingsApp {
     snow_advanced: bool,
     titlebar_done: bool,
     yard: Option<YardView>,
+    yard_trash_rect: Option<Rect>,
+    sent_yard_trash: Option<(isize, Option<platform::YardTrash>)>,
+    controller: Option<windows::Win32::Foundation::HWND>,
+    settings_hwnd: Option<isize>,
+    trash_feedback: usize,
+    trash_poof: Option<Instant>,
     /// when the overlay's "yard is full" note was last looked for
     flag_check: Instant,
     /// the "yard is full" explanation is up
@@ -209,9 +216,10 @@ struct SettingsApp {
 struct YardView {
     painter: Option<crate::album::Painter>,
     pics: std::collections::HashMap<String, egui::TextureHandle>,
-    found: Vec<String>,
-    /// what's in the yard: each find and how many
-    contents: Vec<(&'static crate::advent::Item, usize)>,
+    inventory: crate::yard::Inventory,
+    gift_previews: std::collections::HashMap<&'static str, GiftPreview>,
+    gift_start: Instant,
+    gift_seed: u32,
     /// the admin panel (dev builds): which find is picked, and the day being pretended
     admin_pick: usize,
     admin_day: u8,
@@ -222,13 +230,107 @@ struct YardView {
     zoom: Option<Zoom>,
 }
 
+#[derive(Default)]
+struct GiftPreview {
+    start: Option<Instant>,
+    delay_ms: u64,
+    first_color: Option<u32>,
+    cycle_color: Option<(u64, Option<u32>)>,
+    bounds: std::collections::HashMap<Option<u32>, [f32; 4]>,
+    last_frame: Option<(u32, Option<u64>, Option<u32>)>,
+    tex: Option<egui::TextureHandle>,
+}
+
+/// Leave time for the full click reaction before changing colors.
+const GIFT_CYCLE_MS: u64 = 4_067;
+const TRASH_POOF_DURATION: Duration = Duration::from_millis(480);
+
+fn color_seed(item: &crate::advent::Item, color: u32) -> Option<u32> {
+    match item.find {
+        crate::advent::Find::Thing(d) if d.colors() > 1 => Some(17 - 17 % d.colors() + color),
+        _ => None,
+    }
+}
+
+fn picture_image(mut picture: crate::album::Pic, grayscale: bool) -> egui::ColorImage {
+    if grayscale {
+        for pixel in picture.rgba.chunks_exact_mut(4) {
+            let luma = (u16::from(pixel[0]) * 54 + u16::from(pixel[1]) * 183 + u16::from(pixel[2]) * 19) / 256;
+            pixel[..3].fill(luma as u8);
+        }
+    }
+    egui::ColorImage::from_rgba_premultiplied([picture.size as usize, picture.size as usize], &picture.rgba)
+}
+
+impl GiftPreview {
+    fn color(&mut self, cycle: u64, colors: &[u32]) -> Option<u32> {
+        if let Some((current, color)) = self.cycle_color {
+            if current == cycle && color.is_none_or(|color| colors.contains(&color)) {
+                return color;
+            }
+        }
+        let first = self.first_color.and_then(|color| colors.iter().position(|&c| c == color)).unwrap_or(0);
+        let color = colors.get((first + cycle as usize) % colors.len().max(1)).copied();
+        self.cycle_color = Some((cycle, color));
+        color
+    }
+
+    fn frame(
+        &mut self, ctx: &egui::Context, painter: &mut crate::album::Painter,
+        item: &crate::advent::Item, px: u32, colors: &[u32], frame_ms: u64,
+    ) -> (Option<&egui::TextureHandle>, Option<u32>) {
+        let age = self.start.get_or_insert_with(Instant::now).elapsed().as_millis() as u64;
+        let playback = age.checked_sub(self.delay_ms);
+        let elapsed = playback.unwrap_or(0);
+        let cycle = elapsed / GIFT_CYCLE_MS;
+        let color = self.color(cycle, colors);
+        let seed = color.and_then(|color| color_seed(item, color));
+        let cycle_ms = elapsed % GIFT_CYCLE_MS;
+        let frame_ms_elapsed = cycle_ms - cycle_ms % frame_ms;
+        let frame_key = (px, playback.map(|_| cycle * GIFT_CYCLE_MS + frame_ms_elapsed), seed);
+        if self.last_frame != Some(frame_key) {
+            let look = crate::album::Look { seed, reaction: None };
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.bounds.entry(seed) {
+                if let Some(bounds) = painter.look_bounds(item.find, look) {
+                    entry.insert(bounds);
+                }
+            }
+            if let Some(&bounds) = self.bounds.get(&seed) {
+                let t = (cycle * GIFT_CYCLE_MS + frame_ms_elapsed) as f32 / 1000.0;
+                let look = crate::album::Look { reaction: playback.map(|_| frame_ms_elapsed as f32 / 1000.0), ..look };
+                if let Some(picture) = painter.look_in(px, item.find, t, bounds, 0.8, look) {
+                    let unknown = seed.is_none() && color_seed(item, 0).is_some();
+                    let image = picture_image(picture, unknown);
+                    match &mut self.tex {
+                        Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                        None => self.tex = Some(ctx.load_texture(item.key, image, egui::TextureOptions::LINEAR)),
+                    }
+                    self.last_frame = Some(frame_key);
+                }
+            }
+        }
+        (self.tex.as_ref(), color)
+    }
+}
+
+fn gift_delay(seed: u32, key: &str) -> u64 {
+    (hash(seed, egui::Id::new(key).value() as u32) * GIFT_CYCLE_MS as f32) as u64
+}
+
+#[test]
+fn gift_preview_keeps_its_color_when_a_new_color_is_found_mid_cycle() {
+    let mut zoom = GiftPreview { first_color: Some(2), ..Default::default() };
+    assert_eq!(zoom.color(0, &[2, 3]), Some(2));
+    assert_eq!(zoom.color(1, &[2, 3]), Some(3));
+    assert_eq!(zoom.color(1, &[0, 2, 3, 4]), Some(3));
+    assert_eq!(zoom.color(2, &[0, 2, 3, 4]), Some(4));
+    assert_ne!(gift_delay(45, "candycane"), gift_delay(45, "ornament"));
+}
+
 struct Zoom {
     item: &'static crate::advent::Item,
     day: usize,
-    start: Instant,
-    /// where its ink lands, measured once so it doesn't jitter as it moves
-    bounds: Option<[f32; 4]>,
-    tex: Option<egui::TextureHandle>,
+    preview: GiftPreview,
 }
 
 /// A little padlock over a tile whose day hasn't come yet.
@@ -251,6 +353,24 @@ fn padlock(p: &egui::Painter, c: Pos2) {
 
 fn yard_stamp() -> Option<std::time::SystemTime> {
     std::fs::metadata(config::config_dir().join("yard.json")).and_then(|m| m.modified()).ok()
+}
+
+fn trash_client_rect(rect: Rect, pixels_per_point: f32) -> Option<[i32; 4]> {
+    let [l, t, r, b] = [
+        (rect.left() * pixels_per_point).ceil() as i32,
+        (rect.top() * pixels_per_point).ceil() as i32,
+        (rect.right() * pixels_per_point).floor() as i32,
+        (rect.bottom() * pixels_per_point).floor() as i32,
+    ];
+    (l < r && t < b).then_some([l, t, r, b])
+}
+
+#[test]
+fn trash_bounds_use_only_visible_pixels_at_current_scale() {
+    let target = Rect::from_min_max(pos2(40.0, 10.0), pos2(200.0, 75.0));
+    let viewport = Rect::from_min_max(pos2(0.0, 34.5), pos2(300.0, 120.0));
+    assert_eq!(trash_client_rect(target.intersect(viewport), 1.5), Some([60, 52, 300, 112]));
+    assert_eq!(trash_client_rect(target.translate(vec2(0.0, -80.0)).intersect(viewport), 1.5), None);
 }
 
 fn load_font(path: &str) -> Option<Vec<u8>> {
@@ -321,11 +441,16 @@ impl SettingsApp {
         });
 
         let (s, _) = config::load();
+        let controller = platform::controller_hwnd();
+        let settings_hwnd = cc.window_handle().ok().and_then(|handle| match handle.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+            _ => None,
+        });
         SettingsApp {
             sent: s.clone(),
             s,
             save_at: None,
-            running: platform::controller_hwnd().is_some(),
+            running: controller.is_some(),
             last_probe: Instant::now(),
             last_spawn: None,
             start: Instant::now(),
@@ -336,6 +461,12 @@ impl SettingsApp {
             sparkles_advanced: false,
             snow_advanced: false,
             yard: None,
+            yard_trash_rect: None,
+            sent_yard_trash: None,
+            controller,
+            settings_hwnd,
+            trash_feedback: controller.map_or(0, platform::yard_trash_feedback),
+            trash_poof: None,
             titlebar_done: false,
             flag_check: Instant::now() - Duration::from_secs(1),
             limit_help: false,
@@ -367,6 +498,46 @@ impl SettingsApp {
                 self.last_spawn = Some(Instant::now());
             }
         }
+    }
+
+    fn select_page(&mut self, page: Page) {
+        if page == Page::Yard && self.page != page {
+            if let Some(view) = &mut self.yard {
+                view.gift_start = Instant::now();
+                view.gift_seed = self.start.elapsed().as_micros() as u32;
+                for (&key, preview) in &mut view.gift_previews {
+                    preview.start = Some(view.gift_start);
+                    preview.delay_ms = gift_delay(view.gift_seed, key);
+                    preview.cycle_color = None;
+                    preview.last_frame = None;
+                }
+            }
+        }
+        self.page = page;
+    }
+
+    fn publish_yard_trash(&mut self, pixels_per_point: f32) {
+        let Some(controller) = self.controller else {
+            self.sent_yard_trash = None;
+            return;
+        };
+        let trash = self.yard_trash_rect.and_then(|rect| self.trash_target(rect, pixels_per_point));
+        let sent = (controller.0 as isize, trash);
+        if self.sent_yard_trash != Some(sent) {
+            if let Ok(bytes) = serde_json::to_vec(&trash) {
+                if platform::send_copydata_to(controller, platform::COPY_YARD_TRASH, &bytes, 25) {
+                    self.sent_yard_trash = Some(sent);
+                }
+            }
+        }
+    }
+
+    fn trash_target(&self, rect: Rect, ppp: f32) -> Option<platform::YardTrash> {
+        Some(platform::YardTrash {
+            window: self.settings_hwnd?,
+            process: std::process::id(),
+            rect: trash_client_rect(rect, ppp)?,
+        })
     }
 
     fn current_preset(&self) -> Option<&'static Preset> {
@@ -417,7 +588,7 @@ impl SettingsApp {
             (Page::General, "General", None, Icon::Gear),
         ] {
             if nav_item(ui, label, sub, icon, self.page == page) {
-                self.page = page;
+                self.select_page(page);
             }
             ui.add_space(2.0);
         }
@@ -951,8 +1122,10 @@ impl SettingsApp {
         let view = self.yard.get_or_insert_with(|| YardView {
             painter: None,
             pics: Default::default(),
-            found: crate::yard::found(),
-            contents: crate::yard::contents(),
+            inventory: crate::yard::inventory().unwrap_or_default(),
+            gift_previews: Default::default(),
+            gift_start: Instant::now(),
+            gift_seed: self.start.elapsed().as_micros() as u32,
             admin_pick: 0,
             admin_day: crate::advent::pretend_day(),
             zoom: None,
@@ -964,15 +1137,17 @@ impl SettingsApp {
             view.read_at = Instant::now();
             let st = yard_stamp();
             if st != view.stamp {
-                view.stamp = st;
-                view.found = crate::yard::found();
-                view.contents = crate::yard::contents();
+                if let Some(inventory) = crate::yard::inventory() {
+                    view.stamp = st;
+                    view.inventory = inventory;
+                }
             }
         }
         if view.painter.is_none() {
             view.painter = crate::album::Painter::new(&self.s.palette.colors(&self.s.custom_colors));
         }
         let ppp = ctx.pixels_per_point();
+        let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
 
         section(ui, "How it works", "");
         card(ui, |ui| {
@@ -986,7 +1161,7 @@ impl SettingsApp {
         let days = crate::advent::days(crate::advent::season_year());
         let cal: Vec<&'static crate::advent::Item> = days.concat();
         let open = crate::advent::open_days().clamp(1, days.len());
-        let have = |key: &str| view.found.iter().any(|f| f == key);
+        let have = |key: &str| view.inventory.found.iter().any(|f| f == key);
         let n_found = cal.iter().filter(|it| have(it.key)).count();
         let today = &days[open - 1];
         let today_found = today.iter().filter(|it| have(it.key)).count();
@@ -1043,23 +1218,37 @@ impl SettingsApp {
                         continue;
                     }
                     let state = if have(item.key) { 0 } else { 1 };
+                    if !ui.is_rect_visible(r) {
+                        continue;
+                    }
                     let key = format!("find-{}-{}", item.key, state);
-                    let tex = match view.pics.get(&key) {
+                    let px = ((tile - 8.0) * ppp).round() as u32;
+                    let mut color = None;
+                    let tex = if state == 0 && (view.zoom.is_some() || minimized) {
+                        view.gift_previews.get(item.key).and_then(|preview| preview.tex.clone())
+                    } else if state == 0 {
+                        view.painter.as_mut().and_then(|painter| {
+                            let colors = view.inventory.colors.get(item.key).map_or(&[][..], Vec::as_slice);
+                            let preview = view.gift_previews.entry(item.key).or_insert_with(|| GiftPreview {
+                                start: Some(view.gift_start),
+                                delay_ms: gift_delay(view.gift_seed, item.key),
+                                ..Default::default()
+                            });
+                            let (tex, shown_color) = preview.frame(ctx, painter, item, px, colors, 83);
+                            color = shown_color;
+                            tex.cloned()
+                        })
+                    } else { match view.pics.get(&key) {
                         Some(t) => Some(t.clone()),
                         None => (|| {
                             let _t = crate::timing::span("settings.yard_tile");
-                            let px = ((tile - 8.0) * ppp).round() as u32;
                             let painter = view.painter.as_mut()?;
-                            let p = match state {
-                                0 => painter.find(px, item.find, 0.0)?,
-                                _ => crate::album::hidden(painter, px, item.find, crate::album::UNFOUND)?,
-                            };
-                            let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
-                            let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
+                            let p = crate::album::hidden(painter, px, item.find, crate::album::UNFOUND)?;
+                            let t = ctx.load_texture(key.clone(), picture_image(p, false), egui::TextureOptions::LINEAR);
                             view.pics.insert(key, t.clone());
                             Some(t)
                         })(),
-                    };
+                    }};
                     let resp = ui.interact(r, ui.id().with(("gift", item.key)), if state == 0 { Sense::click() } else { Sense::hover() });
                     let lit = state == 0 && resp.hovered();
                     pt.rect_filled(r, CornerRadius::same(10), if state == 0 { if lit { ACCENT_SOFT } else { HOVER } } else { SURFACE2 });
@@ -1068,7 +1257,8 @@ impl SettingsApp {
                     }
                     if state == 0 {
                         if resp.clicked() {
-                            view.zoom = Some(Zoom { item, day, start: Instant::now(), bounds: None, tex: None });
+                            let preview = GiftPreview { first_color: color, ..Default::default() };
+                            view.zoom = Some(Zoom { item, day, preview });
                         }
                         if lit {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1085,8 +1275,8 @@ impl SettingsApp {
           ui.add_space(gap - ui.spacing().item_spacing.y);
         }
 
-        // ---- what's out there now, each kind with a button to take one away
-        let total: usize = view.contents.iter().map(|r| r.1).sum();
+        // ---- manage what's in the desktop yard
+        let total = view.inventory.total;
         let limit = &mut self.s.yard.limit;
         let things = if total == 1 { "1 thing".to_string() } else { format!("{total} things") };
         if self.scroll_to_room {
@@ -1117,48 +1307,58 @@ impl SettingsApp {
                 note(ui, "Full. Remove something to open your next present.");
             }
             divider(ui);
-            if view.contents.is_empty() {
-                para(ui, "Nothing yet. What you find in presents ends up here.");
-                return;
-            }
-            para(ui, "The more there is, the more work for your computer. If things feel slow, take some away.");
-            ui.add_space(4.0);
-            let mut take = None;
-            for (i, (item, n)) in view.contents.iter().enumerate() {
-                let key = format!("yard-{}", item.key);
-                let tex = match view.pics.get(&key) {
-                    Some(t) => Some(t.clone()),
-                    None => (|| {
-                        let px = (36.0 * ppp).round() as u32;
-                        let p = view.painter.as_mut()?.find(px, item.find, 0.0)?;
-                        let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
-                        let t = ctx.load_texture(key.clone(), img, egui::TextureOptions::LINEAR);
-                        view.pics.insert(key, t.clone());
-                        Some(t)
-                    })(),
-                };
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                    if let Some(t) = &tex {
-                        ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    }
-                    ui.label(RichText::new(item.name).size(13.5));
-                    if *n > 1 {
-                        ui.label(RichText::new(format!("× {n}")).size(13.0).color(MUTED));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let b = ui.add(egui::Button::new(RichText::new("−").size(16.0)).min_size(vec2(30.0, 26.0)).corner_radius(CornerRadius::same(8)));
-                        if b.on_hover_text("Take one away").clicked() {
-                            take = Some(i);
-                        }
-                    });
+            let active = self.running && self.s.yard.enabled && self.settings_hwnd.is_some();
+            let resting_subtitle = if active {
+                "Drop a yard item here to remove it"
+            } else if !self.s.yard.enabled {
+                "Turn on the Yard to use Trash"
+            } else {
+                "Trash is unavailable while the Yard is disconnected"
+            };
+            let width = ui.available_width();
+            let wrap_width = (width - 56.0).max(1.0);
+            let font = FontId::proportional(12.0);
+            let words = ui.painter().layout(resting_subtitle.to_string(), font.clone(), Color32::PLACEHOLDER, wrap_width);
+            let height = (41.0 + words.size().y).max(65.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            let clipped = rect.intersect(ui.clip_rect());
+            let armed = active && self.trash_feedback & 1 != 0 && !self.limit_help && view.zoom.is_none()
+                && self.settings_hwnd.zip(trash_client_rect(clipped, ppp)).is_some_and(|(window, rect)| {
+                    platform::YardTrash { window, process: std::process::id(), rect }.contains_cursor()
                 });
-            }
-            if let Some(i) = take {
-                platform::send_copydata(platform::COPY_YARD_REMOVE, view.contents[i].0.key.as_bytes());
-                view.contents[i].1 -= 1;
-                if view.contents[i].1 == 0 {
-                    view.contents.remove(i);
+            let subtitle = if armed { "Release to remove" } else { resting_subtitle };
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, active, format!("Trash. {subtitle}")));
+            if ui.is_rect_visible(rect) {
+                let paint = ui.painter().with_clip_rect(clipped);
+                let ink = if armed { Color32::WHITE } else if active { Color32::from_rgb(125, 31, 41) } else { MUTED };
+                let fill = if armed { BERRY } else if active { Color32::from_rgb(251, 226, 228) } else { SURFACE2 };
+                let border = if armed { BERRY } else if active { Color32::from_rgb(225, 161, 167) } else { BORDER };
+                let corner = CornerRadius::same(10);
+                paint.rect_filled(rect, corner, fill);
+                paint.rect_stroke(rect, corner, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+                let icon = rect.left_center() + vec2(25.0, 0.0);
+                let line = Stroke::new(1.5_f32, ink);
+                paint.line_segment([icon + vec2(-8.0, -5.0), icon + vec2(8.0, -5.0)], line);
+                paint.line_segment([icon + vec2(-3.0, -8.0), icon + vec2(3.0, -8.0)], line);
+                let bin = Rect::from_min_max(icon + vec2(-6.0, -2.0), icon + vec2(6.0, 8.0));
+                paint.rect_stroke(bin, CornerRadius::same(2), line, StrokeKind::Inside);
+                let left = rect.left() + 44.0;
+                paint.text(pos2(left, rect.top() + 11.0), Align2::LEFT_TOP, "Trash", semibold(14.0), ink);
+                let words = if armed { paint.layout(subtitle.to_string(), font, ink, wrap_width) } else { words };
+                paint.galley(pos2(left, rect.top() + 30.0), words, ink);
+                if let Some(poof) = self.trash_poof {
+                    let t = poof.elapsed().as_secs_f32() / TRASH_POOF_DURATION.as_secs_f32();
+                    for i in 0..9 {
+                        let angle = i as f32 * std::f32::consts::TAU / 9.0;
+                        let offset = vec2(angle.cos(), angle.sin()) * (7.0 + 21.0 * t);
+                        let fade = (1.0 - t).clamp(0.0, 1.0);
+                        let outline = Color32::from_rgb(151, 48, 63).gamma_multiply(fade);
+                        let fill = Color32::WHITE.gamma_multiply(fade);
+                        paint.circle(icon + offset, 2.5 + t * 1.6, fill, Stroke::new(1.1_f32, outline));
+                    }
+                }
+                if active {
+                    self.yard_trash_rect = Some(clipped);
                 }
             }
         });
@@ -1247,20 +1447,13 @@ impl SettingsApp {
             let screen = ctx.screen_rect();
             let side = (screen.width().min(screen.height() - 90.0) * 0.7).clamp(120.0, 520.0);
             let px = (side * ppp).round() as u32;
-            if z.bounds.is_none() {
-                z.bounds = painter.find_bounds(z.item.find);
-            }
-            if let Some(b) = z.bounds {
-                let t = z.start.elapsed().as_secs_f32();
+            let colors = view.inventory.colors.get(z.item.key).map_or(&[][..], Vec::as_slice);
+            let tex = if minimized {
+                z.preview.tex.as_ref()
+            } else {
                 let _t = crate::timing::span("settings.zoom_frame");
-                if let Some(p) = painter.find_in(px, z.item.find, t, b, 0.8) {
-                    let img = egui::ColorImage::from_rgba_premultiplied([p.size as usize, p.size as usize], &p.rgba);
-                    match &mut z.tex {
-                        Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-                        None => z.tex = Some(ctx.load_texture("yard-zoom", img, egui::TextureOptions::LINEAR)),
-                    }
-                }
-            }
+                z.preview.frame(ctx, painter, z.item, px, colors, 33).0
+            };
             egui::Area::new(egui::Id::new("yard-zoom")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 let pt = ui.painter();
@@ -1268,7 +1461,7 @@ impl SettingsApp {
                 let card = Rect::from_center_size(rect.center(), vec2(side + 48.0, side + 92.0));
                 pt.rect_filled(card, CornerRadius::same(18), SURFACE);
                 let pic = Rect::from_min_size(card.min + vec2(24.0, 24.0), vec2(side, side));
-                if let Some(tex) = &z.tex {
+                if let Some(tex) = tex {
                     pt.image(tex.id(), pic, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
                 pt.text(pos2(card.center().x, pic.bottom() + 14.0), Align2::CENTER_TOP, z.item.name, FontId::proportional(20.0), TEXT);
@@ -1280,7 +1473,6 @@ impl SettingsApp {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
-            ctx.request_repaint_after(Duration::from_millis(33));
         }
         if close {
             view.zoom = None;
@@ -2088,22 +2280,35 @@ fn style_titlebar() -> bool {
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.yard_trash_rect = None;
         let _t = crate::timing::span("settings.frame");
         self.finish_update(ctx);
         if !self.titlebar_done {
             self.titlebar_done = style_titlebar();
         }
         if self.last_probe.elapsed() > Duration::from_millis(1000) {
-            self.running = platform::controller_hwnd().is_some();
+            let controller = platform::controller_hwnd();
+            if controller != self.controller {
+                self.controller = controller;
+                self.trash_feedback = controller.map_or(0, platform::yard_trash_feedback);
+            }
+            self.running = controller.is_some();
             self.last_probe = Instant::now();
         }
+        let feedback = self.controller.map_or(0, platform::yard_trash_feedback);
+        if feedback >> 1 != self.trash_feedback >> 1 && feedback >> 1 != 0 {
+            self.trash_poof = Some(Instant::now());
+        } else if self.trash_poof.is_some_and(|start| start.elapsed() >= TRASH_POOF_DURATION) {
+            self.trash_poof = None;
+        }
+        self.trash_feedback = feedback;
         // a present was clicked in a full yard: go to the limit and say why
         if self.flag_check.elapsed() > Duration::from_millis(250) {
             self.flag_check = Instant::now();
             let flag = config::yard_full_flag();
             if flag.exists() {
                 let _ = std::fs::remove_file(&flag);
-                self.page = Page::Yard;
+                self.select_page(Page::Yard);
                 self.limit_help = true;
                 self.scroll_to_room = true;
                 self.room_flash = Some(Instant::now());
@@ -2150,9 +2355,14 @@ impl eframe::App for SettingsApp {
 
         if self.limit_help {
             self.yard_full_popup(ctx);
+            self.yard_trash_rect = None;
+        }
+        if self.yard.as_ref().is_some_and(|view| view.zoom.is_some()) {
+            self.yard_trash_rect = None;
         }
 
         self.push_changes();
+        self.publish_yard_trash(ctx.pixels_per_point());
         if let Some(at) = self.save_at {
             if Instant::now() >= at {
                 config::save(&self.s);
@@ -2164,6 +2374,11 @@ impl eframe::App for SettingsApp {
     }
 
     fn on_exit(&mut self) {
+        if let Some(controller) = self.controller {
+            if self.sent_yard_trash.is_some_and(|(_, target)| target.is_some()) {
+                platform::send_copydata_to(controller, platform::COPY_YARD_TRASH, b"null", 25);
+            }
+        }
         config::save(&self.s);
     }
 }

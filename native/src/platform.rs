@@ -1,14 +1,16 @@
 //! Small Win32 helpers shared by the overlay and settings processes.
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SMTO_ABORTIFHUNG,
-    SW_RESTORE, WM_APP, WM_COPYDATA,
+    FindWindowW, GetAncestor, GetCursorPos, GetPropW, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    RemovePropW, SendMessageTimeoutW, SetForegroundWindow, SetPropW, ShowWindow, WindowFromPoint,
+    GA_ROOT, SMTO_ABORTIFHUNG, SW_RESTORE, WM_APP, WM_COPYDATA,
 };
 
 pub const MSG_CLASS: PCWSTR = w!("HolidayLights.Controller");
@@ -21,10 +23,65 @@ pub const COPY_QUIT: usize = 2;
 pub const COPY_CLEAR_YARD: usize = 3;
 /// A dev build's admin command for the yard, as text (see `yard::Shared::admin`).
 pub const COPY_ADMIN: usize = 4;
-/// take one find (by its `advent` key) out of the yard
-pub const COPY_YARD_REMOVE: usize = 5;
 /// the settings window swapped in a newer exe: restart into it and reopen settings
 pub const COPY_UPDATED: usize = 6;
+/// Update the visible drop target from Settings, in physical client pixels.
+pub const COPY_YARD_TRASH: usize = 9;
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct YardTrash {
+    pub window: isize,
+    pub process: u32,
+    pub rect: [i32; 4],
+}
+
+impl YardTrash {
+    pub fn accepts(self, point: POINT) -> bool {
+        let hwnd = HWND(self.window as *mut _);
+        self.contains_screen_point(point)
+            && unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd }
+    }
+
+    /// Guard against a stale feedback bit if the pointer or the clipped rect has moved.
+    pub fn contains_cursor(self) -> bool {
+        let mut point = POINT::default();
+        (unsafe { GetCursorPos(&mut point).is_ok() }) && self.contains_screen_point(point)
+    }
+
+    pub fn contains_screen_point(self, mut point: POINT) -> bool {
+        let hwnd = HWND(self.window as *mut _);
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut process = 0;
+        unsafe {
+            if GetWindowThreadProcessId(hwnd, Some(&mut process)) == 0 || process != self.process
+                || !ScreenToClient(hwnd, &mut point).as_bool()
+            {
+                return false;
+            }
+        }
+        let [l, t, r, b] = self.rect;
+        point.x >= l && point.x < r && point.y >= t && point.y < b
+    }
+}
+
+const YARD_TRASH_FEEDBACK: PCWSTR = w!("HolidayLights.YardTrashFeedback");
+
+/// Low bit: the current drag is over an eligible Trash target. Other bits: poof sequence.
+pub fn yard_trash_feedback(controller: HWND) -> usize {
+    unsafe { GetPropW(controller, YARD_TRASH_FEEDBACK).0 as usize }
+}
+
+pub fn set_yard_trash_feedback(controller: HWND, feedback: usize) {
+    unsafe {
+        if feedback == 0 {
+            let _ = RemovePropW(controller, YARD_TRASH_FEEDBACK);
+        } else {
+            let _ = SetPropW(controller, YARD_TRASH_FEEDBACK, HANDLE(feedback as *mut _));
+        }
+    }
+}
 
 pub fn controller_hwnd() -> Option<HWND> {
     unsafe { FindWindowW(MSG_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
@@ -32,6 +89,10 @@ pub fn controller_hwnd() -> Option<HWND> {
 
 pub fn send_copydata(kind: usize, bytes: &[u8]) -> bool {
     let Some(h) = controller_hwnd() else { return false };
+    send_copydata_to(h, kind, bytes, 500)
+}
+
+pub fn send_copydata_to(h: HWND, kind: usize, bytes: &[u8], timeout_ms: u32) -> bool {
     let cds = COPYDATASTRUCT {
         dwData: kind,
         cbData: bytes.len() as u32,
@@ -45,7 +106,7 @@ pub fn send_copydata(kind: usize, bytes: &[u8]) -> bool {
             WPARAM(0),
             LPARAM(&cds as *const _ as isize),
             SMTO_ABORTIFHUNG,
-            500,
+            timeout_ms,
             Some(&mut res),
         )
         .0 != 0
@@ -59,26 +120,27 @@ pub fn ask_controller_to_show_settings() -> bool {
     }
 }
 
+pub fn settings_hwnd() -> Option<HWND> {
+    unsafe {
+        FindWindowW(PCWSTR::null(), &HSTRING::from(SETTINGS_TITLE)).ok().filter(|h| !h.is_invalid())
+    }
+}
+
 /// Bring an already-open settings window to the front. Returns true if found.
 pub fn focus_settings_window() -> bool {
+    let Some(hwnd) = settings_hwnd() else { return false };
     unsafe {
-        let title = HSTRING::from(SETTINGS_TITLE);
-        match FindWindowW(PCWSTR::null(), &title) {
-            Ok(h) if !h.is_invalid() => {
-                if IsIconic(h).as_bool() {
-                    let _ = ShowWindow(h, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(h);
-                true
-            }
-            _ => false,
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        let _ = SetForegroundWindow(hwnd);
+        true
     }
 }
 
 /// Whether the settings window is open (without touching it).
 pub fn settings_window_open() -> bool {
-    unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(SETTINGS_TITLE)).map_or(false, |h| !h.is_invalid()) }
+    settings_hwnd().is_some()
 }
 
 static EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();

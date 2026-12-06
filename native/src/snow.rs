@@ -549,6 +549,7 @@ pub struct SnowLayer {
     pub yard: yard::Shared,
     /// the yard is switched on (its contents are kept in yard.json while it's off)
     yard_on: bool,
+    yard_pointer: Option<POINT>,
     puffs: Vec<yard::Puff>,
 }
 
@@ -573,6 +574,7 @@ impl SnowLayer {
             lists: HashMap::new(),
             yard: yard::Shared::new(),
             yard_on: false,
+            yard_pointer: None,
             puffs: Vec::new(),
         }
     }
@@ -709,9 +711,55 @@ impl SnowLayer {
         yard::clear_all(&mut self.yard, &mut yards, &hwnds);
     }
 
-    /// Take one of these (an `advent` key) out of the yard, from the settings window.
-    pub fn yard_remove(&mut self, key: &str) {
-        self.yard.remove(key);
+    /// Returns true when Settings needs to render the feedback because no snow window covers the drop.
+    pub fn drop_on_trash(&mut self, hwnd: HWND, point: POINT, trash: crate::platform::YardTrash) -> bool {
+        let Some(source) = self.wins.iter().position(|w| w.hwnd == hwnd) else { return false };
+        let screen = self.wins.iter().position(|w| {
+            let r = w.rect;
+            point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
+        });
+        // Hit-test the surface beneath the capturing overlay after making it transparent.
+        if let Some(index) = screen.filter(|&index| index != source) {
+            let w = &mut self.wins[index];
+            yard::release(&mut w.yard, w.hwnd.0 as isize);
+        }
+        let w = &mut self.wins[source];
+        let local = ((point.x - w.rect.left) as f32, (point.y - w.rect.top) as f32);
+        let scale = w.scale();
+        yard::release(&mut w.yard, hwnd.0 as isize);
+        if !trash.accepts(point) || !yard::trash_dragged(&mut self.yard, &mut w.yard, local, scale) {
+            return false;
+        }
+        if let Some(index) = screen {
+            let w = &mut self.wins[index];
+            let local = ((point.x - w.rect.left) as f32, (point.y - w.rect.top) as f32);
+            let scale = w.scale();
+            yard::poof(&mut self.yard, &mut w.yard, local, scale);
+        }
+        self.save_yard();
+        screen.is_none()
+    }
+
+    pub fn trash_is_armed(&self, trash: crate::platform::YardTrash, point: POINT) -> bool {
+        if !self.wins.iter().any(|w| w.yard.has_moved_drag()) || !trash.contains_screen_point(point) {
+            return false;
+        }
+        let screen = self.wins.iter().find(|w| {
+            let r = w.rect;
+            point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
+        });
+        match screen {
+            Some(w) => yard::hit_behind(&w.yard, w.hwnd.0 as isize, || trash.accepts(point)),
+            None => trash.accepts(point),
+        }
+    }
+
+    pub fn begin_yard_drag(&mut self, hwnd: HWND, point: POINT) {
+        if let Some(w) = self.wins.iter_mut().find(|w| w.hwnd == hwnd) {
+            let scale = w.scale();
+            let local = ((point.x - w.rect.left) as f32, (point.y - w.rect.top) as f32);
+            yard::begin_drag(&mut w.yard, local, scale);
+        }
     }
 
     /// A command from a dev build's admin panel.
@@ -980,6 +1028,7 @@ impl SnowLayer {
 
     fn step_yard(&mut self, s: &Snow, dt: f32, cursor: Option<POINT>) {
         let _t = crate::timing::span("snow.step.yard");
+        self.yard_pointer = cursor;
         let widths: Vec<f32> = self.wins.iter().map(|w| w.w()).collect();
         let busy = self.wins.iter().any(|w| w.yard.has_sleigh());
         let sleigh = self.yard.tick(dt, &widths, busy);
@@ -1010,8 +1059,6 @@ impl SnowLayer {
                 win.flakes.push(puff_flake(p.x, p.y, p.r, p.vx, p.vy));
             }
         }
-        // a click nobody was hovering over is stale
-        yard::CLICKED.store(false, Ordering::Relaxed);
         let dims = self.yard_dims();
         let yards: Vec<&yard::Win> = self.wins.iter().map(|w| &w.yard).collect();
         yard::save_if_due(&mut self.yard, &yards, &dims, dt);
@@ -1115,6 +1162,14 @@ impl SnowLayer {
         let tint = s.tint.rgb(s.custom_tint);
         let t = self.t;
         let dc = &gpu.dc;
+        let carried = self.yard_pointer.and_then(|point| {
+            let source = self.wins.iter().position(|w| w.yard.has_moved_drag())?;
+            let destination = self.wins.iter().position(|w| {
+                let r = w.rect;
+                point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
+            })?;
+            (source != destination).then_some((source, destination, point))
+        });
         let mut lists = std::mem::take(&mut self.lists);
         for wi in 0..self.wins.len() {
             if s.pile {
@@ -1147,7 +1202,7 @@ impl SnowLayer {
                 // the yard stands in the drift: drawn first so the snow covers its feet
                 {
                     let _t = crate::timing::span("snow.render.yard_back");
-                    yard::draw_back(&mut self.yard, &win.yard, gpu, &yctx);
+                    yard::draw_back(&mut self.yard, &win.yard, gpu, &yctx, carried.is_some_and(|(source, _, _)| source == wi));
                 }
                 let flakes_t = crate::timing::span("snow.render.flakes");
                 dc.SetTransform(&gfx::identity());
@@ -1248,6 +1303,12 @@ impl SnowLayer {
                 {
                     let _t = crate::timing::span("snow.render.yard_front");
                     yard::draw_front(&mut self.yard, &win.yard, gpu, &yctx);
+                    if let Some((source, destination, point)) = carried.filter(|&(_, target, _)| target == wi) {
+                        let origin = self.wins[destination].rect;
+                        let pointer = ((point.x - origin.left) as f32, (point.y - origin.top) as f32);
+                        let from = &self.wins[source];
+                        yard::draw_carried(&mut self.yard, &from.yard, gpu, from.scale(), pointer);
+                    }
                 }
                 // the GPU's share mostly lands here, when the frame is flushed
                 let _t = crate::timing::span("snow.render.end_present");

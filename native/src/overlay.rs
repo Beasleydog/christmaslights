@@ -36,6 +36,8 @@ enum Ev {
     ShowSettings,
     TaskbarCreated,
     UpdateReady,
+    YardPress(HWND, POINT),
+    YardDrop(HWND, POINT),
 }
 
 thread_local! {
@@ -104,6 +106,10 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         let _ = GetCursorPos(&mut pt);
         crate::yard::hit_test(hwnd.0 as isize, pt.x, pt.y)
     };
+    let mouse_point = || {
+        let mut point = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+        ClientToScreen(hwnd, &mut point).as_bool().then_some(point)
+    };
     match msg {
         WM_NCHITTEST => {
             let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
@@ -120,17 +126,20 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(1)
         }
         WM_LBUTTONDOWN => {
-            if over() {
+            if let Some(point) = mouse_point().filter(|point| crate::yard::hit_test(hwnd.0 as isize, point.x, point.y)) {
                 // keep the mouse until the button comes up, so things can be dragged
-                crate::yard::CLICKED.store(true, Ordering::Relaxed);
                 crate::yard::HELD.store(true, Ordering::Relaxed);
                 windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                push(Ev::YardPress(hwnd, point));
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            crate::yard::HELD.store(false, Ordering::Relaxed);
+            let held = crate::yard::HELD.swap(false, Ordering::Relaxed);
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            if let Some(point) = mouse_point().filter(|_| held) {
+                push(Ev::YardDrop(hwnd, point));
+            }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
@@ -352,6 +361,8 @@ pub struct App {
     /// whether the last drawn frame had any sparkles (so they get cleared when they end)
     glints_drawn: bool,
     snow: SnowLayer,
+    yard_trash: Option<YardTrash>,
+    yard_trash_feedback: usize,
 }
 
 impl App {
@@ -1200,7 +1211,19 @@ impl App {
             }
             Ev::Copy(COPY_QUIT, _) => return false,
             Ev::Copy(COPY_CLEAR_YARD, _) => self.snow.clear_yard(),
-            Ev::Copy(COPY_YARD_REMOVE, bytes) => self.snow.yard_remove(&String::from_utf8_lossy(&bytes)),
+            Ev::Copy(COPY_YARD_TRASH, bytes) => {
+                if let Ok(trash) = serde_json::from_slice(&bytes) {
+                    self.yard_trash = trash;
+                }
+            }
+            Ev::YardPress(hwnd, point) => self.snow.begin_yard_drag(hwnd, point),
+            Ev::YardDrop(hwnd, point) => {
+                if let Some(trash) = self.yard_trash {
+                    if self.snow.drop_on_trash(hwnd, point, trash) {
+                        self.update_trash_feedback(true);
+                    }
+                }
+            }
             Ev::Copy(COPY_ADMIN, bytes) => self.snow.yard_admin(&String::from_utf8_lossy(&bytes)),
             Ev::Copy(COPY_UPDATED, _) => {
                 self.restart = true;
@@ -1217,6 +1240,19 @@ impl App {
             }
         }
         true
+    }
+
+    fn update_trash_feedback(&mut self, fallback_poof: bool) {
+        let armed = crate::yard::HELD.load(Ordering::Relaxed) && self.yard_trash.is_some_and(|trash| {
+            let mut cursor = POINT::default();
+            (unsafe { GetCursorPos(&mut cursor).is_ok() }) && self.snow.trash_is_armed(trash, cursor)
+        });
+        let sequence = (self.yard_trash_feedback & !1).wrapping_add(2 * usize::from(fallback_poof));
+        let feedback = sequence | usize::from(armed);
+        if feedback != self.yard_trash_feedback {
+            self.yard_trash_feedback = feedback;
+            platform::set_yard_trash_feedback(self.controller, feedback);
+        }
     }
 }
 
@@ -1322,6 +1358,8 @@ pub fn run() {
             lists: Vec::new(),
             glints_drawn: false,
             snow: SnowLayer::new(),
+            yard_trash: None,
+            yard_trash_feedback: 0,
         };
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
         let pal = app.settings.palette.colors(&app.settings.custom_colors);
@@ -1476,6 +1514,7 @@ pub fn run() {
                 last_snow = now;
                 next_snow = now;
             }
+            app.update_trash_feedback(false);
             let animating = lights_animating || snowing;
             app.dirty = false;
 

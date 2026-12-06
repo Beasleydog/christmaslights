@@ -26,7 +26,6 @@ use crate::snowman;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
-
 #[path = "reveal.rs"]
 mod reveal;
 
@@ -38,7 +37,6 @@ mod reveal;
 
 pub static HOVER_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOVER_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
-pub static CLICKED: AtomicBool = AtomicBool::new(false);
 /// The button is down after a press on something in the yard (cleared on release).
 pub static HELD: AtomicBool = AtomicBool::new(false);
 
@@ -65,21 +63,19 @@ struct Saved {
     next_sleigh: u64,
     /// everything ever found in a present (`advent` keys)
     found: Vec<String>,
+    found_colors: std::collections::BTreeMap<String, Vec<u32>>,
+    next_id: u32,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SavedThing {
+    id: u32,
     mon: usize,
     /// across the monitor, 0..1
     x: f32,
     kind: u8,
     seed: u32,
-}
-
-/// What the settings window shows: everything found so far.
-pub fn found() -> Vec<String> {
-    load_saved().found
 }
 
 /// Everyone's sleigh runs on one clock: time is cut into windows of this many seconds
@@ -115,6 +111,7 @@ fn unix_now() -> u64 {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SavedPet {
+    id: u32,
     breed: u8,
     seed: u32,
 }
@@ -122,6 +119,7 @@ struct SavedPet {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SavedMan {
+    id: u32,
     mon: usize,
     /// across the monitor, 0..1
     x: f32,
@@ -149,7 +147,51 @@ fn save_path() -> std::path::PathBuf {
 }
 
 fn load_saved() -> Saved {
-    std::fs::read_to_string(save_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    read_saved().unwrap_or_default()
+}
+
+fn read_saved() -> Option<Saved> {
+    let mut saved: Saved = match std::fs::read_to_string(save_path()) {
+        Ok(json) => serde_json::from_str(&json).ok()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        Err(_) => return None,
+    };
+    saved.upgrade();
+    Some(saved)
+}
+
+impl Saved {
+    fn upgrade(&mut self) {
+        self.next_id = self.things.iter().map(|t| t.id)
+            .chain(self.critters.iter().map(|p| p.id))
+            .chain(self.snowmen.iter().map(|m| m.id))
+            .max().unwrap_or(0).max(self.next_id);
+        let ids = self.things.iter_mut().map(|t| &mut t.id)
+            .chain(self.critters.iter_mut().map(|p| &mut p.id))
+            .chain(self.snowmen.iter_mut().map(|m| &mut m.id));
+        // Both processes assign the same IDs when reading a save from before IDs existed.
+        for id in ids {
+            if *id == 0 {
+                self.next_id += 1;
+                *id = self.next_id;
+            }
+        }
+        for t in &self.things {
+            let d = Deco::from_u8(t.kind);
+            if d.colors() > 1 {
+                if let Some(item) = advent::all().find(|it| it.find == Find::Thing(d) && self.found.iter().any(|key| key == it.key)) {
+                    record_color(&mut self.found_colors, item.key, t.seed % d.colors());
+                }
+            }
+        }
+    }
+}
+
+fn record_color(colors: &mut std::collections::BTreeMap<String, Vec<u32>>, key: &str, color: u32) {
+    let list = colors.entry(key.to_string()).or_default();
+    if let Err(i) = list.binary_search(&color) {
+        list.insert(i, color);
+    }
 }
 
 /// A puff of powder for the snow window to throw as a short-lived flake.
@@ -192,7 +234,6 @@ pub struct Shared {
     save_check: f32,
     fast: bool,
     ink: Ink,
-    next_id: u32,
     /// admin commands waiting for the next step (they need a window and its snow)
     admin: Vec<Admin>,
     /// finds to take out of the yard, and how many windows have looked for one
@@ -239,7 +280,6 @@ impl Shared {
             remove: Vec::new(),
             fast,
             ink: Ink::new(),
-            next_id: 1,
             limit: true,
             want_limit_help: false,
             reveal_imgs: reveal::Imgs::default(),
@@ -262,8 +302,8 @@ impl Shared {
     }
 
     fn id(&mut self) -> u32 {
-        self.next_id = self.next_id.wrapping_add(1);
-        self.next_id
+        self.saved.next_id += 1;
+        self.saved.next_id
     }
 
     /// A dev build's admin command: `sleigh`, `day N` (0 = the real date),
@@ -290,11 +330,20 @@ impl Shared {
             ("findall", _) => {
                 for it in advent::all() {
                     self.discover(it.key);
+                    if let Find::Thing(d) = it.find {
+                        if d.colors() <= 1 {
+                            continue;
+                        }
+                        for color in 0..d.colors() {
+                            record_color(&mut self.saved.found_colors, it.key, color);
+                        }
+                    }
                 }
                 write_saved(self);
             }
             ("forget", _) => {
                 self.saved.found.clear();
+                self.saved.found_colors.clear();
                 write_saved(self);
             }
             ("gift", Some(it)) => self.admin.push(Admin::Gift(it)),
@@ -311,6 +360,15 @@ impl Shared {
         if !self.saved.found.iter().any(|f| f == what) {
             self.saved.found.push(what.to_string());
             self.save_due = true;
+        }
+    }
+
+    fn discover_color(&mut self, item: &Item, seed: u32) {
+        if let Find::Thing(d) = item.find {
+            if d.colors() > 1 {
+                record_color(&mut self.saved.found_colors, item.key, seed % d.colors());
+                self.save_due = true;
+            }
         }
     }
 
@@ -473,6 +531,7 @@ pub struct Win {
     /// a snowman or an animal picked up with the mouse
     drag: Option<Drag>,
     click_through: bool,
+    poofs: Vec<Poof>,
     /// something is moving: the snow clock should run at full rate
     pub lively: bool,
     t: f32,
@@ -496,6 +555,7 @@ impl Win {
             hover: None,
             drag: None,
             click_through: true,
+            poofs: Vec::new(),
             lively: false,
             t: 0.0,
         }
@@ -503,6 +563,11 @@ impl Win {
     pub fn has_sleigh(&self) -> bool {
         self.sleigh.is_some()
     }
+
+    pub fn has_moved_drag(&self) -> bool {
+        self.drag.is_some_and(|d| d.moved)
+    }
+
 }
 
 /// Something picked up with the mouse. Until the cursor moves a few pixels it is
@@ -514,6 +579,12 @@ struct Drag {
     off: (f32, f32),
     from: (f32, f32),
     moved: bool,
+}
+
+impl Drag {
+    fn moved_to(self, point: (f32, f32), sc: f32) -> bool {
+        self.moved || (point.0 - self.from.0).hypot(point.1 - self.from.1) > 6.0 * sc
+    }
 }
 
 struct Man {
@@ -871,8 +942,7 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     for m in &saved.snowmen {
         let wi = m.mon.min(last);
         let (w, sc) = dims[wi];
-        let id = sh.id();
-        let mut man = Man::new(id, (m.x * w).clamp(30.0 * sc, w - 30.0 * sc), [m.r[0] * sc, m.r[1] * sc, m.r[2] * sc], m.parts, &mut sh.rng);
+        let mut man = Man::new(m.id, (m.x * w).clamp(30.0 * sc, w - 30.0 * sc), [m.r[0] * sc, m.r[1] * sc, m.r[2] * sc], m.parts, &mut sh.rng);
         man.born = 1.0;
         man.age = 1.0;
         yards[wi].men.push(man);
@@ -890,16 +960,14 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     for t in &saved.things {
         let wi = t.mon.min(last);
         let (w, sc) = dims[wi];
-        let id = sh.id();
-        let thing = Thing::new(id, Deco::from_u8(t.kind), t.seed, (t.x * w).clamp(30.0 * sc, w - 30.0 * sc));
+        let thing = Thing::new(t.id, Deco::from_u8(t.kind), t.seed, (t.x * w).clamp(30.0 * sc, w - 30.0 * sc));
         yards[wi].things.push(thing);
     }
     let pw = primary.min(last);
     let (w, sc) = dims[pw];
     for p in &saved.critters {
-        let id = sh.id();
         let x = (0.1 + 0.8 * sh.rng.next()) * w;
-        let pet = Pet::new(id, Breed::from_u8(p.breed), p.seed, x.max(40.0 * sc), &mut sh.rng);
+        let pet = Pet::new(p.id, Breed::from_u8(p.breed), p.seed, x.max(40.0 * sc), &mut sh.rng);
         yards[pw].pets.push(pet);
     }
 }
@@ -912,13 +980,13 @@ pub fn snapshot(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
     for (wi, y) in yards.iter().enumerate() {
         let (w, sc) = dims[wi];
         for t in &y.things {
-            things.push(SavedThing { mon: wi, x: t.x / w, kind: t.kind.to_u8(), seed: t.seed });
+            things.push(SavedThing { id: t.id, mon: wi, x: t.x / w, kind: t.kind.to_u8(), seed: t.seed });
         }
         for m in &y.men {
             if m.melting {
                 continue;
             }
-            snowmen.push(SavedMan { mon: wi, x: m.x / w, r: [m.r[0] / sc, m.r[1] / sc, m.r[2] / sc], parts: m.parts });
+            snowmen.push(SavedMan { id: m.id, mon: wi, x: m.x / w, r: [m.r[0] / sc, m.r[1] / sc, m.r[2] / sc], parts: m.parts });
         }
         // a present being opened is still a present until the reel stops
         let opening = y.reveal.as_ref().and_then(|r| r.unopened());
@@ -957,6 +1025,8 @@ fn write_saved(sh: &mut Shared) {
     let tmp = dir.join("yard.json.tmp");
     if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, save_path()).is_ok() {
         sh.last_json = json;
+    } else {
+        sh.save_check = sh.save_check.min(1.0);
     }
 }
 
@@ -1099,8 +1169,12 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
     if dt <= 0.0 {
         return;
     }
+    for poof in &mut y.poofs {
+        poof.age += dt;
+    }
+    y.poofs.retain(|poof| poof.age < POOF_TIME);
     y.t += dt;
-    let mut lively = false;
+    let mut lively = !y.poofs.is_empty() || y.has_moved_drag();
     let mut rng = Rng(sh.rng.0);
 
     // cursor, with a little smoothing on its speed (raw frame deltas are jittery)
@@ -1355,6 +1429,9 @@ fn step_gifts(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puf
     let (dt, sc) = (c.dt, c.sc);
     for gi in 0..y.gifts.len() {
         let g = &mut y.gifts[gi];
+        if y.drag.is_some_and(|d| d.moved && d.target == Target::Gift(g.id)) {
+            continue;
+        }
         match g.state {
             GState::Fall => {
                 *lively = true;
@@ -1444,6 +1521,7 @@ fn give_reward(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx
     let tx = (x + side * (half + 34.0 * sc)).clamp(half + 20.0 * sc, c.w - half - 20.0 * sc);
     let ty = pile.support_y(tx - half * 0.5, tx + half * 0.5);
     let seed = sh.tint_seed(item, (rng.next() * 4e9) as u32);
+    sh.discover_color(item, seed);
     y.unwraps.push(Unwrap { item, seed, from: (x, top), to: (tx, ty), t: 0.0, new, start: None });
 }
 
@@ -1493,19 +1571,16 @@ fn run_admin(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, 
 
 /// Take the newest `it` out of this window's yard, unless it's being carried.
 /// Snowmen melt away; anything else is just gone.
-fn take_away(sh: &mut Shared, y: &mut Win, it: &'static Item) -> bool {
+fn take_away(sh: &mut Shared, y: &mut Win, it: &Item) -> bool {
     let held = y.drag.as_ref().map(|d| d.target);
     match it.find {
         Find::Thing(d) => {
-            let Some(i) = y.things.iter().rposition(|t| t.kind == d && held != Some(Target::Thing(t.id))) else { return false };
-            y.things.remove(i);
+            let Some(t) = y.things.iter().rev().find(|t| t.kind == d && held != Some(Target::Thing(t.id))) else { return false };
+            remove_target(sh, y, Target::Thing(t.id));
         }
         Find::Pet(b) => {
-            let Some(i) = y.pets.iter().rposition(|p| p.breed == b && held != Some(Target::Pet(p.id))) else { return false };
-            let p = y.pets.remove(i);
-            if let Some(j) = sh.saved.critters.iter().rposition(|s| s.seed == p.seed && s.breed == b.to_u8()) {
-                sh.saved.critters.remove(j);
-            }
+            let Some(p) = y.pets.iter().rev().find(|p| p.breed == b && held != Some(Target::Pet(p.id))) else { return false };
+            remove_target(sh, y, Target::Pet(p.id));
         }
         Find::Snowman => {
             let Some(m) = y.men.iter_mut().rev().find(|m| !m.melting && held != Some(Target::Man(m.id))) else { return false };
@@ -1518,34 +1593,135 @@ fn take_away(sh: &mut Shared, y: &mut Win, it: &'static Item) -> bool {
     true
 }
 
-/// What's in the yard as last saved, for the settings window: each find and how many.
-pub fn contents() -> Vec<(&'static Item, usize)> {
-    let s = load_saved();
-    let mut out: Vec<(&'static Item, usize)> = Vec::new();
-    let mut add = |it: Option<&'static Item>| {
-        if let Some(it) = it {
-            match out.iter_mut().find(|(i, _)| i.key == it.key) {
-                Some(row) => row.1 += 1,
-                None => out.push((it, 1)),
-            }
+fn remove_target(sh: &mut Shared, y: &mut Win, target: Target) {
+    match target {
+        Target::Gift(id) => y.gifts.retain(|g| g.id != id),
+        Target::Thing(id) => y.things.retain(|t| t.id != id),
+        Target::Man(id) => y.men.retain(|m| m.id != id),
+        Target::Pet(id) => {
+            y.pets.retain(|p| p.id != id);
+            sh.saved.critters.retain(|p| p.id != id);
         }
-    };
-    for t in &s.things {
-        let d = Deco::from_u8(t.kind);
-        add(advent::all().find(|i| i.find == Find::Thing(d)));
     }
-    for p in &s.critters {
-        let b = Breed::from_u8(p.breed);
-        add(advent::all().find(|i| i.find == Find::Pet(b)));
+    if y.drag.is_some_and(|d| d.target == target) {
+        y.drag = None;
     }
-    for _ in &s.snowmen {
-        add(Some(&advent::SNOWMAN));
+}
+
+pub fn trash_dragged(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32) -> bool {
+    let Some(drag) = y.drag.filter(|drag| drag.moved_to(point, sc)) else { return false };
+    remove_target(sh, y, drag.target);
+    y.hover = None;
+    true
+}
+
+pub fn poof(sh: &mut Shared, y: &mut Win, center: (f32, f32), sc: f32) {
+    y.poofs.push(Poof { center, radius: 17.0 * sc, age: 0.0, seed: sh.rng.0 });
+    let _ = sh.rng.next();
+}
+
+#[derive(Default)]
+pub struct Inventory {
+    pub found: Vec<String>,
+    pub colors: std::collections::BTreeMap<String, Vec<u32>>,
+    pub total: usize,
+}
+
+/// The collection and individual items from the same saved snapshot.
+pub fn inventory() -> Option<Inventory> {
+    read_saved().map(Saved::into_inventory)
+}
+
+impl Saved {
+    fn into_inventory(self) -> Inventory {
+        let total = self.things.len() + self.critters.len() + self.snowmen.len();
+        Inventory { found: self.found, colors: self.found_colors, total }
     }
-    // by this year's day (the menorah moves), snowmen last
-    let cal = advent::calendar(advent::season_year());
-    let order = |it: &Item| cal.iter().position(|i| i.key == it.key).unwrap_or(usize::MAX);
-    out.sort_by_key(|(it, _)| order(it));
-    out
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_old_copies_and_keeps_discovered_colors() {
+        let legacy = serde_json::json!({
+            "found": ["candycane", "ornament"],
+            "things": [
+                { "kind": Deco::CandyCane.to_u8(), "seed": 41 },
+                { "kind": Deco::CandyCane.to_u8(), "seed": 41 },
+                { "kind": Deco::CandyCane.to_u8(), "seed": 42 }
+            ],
+            "snowmen": [{}, {}]
+        });
+        let mut saved: Saved = serde_json::from_value(legacy.clone()).unwrap();
+        saved.upgrade();
+        let mut second_read: Saved = serde_json::from_value(legacy).unwrap();
+        second_read.upgrade();
+        assert_eq!(saved.next_id, 5);
+        assert_eq!(saved.things[1].id, second_read.things[1].id);
+        let inventory = saved.clone().into_inventory();
+        assert_eq!(inventory.total, 5);
+        assert_eq!(inventory.colors["candycane"], [0, 1]);
+        assert!(!inventory.colors.contains_key("ornament"));
+
+        saved.things.retain(|t| t.id == 3);
+        let mut reopened: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        reopened.upgrade();
+        assert_eq!(reopened.next_id, 5);
+        let inventory = reopened.into_inventory();
+        assert_eq!(inventory.total, 3);
+        assert_eq!(inventory.colors["candycane"], [0, 1]);
+    }
+
+    #[test]
+    fn trash_drop_requires_a_drag_and_removes_only_the_grabbed_copy() {
+        let mut shared = Shared::new();
+        let mut window = Win::new();
+        for id in [1, 2, 3] {
+            let mut thing = Thing::new(id, Deco::CandyCane, 41, 50.0 * id as f32);
+            thing.y = 120.0;
+            window.things.push(thing);
+        }
+        let from = (100.0, 100.0);
+        begin_drag(&mut window, from, 1.5);
+        assert_eq!(window.drag.unwrap().target, Target::Thing(2));
+        assert!(!trash_dragged(&mut shared, &mut window, (107.0, 100.0), 1.5));
+        assert_eq!(window.things.len(), 3);
+        assert!(trash_dragged(&mut shared, &mut window, (150.0, 100.0), 1.5));
+        assert!(!trash_dragged(&mut shared, &mut window, (150.0, 100.0), 1.5));
+        assert_eq!(window.things.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn trashing_a_present_does_not_open_it() {
+        let mut shared = Shared::new();
+        let mut window = Win::new();
+        let mut gift = new_gift(1, 100.0, 120.0, 0, 10, 40.0);
+        gift.state = GState::Land;
+        window.gifts.push(gift);
+        begin_drag(&mut window, (100.0, 110.0), 1.0);
+        assert!(trash_dragged(&mut shared, &mut window, (150.0, 80.0), 1.0));
+        assert!(window.gifts.is_empty() && window.reveal.is_none());
+    }
+
+    #[test]
+    fn trashing_one_pet_keeps_the_other_pet_with_the_same_seed() {
+        let mut shared = Shared::new();
+        let mut window = Win::new();
+        let breed = Breed::Reindeer;
+        shared.saved.critters.clear();
+        for (id, x) in [(1, 75.0), (2, 275.0)] {
+            let mut pet = Pet::new(id, breed, 13, x, &mut shared.rng);
+            pet.y = 150.0;
+            window.pets.push(pet);
+            shared.saved.critters.push(SavedPet { id, breed: breed.to_u8(), seed: 13 });
+        }
+        begin_drag(&mut window, (75.0, 135.0), 1.0);
+        assert!(trash_dragged(&mut shared, &mut window, (300.0, 150.0), 1.0));
+        assert_eq!(window.pets.iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(shared.saved.critters.iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+    }
 }
 
 /// A shown-off find reaches its spot and comes to life there.
@@ -1555,12 +1731,13 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, u: 
     let id = sh.id();
     match u.item.find {
         Find::Thing(d) => {
+            sh.discover_color(u.item, u.seed);
             let mut t = Thing::new(id, d, u.seed, x);
             t.place(pile, sc);
             t.wob.kick(1.5);
             y.things.push(t);
             // counted straight away, so the next present knows (the save fills in where)
-            sh.saved.things.push(SavedThing { mon: 0, x: 0.0, kind: d.to_u8(), seed: u.seed });
+            sh.saved.things.push(SavedThing { id, mon: 0, x: 0.0, kind: d.to_u8(), seed: u.seed });
         }
         Find::Pet(b) => {
             let mut p = Pet::new(id, b, u.seed, x, rng);
@@ -1568,7 +1745,7 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, u: 
             p.feet.launch(&mut p.vx, 0.0, -160.0 * sc);
             p.happy = 1.0;
             y.pets.push(p);
-            sh.saved.critters.push(SavedPet { breed: b.to_u8(), seed: u.seed });
+            sh.saved.critters.push(SavedPet { id, breed: b.to_u8(), seed: u.seed });
         }
         Find::Snowman => {
             let (r, parts) = snowman::from_gift(u.seed);
@@ -1577,7 +1754,7 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, u: 
             m.born = 1.0;
             m.pop.v = -4.0;
             y.men.push(m);
-            sh.saved.snowmen.push(SavedMan { mon: 0, x: 0.0, r, parts });
+            sh.saved.snowmen.push(SavedMan { id, mon: 0, x: 0.0, r, parts });
         }
     }
     let (_, tall) = find_size(u.item.find);
@@ -1947,7 +2124,8 @@ fn layers(y: &Win, sc: f32) -> Vec<Layer> {
     for g in &y.gifts {
         let b = g.bottom();
         let rect = [g.x - g.w * 0.62, b - g.h() * 1.55, g.x + g.w * 0.62, if g.y0.is_nan() { b } else { b.min(g.y0) }];
-        out.push((Layer { what: Target::Gift(g.id), rect, live: g.state == GState::Land && y.reveal.is_none() }, 1u8));
+        let held = y.drag.is_some_and(|d| d.moved && d.target == Target::Gift(g.id));
+        out.push((Layer { what: Target::Gift(g.id), rect, live: g.state == GState::Land && y.reveal.is_none() }, if held { 2 } else { 1 }));
     }
     for t in &y.things {
         out.push((Layer { what: Target::Thing(t.id), rect: t.rect(sc), live: true }, if t.held { 2 } else { 0 }));
@@ -1965,21 +2143,17 @@ fn layers(y: &Win, sc: f32) -> Vec<Layer> {
     out.into_iter().map(|l| l.0).collect()
 }
 
-fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
-    let sc = c.sc;
-    let mut hov: Option<(Target, [f32; 4])> = None;
-    if let Some((cx, cy)) = y.cur {
-        let inside = |r: [f32; 4]| cx >= r[0] && cx < r[2] && cy >= r[1] && cy < r[3];
-        // the frontmost thing under the mouse
-        hov = layers(y, sc).into_iter().rev().find(|l| l.live && inside(l.rect)).map(|l| (l.what, l.rect));
-    }
-    y.hover = hov.map(|h| h.0);
-    if let (Some(d), Some((cx, cy))) = (y.drag, y.cur) {
-        // carrying something: keep the mouse whatever's under it
-        hov = Some((d.target, [cx - 40.0 * sc, cy - 40.0 * sc, cx + 40.0 * sc, cy + 40.0 * sc]));
-    }
-    let want_clickable = hov.is_some();
-    if let Some((_, r)) = hov {
+const POOF_TIME: f32 = 0.48;
+
+struct Poof {
+    center: (f32, f32),
+    radius: f32,
+    age: f32,
+    seed: u32,
+}
+
+fn set_hover_rect(y: &mut Win, c: &Ctx, rect: Option<[f32; 4]>) {
+    if let Some(r) = rect {
         let (ox, oy) = c.origin;
         HOVER_RECT[0].store(ox + r[0] as i32, Ordering::Relaxed);
         HOVER_RECT[1].store(oy + r[1] as i32, Ordering::Relaxed);
@@ -1989,58 +2163,50 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
     } else if HOVER_HWND.load(Ordering::Relaxed) == c.hwnd {
         HOVER_HWND.store(0, Ordering::Relaxed);
     }
-    if want_clickable == y.click_through {
-        y.click_through = !want_clickable;
+    if rect.is_some() == y.click_through {
+        y.click_through = rect.is_none();
         set_click_through(c.hwnd, y.click_through);
     }
+}
 
-    // a press on a present opens it; on a snowman or an animal it picks it up, and
-    // letting go without having moved is a click
-    let pressed = CLICKED.swap(false, Ordering::Relaxed);
-    if pressed && y.drag.is_none() {
-        if let (Some((tgt, _)), Some(cp)) = (hov, y.cur) {
-            match tgt {
-                Target::Gift(id) => {
-                    let full = sh.full();
-                    if let Some(gi) = y.gifts.iter().position(|g| g.id == id) {
-                        if full {
-                            // no room: it shakes its head, and settings says why
-                            let g = &mut y.gifts[gi];
-                            if g.nope <= 0.0 {
-                                sh.want_limit_help = true;
-                            }
-                            g.nope = 0.7;
-                        } else if y.reveal.is_none() {
-                            let g = y.gifts.remove(gi);
-                            y.hover = None;
-                            reveal::start(sh, y, g, rng, c);
-                        }
-                    }
-                }
-                Target::Pet(id) => {
-                    if let Some(p) = y.pets.iter().find(|p| p.id == id) {
-                        y.drag = Some(Drag { target: tgt, off: (p.x - cp.0, p.y - cp.1), from: cp, moved: false });
-                    }
-                }
-                Target::Man(id) => {
-                    if let Some(m) = y.men.iter().find(|m| m.id == id) {
-                        y.drag = Some(Drag { target: tgt, off: (m.x - cp.0, m.y - cp.1), from: cp, moved: false });
-                    }
-                }
-                Target::Thing(id) => {
-                    if let Some(t) = y.things.iter().find(|t| t.id == id) {
-                        y.drag = Some(Drag { target: tgt, off: (t.x - cp.0, t.y - cp.1), from: cp, moved: false });
-                    }
-                }
-            }
-        }
+fn pick_layer(y: &Win, point: (f32, f32), sc: f32) -> Option<Layer> {
+    let (x, y_pos) = point;
+    layers(y, sc).into_iter().rev().find(|layer| {
+        let [l, t, r, b] = layer.rect;
+        layer.live && x >= l && x < r && y_pos >= t && y_pos < b
+    })
+}
+
+pub fn begin_drag(y: &mut Win, point: (f32, f32), sc: f32) {
+    let Some(layer) = pick_layer(y, point, sc).filter(|_| y.drag.is_none()) else { return };
+    y.drag = target_position(y, layer.what).map(|(x, y)| Drag {
+        target: layer.what, off: (x - point.0, y - point.1), from: point, moved: false,
+    });
+}
+
+fn target_position(y: &Win, what: Target) -> Option<(f32, f32)> {
+    match what {
+        Target::Gift(id) => y.gifts.iter().find(|g| g.id == id).map(|g| (g.x, g.bottom())),
+        Target::Pet(id) => y.pets.iter().find(|p| p.id == id).map(|p| (p.x, p.y)),
+        Target::Man(id) => y.men.iter().find(|m| m.id == id).map(|m| (m.x, m.y)),
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id).map(|t| (t.x, t.y)),
     }
+}
+
+fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
+    let sc = c.sc;
+    let mut hov = y.cur.and_then(|point| pick_layer(y, point, sc)).map(|layer| (layer.what, layer.rect));
+    y.hover = hov.map(|h| h.0);
+    if let (Some(d), Some((cx, cy))) = (y.drag, y.cur) {
+        // carrying something: keep the mouse whatever's under it
+        hov = Some((d.target, [cx - 40.0 * sc, cy - 40.0 * sc, cx + 40.0 * sc, cy + 40.0 * sc]));
+    }
+    set_hover_rect(y, c, hov.map(|(_, rect)| rect));
+
     let Some(mut d) = y.drag else { return };
     let held = HELD.load(Ordering::Relaxed);
-    if let Some(cp) = y.cur {
-        if !d.moved && ((cp.0 - d.from.0).powi(2) + (cp.1 - d.from.1).powi(2)).sqrt() > 6.0 * sc {
-            d.moved = true;
-        }
+    if let Some(cp) = c.cursor {
+        d.moved = d.moved_to(cp, sc);
     }
     let k = 1.0 - (-c.dt * 30.0).exp();
     let cv = y.cv;
@@ -2051,7 +2217,7 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 return;
             };
             if held && d.moved {
-                if let Some(cp) = y.cur {
+                if let Some(cp) = c.cursor {
                     let h = snowman::height(m.r, &m.parts);
                     let tx = (cp.0 + d.off.0).clamp(m.r[0], c.w - m.r[0]);
                     let ty = (cp.1 + d.off.1).clamp(h, c.h);
@@ -2084,7 +2250,7 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 return;
             };
             if held && d.moved {
-                if let Some(cp) = y.cur {
+                if let Some(cp) = c.cursor {
                     let half = p.breed.half_len() * sc * p.size();
                     let tx = (cp.0 + d.off.0).clamp(half, c.w - half);
                     let ty = (cp.1 + d.off.1).clamp(0.0, c.h);
@@ -2121,7 +2287,7 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 return;
             };
             if held && d.moved {
-                if let Some(cp) = y.cur {
+                if let Some(cp) = c.cursor {
                     let u = t.unit(sc);
                     let (hw, h) = t.kind.size();
                     let tx = (cp.0 + d.off.0).clamp(hw * u, c.w - hw * u);
@@ -2143,9 +2309,41 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 return;
             }
         }
-        Target::Gift(_) => {
-            y.drag = None;
-            return;
+        Target::Gift(id) => {
+            let Some(gi) = y.gifts.iter().position(|g| g.id == id) else {
+                y.drag = None;
+                return;
+            };
+            let gift = &mut y.gifts[gi];
+            if held && d.moved {
+                if let Some(cp) = c.cursor {
+                    let margin = gift.w.min(c.w * 0.5);
+                    gift.x = lerp(gift.x, (cp.0 + d.off.0).clamp(margin, c.w - margin), k);
+                    gift.y = lerp(gift.bottom(), (cp.1 + d.off.1).clamp(gift.h().min(c.h), c.h), k);
+                    gift.sink = Spring::default();
+                    gift.y0 = f32::NAN;
+                }
+            } else if !held {
+                if d.moved {
+                    gift.y = gift.bottom();
+                    gift.sink = Spring::default();
+                    gift.vx = 0.0;
+                    gift.vy = 0.0;
+                    gift.state = GState::Fall;
+                    sh.save_due = true;
+                } else if sh.full() {
+                    if gift.nope <= 0.0 {
+                        sh.want_limit_help = true;
+                    }
+                    gift.nope = 0.7;
+                } else if y.reveal.is_none() {
+                    let gift = y.gifts.remove(gi);
+                    y.hover = None;
+                    reveal::start(sh, y, gift, rng, c);
+                }
+                y.drag = None;
+                return;
+            }
         }
     }
     y.drag = Some(d);
@@ -2180,10 +2378,21 @@ pub fn release(y: &mut Win, hwnd: isize) {
     }
 }
 
+/// Probe the desktop behind the snow without changing hover state or capture.
+pub fn hit_behind(y: &Win, hwnd: isize, hit: impl FnOnce() -> bool) -> bool {
+    if y.click_through {
+        return hit();
+    }
+    set_click_through(hwnd, true);
+    let result = hit();
+    set_click_through(hwnd, false);
+    result
+}
+
 // ---- drawing ------------------------------------------------------------------------------
 
 /// Things that stand in the drift: drawn before the pile so the snow covers their feet.
-pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
+pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx, carried_elsewhere: bool) {
     let sc = c.sc;
     let candles = sh.candles;
     let ink = &mut sh.ink;
@@ -2191,45 +2400,59 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     let line = 1.25 * sc;
 
     for layer in layers(y, sc) {
+        if carried_elsewhere && y.drag.is_some_and(|drag| drag.target == layer.what) {
+            continue;
+        }
         let _t = crate::timing::span(match layer.what {
             Target::Gift(_) => "yard.draw.gift",
             Target::Thing(_) => "yard.draw.thing",
             Target::Pet(_) => "yard.draw.pet",
             Target::Man(_) => "yard.draw.man",
         });
-        draw_one(ink, gpu, y, layer.what, sc, line, pal, candles);
+        draw_one(ink, gpu, y, layer.what, sc, line, pal, candles, (0.0, 0.0));
     }
 }
 
 /// One thing in the yard, drawn live.
 #[allow(clippy::too_many_arguments)]
-fn draw_one(ink: &mut Ink, gpu: &Gpu, y: &Win, what: Target, sc: f32, line: f32, pal: &[Rgba], candles: u8) {
+fn draw_one(ink: &mut Ink, gpu: &Gpu, y: &Win, what: Target, sc: f32, line: f32, pal: &[Rgba], candles: u8, shift: (f32, f32)) {
     match what {
         Target::Gift(id) => {
             if let Some(g) = y.gifts.iter().find(|g| g.id == id) {
-                draw_gift(ink, gpu, g, pal, y.t, line, sc);
+                let at = (g.x + shift.0, g.bottom() + shift.1);
+                draw_gift(ink, gpu, g, pal, y.t, line, sc, at);
             }
         }
         Target::Thing(id) => {
             if let Some(t) = y.things.iter().find(|t| t.id == id) {
-                t.draw(ink, gpu, sc, line, pal, y.t, candles);
+                let at = (t.x + shift.0, t.y + shift.1);
+                t.draw(ink, gpu, sc, line, pal, y.t, candles, at);
             }
         }
         Target::Pet(id) => {
             if let Some(p) = y.pets.iter().find(|p| p.id == id) {
-                draw_pet(ink, gpu, p, y.t, line, sc);
+                let at = (p.x + shift.0, p.y + shift.1);
+                draw_pet(ink, gpu, p, y.t, line, sc, at);
             }
         }
         Target::Man(id) => {
             if let Some(m) = y.men.iter().find(|m| m.id == id) {
-                draw_man(ink, gpu, m, y.t, line, pal);
+                let at = (m.x + shift.0, m.y + shift.1);
+                draw_man(ink, gpu, m, y.t, line, pal, at);
             }
         }
     }
 }
 
+/// Draw the grabbed figure on a different monitor without changing its saved position.
+pub fn draw_carried(sh: &mut Shared, y: &Win, gpu: &Gpu, scale: f32, pointer: (f32, f32)) {
+    let Some(drag) = y.drag.filter(|d| d.moved) else { return };
+    let Some((x, y_pos)) = target_position(y, drag.target) else { return };
+    let shift = (pointer.0 + drag.off.0 - x, pointer.1 + drag.off.1 - y_pos);
+    draw_one(&mut sh.ink, gpu, y, drag.target, scale, 1.25 * scale, &sh.palette, sh.candles, shift);
+}
 
-fn draw_man(ink: &mut Ink, gpu: &Gpu, m: &Man, t: f32, line: f32, pal: &[Rgba]) {
+fn draw_man(ink: &mut Ink, gpu: &Gpu, m: &Man, t: f32, line: f32, pal: &[Rgba], at: (f32, f32)) {
     {
         let pose = snowman::Pose {
             t,
@@ -2250,7 +2473,7 @@ fn draw_man(ink: &mut Ink, gpu: &Gpu, m: &Man, t: f32, line: f32, pal: &[Rgba]) 
         };
         let a = m.assemble;
         let fade = smoothstep(0.0, 0.25, a);
-        ink.begin(Xf { x: m.x, y: m.y, ..Xf::ID }, hex(snowman::INK), line, fade * (1.0 - smoothstep(0.7, 1.0, m.melt)));
+        ink.begin(Xf { x: at.0, y: at.1, ..Xf::ID }, hex(snowman::INK), line, fade * (1.0 - smoothstep(0.7, 1.0, m.melt)));
         // a kit's balls pop into place bottom-up
         let k = |i: f32| pop((a * 3.2 - i).clamp(0.0, 1.0));
         let r = [m.r[0] * k(0.0).max(0.05), m.r[1] * k(0.8).max(0.05), m.r[2] * k(1.6).max(0.05)];
@@ -2290,6 +2513,7 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     if let Some(s) = &y.sleigh {
         sleigh::draw(ink, gpu, s.xf(sc), line, s.t, s.phase, s.wave.x, pal);
     }
+    draw_poofs(ink, gpu, &y.poofs, sc);
     // confetti, sparkles and clumps of snow
     if !y.bits.is_empty() {
         ink.begin(Xf::ID, hex(snowman::INK), 0.8 * sc, 1.0);
@@ -2323,6 +2547,23 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
     }
 }
 
+fn draw_poofs(ink: &mut Ink, gpu: &Gpu, poofs: &[Poof], sc: f32) {
+    for p in poofs {
+        let t = p.age / POOF_TIME;
+        let spread = 1.0 - (1.0 - t).powi(3);
+        let fade = 1.0 - smoothstep(0.04, 1.0, t);
+        let (x, y) = p.center;
+        ink.begin(Xf { x, y, ..Xf::ID }, hex(0x9aaeb6), 0.85 * sc, fade);
+        for i in 0..10 {
+            let angle = (i as f32 + 0.5 * hash(p.seed, i)) * TAU / 10.0;
+            let distance = p.radius * (0.18 + spread * (0.8 + hash(p.seed, i + 10) * 0.65));
+            let r = p.radius * (0.22 + hash(p.seed, i + 20) * 0.16) * (0.75 + spread * 0.5);
+            ink.circle(angle.cos() * distance, angle.sin() * distance - t * 7.0 * sc, r, hex(0xf3fbff));
+        }
+        ink.flush(gpu);
+    }
+}
+
 /// A find standing at `at` (ground under its middle), `k` times life size.
 #[allow(clippy::too_many_arguments)]
 fn draw_find(ink: &mut Ink, gpu: &Gpu, f: Find, at: (f32, f32), k: f32, sc: f32, line: f32, pal: &[Rgba], t: f32, seed: u32, candles: u8, fade: f32) {
@@ -2349,7 +2590,7 @@ fn draw_find(ink: &mut Ink, gpu: &Gpu, f: Find, at: (f32, f32), k: f32, sc: f32,
     }
 }
 
-fn draw_pet(ink: &mut Ink, gpu: &Gpu, p: &Pet, t: f32, line: f32, sc: f32) {
+fn draw_pet(ink: &mut Ink, gpu: &Gpu, p: &Pet, t: f32, line: f32, sc: f32, at: (f32, f32)) {
     let unit = sc * p.size();
     let speed = p.vx.abs() / unit;
     let run = smoothstep(p.breed.walk_speed() * 1.25, p.breed.run_speed() * 0.85, speed);
@@ -2358,7 +2599,7 @@ fn draw_pet(ink: &mut Ink, gpu: &Gpu, p: &Pet, t: f32, line: f32, sc: f32) {
     // turning around: a quick flip with a little hop
     let sx = if tx.abs() < 0.12 { 0.12 * if tx < 0.0 { -1.0 } else { 1.0 } } else { tx };
     let turn_hop = (1.0 - tx.abs()).max(0.0) * 3.0 * unit;
-    let xf = Xf { x: p.x, y: p.y - turn_hop, ..Xf::ID }.then(&Xf { a: sx * unit, d: unit, ..Xf::ID });
+    let xf = Xf { x: at.0, y: at.1 - turn_hop, ..Xf::ID }.then(&Xf { a: sx * unit, d: unit, ..Xf::ID });
     let pose = critter::Pose {
         phase: p.phase,
         run,
@@ -2383,9 +2624,9 @@ fn draw_pet(ink: &mut Ink, gpu: &Gpu, p: &Pet, t: f32, line: f32, sc: f32) {
     critter::draw(ink, gpu, p.breed, &pose, false);
 }
 
-fn draw_gift(ink: &mut Ink, gpu: &Gpu, g: &Gift, pal: &[Rgba], t: f32, line: f32, sc: f32) {
+fn draw_gift(ink: &mut Ink, gpu: &Gpu, g: &Gift, pal: &[Rgba], t: f32, line: f32, sc: f32, at: (f32, f32)) {
     let hov = g.hover.x;
-    let look = GiftLook { at: (g.x, g.bottom()), w: g.w, rot: g.rot, grow: 1.0 + 0.05 * hov, glow: hov, body: 1.0, open: false, lid: Some((0.0, 0.0, 0.0, 1.0)) };
+    let look = GiftLook { at, w: g.w, rot: g.rot, grow: 1.0 + 0.05 * hov, glow: hov, body: 1.0, open: false, lid: Some((0.0, 0.0, 0.0, 1.0)) };
     paint_gift(ink, gpu, g, pal, t, line, sc, &look);
 }
 

@@ -557,7 +557,7 @@ impl Thing {
         (landed, busy)
     }
 
-    pub fn draw(&self, ink: &mut Ink, gpu: &Gpu, sc: f32, line: f32, pal: &[Rgba], t: f32, candles: u8) {
+    pub fn draw(&self, ink: &mut Ink, gpu: &Gpu, sc: f32, line: f32, pal: &[Rgba], t: f32, candles: u8, at: (f32, f32)) {
         let u = self.unit(sc);
         let tx = self.turn.x;
         let flip = if self.kind.moves() {
@@ -570,7 +570,7 @@ impl Thing {
             1.0
         };
         let sq = self.squash.x.clamp(-8.0, 8.0) * 0.02;
-        let xf = Xf { x: self.x, y: self.y, ..Xf::ID }.then(&rot(self.wob.x.clamp(-0.6, 0.6) * 0.18)).then(&Xf { a: flip * u * (1.0 - sq * 0.5), d: u * (1.0 + sq), ..Xf::ID });
+        let xf = Xf { x: at.0, y: at.1, ..Xf::ID }.then(&rot(self.wob.x.clamp(-0.6, 0.6) * 0.18)).then(&Xf { a: flip * u * (1.0 - sq * 0.5), d: u * (1.0 + sq), ..Xf::ID });
         ink.begin(xf, hex(INK), line, 1.0);
         let (_, stride) = gait(self.kind);
         let pose = Pose {

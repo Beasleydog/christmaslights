@@ -25,6 +25,13 @@ pub struct Painter {
     palette: Vec<Rgba>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Look {
+    pub seed: Option<u32>,
+    /// Time into the item's existing click reaction.
+    pub reaction: Option<f32>,
+}
+
 impl Painter {
     pub fn new(palette: &[[u8; 3]]) -> Option<Painter> {
         let gpu = Gpu::new().ok()?;
@@ -45,11 +52,15 @@ impl Painter {
     /// Where a find's ink lands standing still, in sketch units around its feet:
     /// (left, top, right, bottom). Measure once, then draw any frame with `find_in`.
     pub fn find_bounds(&mut self, find: Find) -> Option<[f32; 4]> {
+        self.look_bounds(find, Look::default())
+    }
+
+    pub fn look_bounds(&mut self, find: Find, look: Look) -> Option<[f32; 4]> {
         const PROBE: u32 = 256;
         let (px0, k0) = (PROBE as f32, PROBE as f32 / 240.0);
         let (ox, oy) = (px0 * 0.5, px0 * 0.75);
         let pal = self.palette.clone();
-        let probe = self.draw(PROBE, |ink, gpu| paint_find(ink, gpu, find, 0.0, &pal, Xf { x: ox, y: oy, a: k0, d: k0, ..Xf::ID }, k0))?;
+        let probe = self.draw(PROBE, |ink, gpu| paint_look(ink, gpu, find, 0.0, &pal, Xf { x: ox, y: oy, a: k0, d: k0, ..Xf::ID }, look))?;
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
         let n = PROBE as usize;
         for y in 0..n {
@@ -70,11 +81,15 @@ impl Painter {
 
     /// A find at time `t`, its `bounds` (from `find_bounds`) filling `fill` of the square.
     pub fn find_in(&mut self, size: u32, find: Find, t: f32, b: [f32; 4], fill: f32) -> Option<Pic> {
+        self.look_in(size, find, t, b, fill, Look::default())
+    }
+
+    pub fn look_in(&mut self, size: u32, find: Find, t: f32, b: [f32; 4], fill: f32, look: Look) -> Option<Pic> {
         let px = size as f32;
         let k = (px * fill / (b[2] - b[0])).min(px * fill / (b[3] - b[1]));
         let root = Xf { x: px * 0.5 - (b[0] + b[2]) * 0.5 * k, y: px * 0.5 - (b[1] + b[3]) * 0.5 * k, a: k, d: k, ..Xf::ID };
         let pal = self.palette.clone();
-        self.draw(size, |ink, gpu| paint_find(ink, gpu, find, t, &pal, root, k))
+        self.draw(size, |ink, gpu| paint_look(ink, gpu, find, t, &pal, root, look))
     }
 
     /// A thing in pose `p`, lifted `up` sketch units off the ground; `room` leaves
@@ -151,18 +166,37 @@ impl Painter {
 }
 
 /// A find drawn with its feet at `root`'s origin, `k` px to the sketch unit.
-fn paint_find(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: Xf, k: f32) {
+#[cfg(test)]
+fn paint_find(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: Xf) {
+    paint_look(ink, gpu, find, t, pal, root, Look::default());
+}
+
+fn paint_look(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: Xf, look: Look) {
     // outlines grow with the picture, but slower, so big ones don't look chunky
-    let line = 0.95 * k.sqrt();
+    let line = 0.95 * root.a.sqrt();
     match find {
         Find::Thing(d) => {
             ink.begin(root, hex(0x24170f), line, 1.0);
-            decor::draw(ink, gpu, d, &decor::Pose { t, ..decor::Pose::still(17) }, pal);
+            let mut pose = decor::Pose::still(look.seed.unwrap_or(17));
+            pose.t = t;
+            if let Some(reaction) = look.reaction {
+                pose.poked = reaction;
+                pose.wave = crate::ink::smoothstep(0.0, 0.25, reaction)
+                    * (1.0 - crate::ink::smoothstep(1.8, 2.5, reaction));
+            }
+            decor::draw(ink, gpu, d, &pose, pal);
         }
         Find::Pet(b) => {
             ink.begin(root, hex(0x24170f), line, 1.0);
             let blink = (t * 0.6).fract() < 0.04;
-            critter::draw(ink, gpu, b, &critter::Pose { blink, seed: 11, look: -0.05, t, ..Default::default() }, false);
+            let mut pose = critter::Pose { blink, seed: 11, look: -0.05, t, ..Default::default() };
+            if let Some(reaction) = look.reaction {
+                let lift = crate::ink::smoothstep(0.0, 0.4, reaction)
+                    * (1.0 - crate::ink::smoothstep(1.4, 2.2, reaction));
+                pose.look -= 0.25 * lift;
+                pose.tail = 0.35 * lift * (reaction * 16.0).sin();
+            }
+            critter::draw(ink, gpu, b, &pose, false);
         }
         Find::Snowman => {
             let (r, parts) = crate::snowman::from_gift(7);
@@ -439,7 +473,7 @@ mod tests {
                 crate::ink::BENCH.store(5, std::sync::atomic::Ordering::Relaxed);
                 *crate::ink::COUNTS.lock().unwrap() = [0; 7];
                 let pal = p.palette.clone();
-                paint_find(&mut p.ink, &p.gpu, item.find, 0.0, &pal, root, k);
+                paint_find(&mut p.ink, &p.gpu, item.find, 0.0, &pal, root);
                 let c = *crate::ink::COUNTS.lock().unwrap();
                 println!("{key:<12} shapes: ell {} line {} poly {} rect {} glow {} outlined {} flushes {}", c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
             }
@@ -453,11 +487,11 @@ mod tests {
                 }
                 // a first pass warms any caches, as a few seconds of running would
                 for i in 0..n {
-                    paint_find(&mut p.ink, &p.gpu, item.find, i as f32 * 0.033, &pal, root, k);
+                    paint_find(&mut p.ink, &p.gpu, item.find, i as f32 * 0.033, &pal, root);
                 }
                 let start = std::time::Instant::now();
                 for i in 0..n {
-                    paint_find(&mut p.ink, &p.gpu, item.find, i as f32 * 0.033, &pal, root, k);
+                    paint_find(&mut p.ink, &p.gpu, item.find, i as f32 * 0.033, &pal, root);
                 }
                 unsafe {
                     let _ = p.gpu.dc.EndDraw(None, None);
