@@ -9,6 +9,7 @@
 
 pub struct Node {
     pub u: f32,
+    rest_v: f32,
     pinned: bool,
     ou: f32,
     ov: f32,
@@ -17,6 +18,8 @@ pub struct Node {
 }
 
 pub struct BulbSim {
+    u: f32,
+    rest_v: f32,
     node: usize,
     frac: f32,
     /// Rest direction (unit) the bulb hangs in.
@@ -24,8 +27,6 @@ pub struct BulbSim {
     rdv: f32,
     theta: f32,
     omega: f32,
-    /// Hinge to bulb centre distance, px.
-    reach: f32,
     last_au: f32,
     last_av: f32,
 }
@@ -38,10 +39,37 @@ pub struct Sim {
     sw: f32,
     scale: f32,
     awake: bool,
-    last_cursor: Option<(f32, f32)>,
+    wire_awake: bool,
+    acceleration: Vec<(f32, f32)>,
+    reach: f32,
+    contact: [(f32, f32); 3],
+    contact_reach_sq: f32,
 }
 
 const SUB_DT: f32 = 1.0 / 240.0;
+const SWING_LIMIT: f32 = 2.5;
+
+#[derive(Clone, Copy)]
+pub struct CursorSweep {
+    start: (f32, f32),
+    end: (f32, f32),
+    delta: (f32, f32),
+    inv_len_sq: f32,
+}
+
+impl CursorSweep {
+    pub fn new(start: (f32, f32), end: (f32, f32)) -> Self {
+        let delta = (end.0 - start.0, end.1 - start.1);
+        let len_sq = delta.0 * delta.0 + delta.1 * delta.1;
+        Self { start, end, delta, inv_len_sq: if len_sq > 0.0 { len_sq.recip() } else { 0.0 } }
+    }
+
+    fn nearest(self, u: f32, v: f32) -> (f32, f32) {
+        let (du, dv) = (u - self.start.0, v - self.start.1);
+        let t = ((du * self.delta.0 + dv * self.delta.1) * self.inv_len_sq).clamp(0.0, 1.0);
+        (self.start.0 + t * self.delta.0, self.start.1 + t * self.delta.1)
+    }
+}
 
 fn swag(t: f32) -> f32 {
     let a = 1.25f32;
@@ -50,13 +78,17 @@ fn swag(t: f32) -> f32 {
 
 impl Sim {
     /// `bulbs`: (u position, rest direction du, dv) for each bulb.
-    pub fn new(len: f32, pin: f32, sag: f32, sw: f32, scale: f32, bulbs: &[(f32, f32, f32)], reach: f32) -> Sim {
+    pub fn new(len: f32, pin: f32, sag: f32, sw: f32, scale: f32, bulbs: &[(f32, f32, f32)], reach: f32, contact: [(f32, f32); 3]) -> Sim {
         let spacing = (4.0 * scale).max(3.0);
         let count = (len / spacing).ceil() as usize + 1;
         let step = len / (count - 1) as f32;
         let n_swags = (len / sw).round().max(1.0) as usize;
+        let rest_v = |u: f32| pin + sag * swag(u.rem_euclid(sw) / sw);
         let mut nodes: Vec<Node> = (0..count)
-            .map(|i| Node { u: i as f32 * step, pinned: false, ou: 0.0, ov: 0.0, vu: 0.0, vv: 0.0 })
+            .map(|i| {
+                let u = i as f32 * step;
+                Node { u, rest_v: rest_v(u), pinned: false, ou: 0.0, ov: 0.0, vu: 0.0, vv: 0.0 }
+            })
             .collect();
         for k in 0..=n_swags {
             let i = ((k as f32 * sw) / step).round() as usize;
@@ -69,19 +101,27 @@ impl Sim {
             .map(|&(u, du, dv)| {
                 let x = (u / step).clamp(0.0, (count - 1) as f32 - 0.001);
                 BulbSim {
+                    u,
+                    rest_v: rest_v(u),
                     node: x.floor() as usize,
                     frac: x.fract(),
                     rdu: du,
                     rdv: dv,
                     theta: 0.0,
                     omega: 0.0,
-                    reach,
                     last_au: 0.0,
                     last_av: 0.0,
                 }
             })
             .collect();
-        Sim { nodes, bulbs, pin, sag, sw, scale, awake: false, last_cursor: None }
+        // Give the cursor tip a small radius in physical pixels.
+        let contact = contact.map(|(centre, radius)| (centre, radius + 2.0 * scale));
+        let contact_reach = contact.iter().map(|&(centre, radius)| centre + radius).fold(0.0, f32::max);
+        Sim {
+            nodes, bulbs, pin, sag, sw, scale, awake: false, wire_awake: false,
+            acceleration: vec![(0.0, 0.0); count], reach, contact,
+            contact_reach_sq: contact_reach * contact_reach,
+        }
     }
 
     pub fn rest_v(&self, u: f32) -> f32 {
@@ -110,162 +150,304 @@ impl Sim {
 
     /// Current wire position at u (run space).
     pub fn wire_at(&self, u: f32) -> (f32, f32) {
-        let (ou, ov) = if self.awake { self.offset_at(u) } else { (0.0, 0.0) };
+        let (ou, ov) = if self.wire_awake { self.offset_at(u) } else { (0.0, 0.0) };
         (u + ou, self.rest_v(u) + ov)
     }
 
-    fn anchor_vel(&self, b: &BulbSim) -> (f32, f32) {
+    fn anchor(&self, b: &BulbSim) -> (f32, f32) {
+        if !self.wire_awake {
+            return (b.u, b.rest_v);
+        }
         let a = &self.nodes[b.node];
-        let c = &self.nodes[(b.node + 1).min(self.nodes.len() - 1)];
-        (a.vu + (c.vu - a.vu) * b.frac, a.vv + (c.vv - a.vv) * b.frac)
+        let c = &self.nodes[b.node + 1];
+        (b.u + a.ou + (c.ou - a.ou) * b.frac, b.rest_v + a.ov + (c.ov - a.ov) * b.frac)
     }
 
     /// (hinge position, hanging direction) of bulb `i` in run space.
-    pub fn bulb_pose(&self, i: usize, u_rest: f32) -> ((f32, f32), (f32, f32)) {
+    pub fn bulb_pose(&self, i: usize) -> ((f32, f32), (f32, f32)) {
         let b = &self.bulbs[i];
-        let p = self.wire_at(u_rest);
-        let (s, c) = b.theta.sin_cos();
-        let d = (b.rdu * c - b.rdv * s, b.rdu * s + b.rdv * c);
-        (p, d)
+        (self.anchor(b), b.direction())
     }
 
-    /// Feed the cursor (run space, or None when it's away). Called once per frame.
-    pub fn poke(&mut self, cursor: Option<(f32, f32)>, dt: f32, u_of_bulb: &[f32]) {
-        let Some(c) = cursor else {
-            self.last_cursor = None;
-            return;
-        };
-        let Some(last) = self.last_cursor.replace(c) else { return };
-        let dt = dt.max(1.0 / 240.0);
-        let (mut cvu, mut cvv) = ((c.0 - last.0) / dt, (c.1 - last.1) / dt);
-        let sp = (cvu * cvu + cvv * cvv).sqrt();
-        let max = 5000.0 * self.scale;
-        if sp < 30.0 * self.scale {
+    fn poke_wire(&mut self, sweep: CursorSweep, dt: f32) {
+        let dt = dt.max(SUB_DT);
+        let (mut cvu, mut cvv) = (sweep.delta.0 / dt, sweep.delta.1 / dt);
+        let speed_sq = cvu * cvu + cvv * cvv;
+        let minimum = 30.0 * self.scale;
+        if speed_sq < minimum * minimum {
             return;
         }
-        if sp > max {
-            cvu *= max / sp;
-            cvv *= max / sp;
+        let maximum = 5000.0 * self.scale;
+        if speed_sq > maximum * maximum {
+            let factor = maximum / speed_sq.sqrt();
+            cvu *= factor;
+            cvv *= factor;
         }
-        // distance from point to the swept cursor segment, so fast flicks don't tunnel
-        let seg = |px: f32, py: f32| -> f32 {
-            let (ax, ay, bx, by) = (last.0, last.1, c.0, c.1);
-            let (dx, dy) = (bx - ax, by - ay);
-            let l2 = dx * dx + dy * dy;
-            let t = if l2 > 0.0 { (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            let (qx, qy) = (ax + dx * t - px, ay + dy * t - py);
-            (qx * qx + qy * qy).sqrt()
-        };
-        let mut hit = false;
-        // wire
+
         let r = 18.0 * self.scale;
-        let vs: Vec<f32> = self.nodes.iter().map(|n| self.rest_v(n.u)).collect();
-        for (n, rv) in self.nodes.iter_mut().zip(vs) {
-            if n.pinned {
+        let end_u = sweep.start.0 + sweep.delta.0;
+        let left = sweep.start.0.min(end_u) - r;
+        let right = sweep.start.0.max(end_u) + r;
+        for node in &mut self.nodes {
+            let u = node.u + node.ou;
+            if node.pinned || u < left || u > right {
                 continue;
             }
-            let d = seg(n.u + n.ou, rv + n.ov);
-            if d < r {
-                let f = (1.0 - d / r).powi(2);
-                n.vu += cvu * f * 0.08;
-                n.vv += cvv * f * 0.16;
-                hit = true;
+            let v = node.rest_v + node.ov;
+            let (cu, cv) = sweep.nearest(u, v);
+            let distance_sq = (u - cu).powi(2) + (v - cv).powi(2);
+            if distance_sq < r * r {
+                let f = (1.0 - distance_sq.sqrt() / r).powi(2);
+                node.vu += cvu * f * 0.08;
+                node.vv += cvv * f * 0.16;
+                self.wire_awake = true;
             }
-        }
-        // bulbs
-        for i in 0..self.bulbs.len() {
-            let ((pu, pv), (du, dv)) = self.bulb_pose(i, u_of_bulb[i]);
-            let b = &mut self.bulbs[i];
-            let rb = b.reach * 0.75 + 6.0 * self.scale;
-            let (cu, cv) = (pu + du * b.reach, pv + dv * b.reach);
-            let d = seg(cu, cv);
-            if d < rb {
-                let f = (1.0 - d / rb).powf(1.5);
-                let torque = du * cvv - dv * cvu; // cross(dir, cursor velocity)
-                b.omega += torque / b.reach * f * 0.36;
-                hit = true;
-            }
-        }
-        if hit {
-            self.awake = true;
         }
     }
 
-    /// Advance the simulation by `dt` seconds.
-    pub fn step(&mut self, dt: f32) {
-        if !self.awake {
-            return;
+    fn contact_bulbs(&mut self, sweep: CursorSweep, dt: f32) {
+        for i in 0..self.bulbs.len() {
+            let (u, v) = self.anchor(&self.bulbs[i]);
+            let (cu, cv) = sweep.nearest(u, v);
+            if (cu - u).powi(2) + (cv - v).powi(2) >= self.contact_reach_sq {
+                continue;
+            }
+
+            let bulb = &mut self.bulbs[i];
+            let (du, dv) = bulb.direction();
+            let at = |cursor: (f32, f32)| {
+                let (x, y) = (cursor.0 - u, cursor.1 - v);
+                let distance_sq = x * x + y * y;
+                let along = du * x + dv * y;
+                // All circles share the same axis. Their blocked angular intervals
+                // have the same centre, so only the widest interval matters.
+                let limit = self.contact.iter().map(|&(centre, radius)| {
+                    (distance_sq + centre * centre - radius * radius) / centre
+                }).fold(f32::INFINITY, f32::min);
+                (2.0 * along > limit).then(|| {
+                    let angle = (du * y - dv * x).atan2(along);
+                    let half_width = (limit / (2.0 * distance_sq.sqrt())).clamp(-1.0, 1.0).acos();
+                    (angle, half_width)
+                })
+            };
+
+            let end_hit = at(sweep.end);
+            let hit = end_hit.or_else(|| {
+                if sweep.inv_len_sq == 0.0 {
+                    return None;
+                }
+                // A quick swipe can end beyond the glass. Test the closest
+                // point of the cursor's path to each circle as well.
+                self.contact.iter().find_map(|&(centre, radius)| {
+                    let (bu, bv) = (u + du * centre, v + dv * centre);
+                    let (cu, cv) = sweep.nearest(bu, bv);
+                    if (cu - bu).powi(2) + (cv - bv).powi(2) < radius * radius {
+                        at((cu, cv))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((angle, half_width)) = hit {
+                let from = du * (sweep.start.1 - v) - dv * (sweep.start.0 - u);
+                let side = if from.abs() > 0.001 { -from.signum() } else if angle > 0.0 { -1.0 } else { 1.0 };
+                let theta = (bulb.theta + angle + side * half_width).clamp(-SWING_LIMIT, SWING_LIMIT);
+                let shift = theta - bulb.theta;
+                bulb.theta = theta;
+                if bulb.omega * side < 0.0 {
+                    bulb.omega = 0.0;
+                }
+                if end_hit.is_none() {
+                    // A swipe that has already left the glass transfers some
+                    // of its motion along the tangent of the bulb's swing.
+                    let tangent = side * (du * sweep.delta.1 - dv * sweep.delta.0);
+                    let kick = (tangent / self.reach).max(0.0).min(shift.abs()) / dt.max(SUB_DT);
+                    bulb.omega += side * (0.65 * kick).min(12.0);
+                    bulb.omega = bulb.omega.clamp(-40.0, 40.0);
+                }
+                self.awake = true;
+            }
         }
-        let dt = dt.min(0.05);
-        let steps = (dt / SUB_DT).ceil().max(1.0) as usize;
-        let h = dt / steps as f32;
-        let n = self.nodes.len();
+    }
+
+    fn step_wire(&mut self, h: f32) {
         let (k_u, k_v, tension, damp) = (260.0f32, 120.0f32, 3200.0f32, 8.5f32);
-        let (g, bdamp) = (110.0f32, 2.6f32);
-        let mut acc = vec![(0.0f32, 0.0f32); n];
-        for _ in 0..steps {
-            for i in 0..n {
-                let nd = &self.nodes[i];
-                if nd.pinned {
-                    acc[i] = (0.0, 0.0);
-                    continue;
-                }
-                let (pu, pv) = if i > 0 { (self.nodes[i - 1].ou, self.nodes[i - 1].ov) } else { (0.0, 0.0) };
-                let (qu, qv) = if i + 1 < n { (self.nodes[i + 1].ou, self.nodes[i + 1].ov) } else { (0.0, 0.0) };
-                acc[i] = (
-                    -k_u * nd.ou + tension * (pu + qu - 2.0 * nd.ou) - damp * nd.vu,
-                    -k_v * nd.ov + tension * (pv + qv - 2.0 * nd.ov) - damp * nd.vv,
-                );
+        let n = self.nodes.len();
+        for (i, (nd, acc)) in self.nodes.iter().zip(&mut self.acceleration).enumerate() {
+            if nd.pinned {
+                continue;
             }
-            for (nd, a) in self.nodes.iter_mut().zip(&acc) {
-                if nd.pinned {
-                    continue;
-                }
-                nd.vu += a.0 * h;
-                nd.vv += a.1 * h;
-                nd.ou += nd.vu * h;
-                nd.ov += nd.vv * h;
+            let (pu, pv) = if i > 0 { (self.nodes[i - 1].ou, self.nodes[i - 1].ov) } else { (0.0, 0.0) };
+            let (qu, qv) = if i + 1 < n { (self.nodes[i + 1].ou, self.nodes[i + 1].ov) } else { (0.0, 0.0) };
+            *acc = (
+                -k_u * nd.ou + tension * (pu + qu - 2.0 * nd.ou) - damp * nd.vu,
+                -k_v * nd.ov + tension * (pv + qv - 2.0 * nd.ov) - damp * nd.vv,
+            );
+        }
+        for (nd, a) in self.nodes.iter_mut().zip(&self.acceleration) {
+            if nd.pinned {
+                continue;
             }
-            for i in 0..self.bulbs.len() {
-                let (avu, avv) = self.anchor_vel(&self.bulbs[i]);
-                let b = &mut self.bulbs[i];
-                let (au, av) = ((avu - b.last_au) / h, (avv - b.last_av) / h);
-                b.last_au = avu;
-                b.last_av = avv;
-                let (s, c) = b.theta.sin_cos();
-                let (du, dv) = (b.rdu * c - b.rdv * s, b.rdu * s + b.rdv * c);
-                let cross = du * av - dv * au;
-                let alpha = -g * b.theta.sin() - bdamp * b.omega - cross / b.reach * 0.6;
-                b.omega = (b.omega + alpha * h).clamp(-40.0, 40.0);
-                b.theta += b.omega * h;
-                // can't swing up through the wire
-                let lim = 2.5;
-                if b.theta.abs() > lim {
-                    b.theta = b.theta.signum() * lim;
-                    b.omega *= -0.3;
+            nd.vu += a.0 * h;
+            nd.vv += a.1 * h;
+            nd.ou += nd.vu * h;
+            nd.ov += nd.vv * h;
+        }
+    }
+
+    /// Advance one frame. Returns whether the bulbs or wire need redrawing,
+    /// and whether the cached wire specifically needs rebuilding.
+    pub fn step(&mut self, sweep: Option<CursorSweep>, dt: f32, poke_wire: bool) -> (bool, bool) {
+        if let Some(sweep) = sweep.filter(|_| poke_wire) {
+            self.poke_wire(sweep, dt);
+        }
+        let wire_moved = self.wire_awake;
+        let was_moving = self.awake || wire_moved;
+        if was_moving {
+            let dt = dt.min(0.05);
+            let steps = (dt / SUB_DT).ceil().max(1.0) as usize;
+            let h = dt / steps as f32;
+            if h > 0.0 {
+                for _ in 0..steps {
+                    if self.wire_awake {
+                        self.step_wire(h);
+                    }
+                    for b in &mut self.bulbs {
+                        let (avu, avv) = if self.wire_awake {
+                            let a = &self.nodes[b.node];
+                            let c = &self.nodes[b.node + 1];
+                            (a.vu + (c.vu - a.vu) * b.frac, a.vv + (c.vv - a.vv) * b.frac)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        if !self.wire_awake && b.theta == 0.0 && b.omega == 0.0 && b.last_au == 0.0 && b.last_av == 0.0 {
+                            continue;
+                        }
+                        let (au, av) = ((avu - b.last_au) / h, (avv - b.last_av) / h);
+                        b.last_au = avu;
+                        b.last_av = avv;
+                        let (du, dv) = b.direction();
+                        let cross = du * av - dv * au;
+                        let alpha = -110.0 * b.theta.sin() - 2.6 * b.omega - cross / self.reach * 0.6;
+                        b.omega = (b.omega + alpha * h).clamp(-40.0, 40.0);
+                        b.theta += b.omega * h;
+                        // Can't swing up through the wire.
+                        if b.theta.abs() > SWING_LIMIT {
+                            b.theta = b.theta.signum() * SWING_LIMIT;
+                            b.omega *= -0.3;
+                        }
+                    }
                 }
             }
         }
-        // go to sleep once everything has settled
-        let still_nodes = self
-            .nodes
-            .iter()
-            .all(|n| n.ou.abs() < 0.08 && n.ov.abs() < 0.08 && n.vu.abs() < 1.0 && n.vv.abs() < 1.0);
-        let still_bulbs = self.bulbs.iter().all(|b| b.theta.abs() < 0.003 && b.omega.abs() < 0.02);
-        if still_nodes && still_bulbs {
+
+        if self.wire_awake && self.nodes.iter().all(|n| {
+            n.ou.abs() < 0.08 && n.ov.abs() < 0.08 && n.vu.abs() < 1.0 && n.vv.abs() < 1.0
+        }) {
             for nd in &mut self.nodes {
                 nd.ou = 0.0;
                 nd.ov = 0.0;
                 nd.vu = 0.0;
                 nd.vv = 0.0;
             }
-            for b in &mut self.bulbs {
-                b.theta = 0.0;
-                b.omega = 0.0;
-                b.last_au = 0.0;
-                b.last_av = 0.0;
-            }
-            self.awake = false;
+            self.wire_awake = false;
         }
+
+        self.awake = self.wire_awake;
+        if let Some(sweep) = sweep {
+            self.contact_bulbs(sweep, dt);
+        }
+        if !self.awake && was_moving {
+            self.awake = self.bulbs.iter().any(|b| b.theta.abs() >= 0.003 || b.omega.abs() >= 0.02);
+            if !self.awake {
+                for b in &mut self.bulbs {
+                    b.theta = 0.0;
+                    b.omega = 0.0;
+                    b.last_au = 0.0;
+                    b.last_av = 0.0;
+                }
+            }
+        }
+        (was_moving || self.awake, wire_moved)
+    }
+}
+
+impl BulbSim {
+    fn direction(&self) -> (f32, f32) {
+        let (s, c) = self.theta.sin_cos();
+        (self.rdu * c - self.rdv * s, self.rdu * s + self.rdv * c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::BulbStyle, sprites};
+
+    fn strip(style: BulbStyle, size: f32, scale: f32) -> Sim {
+        let size = size * scale;
+        Sim::new(
+            200.0 * scale, 5.0 * scale, 0.0, 200.0 * scale, scale,
+            &[(100.0 * scale, 0.0, 1.0)], 15.0 * size, sprites::bulb_contact(style, size),
+        )
+    }
+
+    fn sweep(start: (f32, f32), end: (f32, f32)) -> Option<CursorSweep> {
+        Some(CursorSweep::new(start, end))
+    }
+
+    #[test]
+    fn slow_cursor_pushes_and_holds_each_bulb_style() {
+        for (style, size, scale) in [
+            (BulbStyle::Classic, 1.0, 1.0),
+            (BulbStyle::Mini, 0.5, 1.5),
+            (BulbStyle::Globe, 2.0, 2.0),
+        ] {
+            let mut sim = strip(style, size, scale);
+            let (centre, radius) = sim.contact[1];
+            let (u, v) = sim.anchor(&sim.bulbs[0]);
+            let y = v + centre;
+            let mut last = (u + radius + scale, y);
+            assert_eq!(sim.step(sweep(last, last), 0.05, true), (false, false));
+            for i in 1..=4 {
+                let x = u + radius + scale - i as f32 * scale * 0.5;
+                let (_, wire_moved) = sim.step(sweep(last, (x, y)), 0.05, true);
+                last = (x, y);
+                assert!(!wire_moved);
+            }
+            let pushed = sim.bulbs[0].theta;
+            assert!(pushed > 0.01);
+            for _ in 0..60 {
+                let (_, wire_moved) = sim.step(sweep(last, last), 1.0 / 60.0, true);
+                assert!(!wire_moved);
+            }
+            assert!((sim.bulbs[0].theta - pushed).abs() < 0.001);
+            for _ in 0..360 {
+                sim.step(None, 1.0 / 60.0, false);
+            }
+            assert!(!sim.is_awake());
+            assert_eq!(sim.bulbs[0].theta, 0.0);
+        }
+    }
+
+    #[test]
+    fn quick_swipe_hits_glass_between_cursor_samples() {
+        let mut sim = strip(BulbStyle::Classic, 1.0, 1.0);
+        assert_eq!(sim.step(sweep((-50.0, 14.0), (250.0, 14.0)), 0.03, false), (true, false));
+        assert!(sim.bulbs[0].theta < -0.01);
+        assert!(sim.bulbs[0].omega < -1.0);
+    }
+
+    #[test]
+    fn quick_swipe_past_glass_does_not_move_it() {
+        let mut sim = strip(BulbStyle::Classic, 1.0, 1.0);
+        assert_eq!(sim.step(sweep((-50.0, 38.0), (250.0, 38.0)), 0.03, false), (false, false));
+    }
+
+    #[test]
+    fn cord_still_responds_to_swipes() {
+        let mut sim = strip(BulbStyle::Classic, 1.0, 1.0);
+        assert_eq!(sim.step(sweep((60.0, 5.0), (70.0, 5.0)), 0.03, true), (true, true));
+        assert!(sim.nodes.iter().any(|n| n.ou.abs() > 0.08));
     }
 }

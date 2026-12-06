@@ -5,7 +5,7 @@
 use crate::anim::{self, Quirks};
 use crate::config::{self, Placement, Settings};
 use crate::gfx::{self, Gpu, GpuSprites, Surface};
-use crate::physics::Sim;
+use crate::physics::{CursorSweep, Sim};
 use crate::platform::{self, *};
 use crate::snow::{self, SnowLayer};
 use crate::sprites;
@@ -188,7 +188,6 @@ impl Side {
 }
 
 struct Bulb {
-    u: f32,
     idx: u32,
     q: Quirks,
 }
@@ -585,11 +584,12 @@ impl App {
                 dvv /= l;
                 let (c, sn) = (q.tilt.cos(), q.tilt.sin());
                 rest.push((u, du * c - dvv * sn, du * sn + dvv * c));
-                Bulb { u, idx: i, q }
+                Bulb { idx: i, q }
             })
             .collect();
-        let reach = 15.0 * s.bulb_size * scale;
-        strip.sim = Some(Sim::new(len, pin, sag, sw, scale, &rest, reach));
+        let size = s.bulb_size * scale;
+        let contact = sprites::bulb_contact(s.bulb_style, size);
+        strip.sim = Some(Sim::new(len, pin, sag, sw, scale, &rest, 15.0 * size, contact));
         let _ = (w, h);
     }
 
@@ -622,33 +622,36 @@ impl App {
     }
 
     /// Feed the cursor to every strip and advance physics. Returns true if anything moves.
-    fn step_physics(&mut self, dt: f32) -> bool {
+    fn step_physics(&mut self, last_cursor: &mut Option<POINT>, dt: f32) -> bool {
         if !self.settings.physics {
+            *last_cursor = None;
             return false;
         }
         let mut pt = POINT::default();
-        let have = unsafe { GetCursorPos(&mut pt).is_ok() };
+        let cursor = unsafe { GetCursorPos(&mut pt).is_ok() }.then_some(pt);
+        let previous = std::mem::replace(last_cursor, cursor).unwrap_or(pt);
+        let left = previous.x.min(pt.x);
+        let top = previous.y.min(pt.y);
+        let right = previous.x.max(pt.x);
+        let bottom = previous.y.max(pt.y);
         let mut any = false;
         for st in &mut self.strips {
             let Some(sim) = st.sim.as_mut() else { continue };
             let margin = 40;
-            let inside = have
-                && pt.x >= st.x - margin
-                && pt.x < st.x + st.w as i32 + margin
-                && pt.y >= st.y - margin
-                && pt.y < st.y + st.h as i32 + margin;
-            let cur = if inside {
-                Some(st.side.to_run(st.w as f32, (pt.x - st.x) as f32, (pt.y - st.y) as f32))
+            // Keep a crossing even if both samples are outside the strip.
+            let overlaps = right >= st.x - margin && left < st.x + st.w as i32 + margin
+                && bottom >= st.y - margin && top < st.y + st.h as i32 + margin;
+            let sweep = if cursor.is_some() && overlaps {
+                let to_run = |p: POINT| st.side.to_run(st.w as f32, (p.x - st.x) as f32, (p.y - st.y) as f32);
+                Some(CursorSweep::new(to_run(previous), to_run(pt)))
             } else {
                 None
             };
-            let us: Vec<f32> = st.bulbs.iter().map(|b| b.u).collect();
-            sim.poke(cur, dt, &us);
-            sim.step(dt);
-            if sim.is_awake() {
-                st.wire_stale = true;
-                any = true;
-            }
+            let poke_wire = left >= st.x - margin && right < st.x + st.w as i32 + margin
+                && top >= st.y - margin && bottom < st.y + st.h as i32 + margin;
+            let (moved, wire_moved) = sim.step(sweep, dt, poke_wire);
+            st.wire_stale |= wire_moved;
+            any |= moved;
         }
         any
     }
@@ -844,7 +847,7 @@ impl App {
                 let sw_ = strip.w as f32;
                 let mats: Vec<Matrix3x2> = (0..strip.bulbs.len())
                     .map(|i| {
-                        let ((pu, pv), (du, dv)) = strip.sim.as_ref().unwrap().bulb_pose(i, strip.bulbs[i].u);
+                        let ((pu, pv), (du, dv)) = strip.sim.as_ref().unwrap().bulb_pose(i);
                         let (px, py) = strip.side.to_win(sw_, pu, pv);
                         let (dx, dy) = strip.side.dir_win(du, dv);
                         Matrix3x2 { M11: dy, M12: -dx, M21: dx, M22: dy, M31: px, M32: py }
@@ -1415,6 +1418,7 @@ pub fn run() {
         let mut snow_cost = 0.0f32;
         let mut next_house = Instant::now() + Duration::from_millis(1500);
         let mut msg = MSG::default();
+        let mut last_physics_cursor = None;
         'main: loop {
             // drain the Windows message queue
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1462,33 +1466,43 @@ pub fn run() {
             let showing = app.settings.enabled && !app.hidden_for_fullscreen && !app.strips.is_empty();
             let physics_live = showing && (app.physics_awake() || app.cursor_near() || app.hole_drawn);
             let lights_animating = showing && (!app.settings.is_static() || physics_live);
+            let lights_ticking = lights_animating || (showing && app.settings.physics);
             // Lights and snow keep their own clocks. Slow light shows (steady, twinkle,
             // breathe, alternate, colour flow) look the same at 20 fps; fast patterns,
             // swinging and the cursor hole get the full rate.
             let full = if app.settings.smooth { 16_667 } else { 33_333 };
-            let lights_us = if app.settings.smooth || physics_live || app.settings.needs_full_rate() { full } else { 50_000 };
+            let lights_us = if app.settings.smooth || physics_live || app.settings.needs_full_rate() {
+                full
+            } else if !lights_animating {
+                33_333
+            } else {
+                50_000
+            };
             let lights_interval = Duration::from_micros(lights_us);
             // the yard and snow follow the same setting: 30 fps, or 60 with "Extra smooth"
             // (dropping back to 30 on a machine that can't keep up)
             let snow_interval = Duration::from_micros(if app.settings.smooth && snow_cost >= 0.008 { 33_333 } else { full });
-            if lights_animating {
+            if lights_ticking {
                 if now >= next_lights {
                     let dt = now.saturating_duration_since(last_lights).as_secs_f32().min(0.05);
                     last_lights = now;
-                    if app.step_physics(dt) {
-                        app.dirty = true;
+                    app.dirty |= app.step_physics(&mut last_physics_cursor, dt);
+                    if lights_animating || app.dirty {
+                        app.render();
+                        app.dirty = false;
                     }
-                    app.render();
                     next_lights += lights_interval;
                     if next_lights <= now || next_lights > now + lights_interval {
                         next_lights = now + lights_interval;
                     }
                 }
             } else {
+                last_physics_cursor = None;
                 last_lights = now;
                 next_lights = now;
                 if showing && app.dirty {
                     app.render();
+                    app.dirty = false;
                 }
             }
             if snowing {
@@ -1515,19 +1529,16 @@ pub fn run() {
                 next_snow = now;
             }
             app.update_trash_feedback(false);
-            let animating = lights_animating || snowing;
-            app.dirty = false;
-
             // sleep until the next frame, housekeeping tick, or any message
             let mut wake = next_house;
-            if lights_animating && next_lights < wake {
+            if lights_ticking && next_lights < wake {
                 wake = next_lights;
             }
             if snowing && next_snow < wake {
                 wake = next_snow;
             }
             // watch for the cursor approaching the string a few times a second
-            if showing && (app.settings.physics || app.settings.fade_near_cursor) && !animating {
+            if showing && app.settings.fade_near_cursor && !lights_ticking {
                 let soon = Instant::now() + Duration::from_millis(80);
                 if soon < wake {
                     wake = soon;

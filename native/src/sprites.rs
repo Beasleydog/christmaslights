@@ -180,6 +180,17 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Overlapping circles along the bulb's axis, from the socket end of the glass to the tip.
+pub fn bulb_contact(style: BulbStyle, u: f32) -> [(f32, f32); 3] {
+    let (shape, _, _) = Shape::new(style, u);
+    let tip_radius = shape.r * 0.55;
+    [
+        (shape.y0 + shape.neck, shape.neck),
+        (shape.ym, shape.r),
+        (shape.yt - tip_radius, tip_radius),
+    ]
+}
+
 /// `u` = physical pixels per design unit (bulb_size * dpi_scale).
 pub fn build(style: BulbStyle, u: f32, wire: [f32; 3]) -> SpriteSet {
     let (s, shw, sl) = Shape::new(style, u);
