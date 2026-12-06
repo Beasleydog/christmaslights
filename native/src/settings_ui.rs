@@ -108,7 +108,17 @@ impl Preset {
 // ---- entry -------------------------------------------------------------------------
 
 pub fn run() {
-    // Only one settings window at a time.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _instance = loop {
+        if let Some(instance) = platform::SingleInstance::acquire(windows::core::w!("Local\\HolidayLights.Settings")) {
+            break instance;
+        }
+        // The previous window can disappear before eframe releases the mutex.
+        if platform::focus_settings_window() || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     if platform::focus_settings_window() {
         return;
     }
@@ -179,7 +189,7 @@ enum Page {
 struct SettingsApp {
     s: Settings,
     sent: Settings,
-    save_at: Option<Instant>,
+    active_effects: Option<[platform::EffectState; 3]>,
     running: bool,
     last_probe: Instant,
     last_spawn: Option<Instant>,
@@ -440,23 +450,32 @@ impl SettingsApp {
             st.interaction.selectable_labels = false;
         });
 
-        let (s, _) = config::load();
+        let (mut s, _) = config::load();
         let controller = platform::controller_hwnd();
+        let active_effects = controller.and_then(platform::active_effects);
+        if let Some([lights, snow, yard]) = active_effects {
+            s.enabled = lights.on;
+            s.snow.enabled = snow.on;
+            s.yard.enabled = yard.on;
+        }
         let settings_hwnd = cc.window_handle().ok().and_then(|handle| match handle.as_raw() {
-            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+            RawWindowHandle::Win32(handle) => {
+                platform::mark_settings_window(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _));
+                Some(handle.hwnd.get())
+            }
             _ => None,
         });
         SettingsApp {
             sent: s.clone(),
             s,
-            save_at: None,
+            active_effects,
             running: controller.is_some(),
             last_probe: Instant::now(),
             last_spawn: None,
             start: Instant::now(),
             quirks: (0..96).map(Quirks::new).collect(),
             designs: (0..24).map(|i| flakes::crystal(i * 31 + 7)).collect(),
-            page: Page::Lights,
+            page: Page::General,
             twinkle_advanced: false,
             sparkles_advanced: false,
             snow_advanced: false,
@@ -477,25 +496,56 @@ impl SettingsApp {
         }
     }
 
-    fn push_changes(&mut self) {
+    fn push_changes(&mut self, start_overlay: bool) {
         if self.s == self.sent {
             return;
         }
-        let json = serde_json::to_vec(&self.s).unwrap_or_default();
-        let delivered = platform::send_copydata(platform::COPY_SETTINGS, &json);
-        if self.s.start_with_windows != self.sent.start_with_windows {
-            platform::set_autostart(self.s.start_with_windows);
+        if let Some(controller) = platform::controller_hwnd() {
+            let json = serde_json::to_vec(&(&self.sent, &self.s)).unwrap_or_default();
+            if platform::send_copydata_to(controller, platform::COPY_SETTINGS_EDITS, &json, 500) {
+                self.sent = self.s.clone();
+            }
+            return;
         }
-        self.sent = self.s.clone();
-        self.save_at = Some(Instant::now() + Duration::from_millis(350));
-        if !delivered && self.s.anything_on() {
-            // lights process isn't running: save now and start it
-            config::save(&self.s);
-            self.save_at = None;
-            let recently = self.last_spawn.map(|t| t.elapsed() < Duration::from_secs(3)).unwrap_or(false);
+
+        let current = match config::read() {
+            Ok(settings) => settings.unwrap_or_default(),
+            // An explicit edit can repair a corrupt file after loading defaults.
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Settings::default(),
+            Err(_) => return,
+        };
+        let merged = config::merge_edits(&current, &self.sent, &self.s);
+        if !config::save(&merged) {
+            return;
+        }
+        if merged.start_with_windows != current.start_with_windows {
+            platform::set_autostart(merged.start_with_windows);
+        }
+        self.sent = merged.clone();
+        self.s = merged;
+        if start_overlay && self.s.anything_on() {
+            let recently = self.last_spawn.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
             if !recently {
                 platform::spawn_self(&[]);
                 self.last_spawn = Some(Instant::now());
+            }
+        }
+    }
+
+    fn sync_active_effects(&mut self) {
+        let active = self.controller.and_then(platform::active_effects);
+        if active == self.active_effects {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.active_effects, active);
+        if let Some(active) = active {
+            let switches = [&mut self.s.enabled, &mut self.s.snow.enabled, &mut self.s.yard.enabled];
+            let sent = [&mut self.sent.enabled, &mut self.sent.snow.enabled, &mut self.sent.yard.enabled];
+            for (index, (switch, sent)) in switches.into_iter().zip(sent).enumerate() {
+                if *switch == *sent && previous.is_none_or(|old| old[index] != active[index]) {
+                    *switch = active[index].on;
+                    *sent = active[index].on;
+                }
             }
         }
     }
@@ -569,7 +619,11 @@ impl SettingsApp {
                 let status = if !self.s.anything_on() {
                     "Everything is off"
                 } else if !self.running {
-                    "Starting..."
+                    if self.last_spawn.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                        "Starting..."
+                    } else {
+                        "Stopped"
+                    }
                 } else {
                     "Running"
                 };
@@ -582,10 +636,10 @@ impl SettingsApp {
         let snow_sub = if self.s.snow.enabled { "On" } else { "Off" };
         let yard_sub = if self.s.yard.enabled { "On" } else { "Off" };
         for (page, label, sub, icon) in [
+            (Page::General, "General", None, Icon::Gear),
             (Page::Lights, "Lights", Some(lights_sub), Icon::Bulb),
             (Page::Snow, "Snow", Some(snow_sub), Icon::Flake),
             (Page::Yard, "Yard", Some(yard_sub), Icon::Snowman),
-            (Page::General, "General", None, Icon::Gear),
         ] {
             if nav_item(ui, label, sub, icon, self.page == page) {
                 self.select_page(page);
@@ -653,6 +707,7 @@ impl SettingsApp {
             (true, true) => "Live preview  ·  lights + snow",
             (true, false) => "Live preview  ·  lights",
             (false, true) => "Live preview  ·  snow",
+            (false, false) if self.s.yard.enabled => "Preview  ·  only the yard is on",
             (false, false) => "Preview  ·  everything is off",
         };
         let font = FontId::proportional(11.5);
@@ -1576,11 +1631,9 @@ impl SettingsApp {
         }
         match self.update_sent {
             None => {
-                config::save(&self.s);
-                self.sent = self.s.clone();
-                self.save_at = None;
+                self.push_changes(false);
                 if !platform::send_copydata(platform::COPY_UPDATED, &[]) {
-                    platform::spawn_self(&[]); // the lights weren't running: just start the new one
+                    platform::spawn_self(&["--updated", "--open-settings"]);
                 }
                 self.update_sent = Some(Instant::now());
                 ctx.request_repaint_after(Duration::from_millis(1200));
@@ -1592,6 +1645,22 @@ impl SettingsApp {
 
     fn general_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         self.page_header(ui, "General", "How Holiday Lights behaves on your PC", None);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new("Quit Holiday Lights").size(13.5));
+                    ui.label(RichText::new("Closes Holiday Lights and removes its tray icon").size(11.5).color(MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, "Quit", BERRY, true) {
+                        self.push_changes(false);
+                        platform::send_copydata(platform::COPY_QUIT, &[]);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+        });
 
         section(ui, "Display", "Applies to both lights and snow");
         card(ui, |ui| {
@@ -1609,13 +1678,14 @@ impl SettingsApp {
         section(ui, "Reset", "");
         card(ui, |ui| {
             if action_row(ui, "Reset lights", "Back to Cozy Classic with the default twinkle", "Reset") {
-                let d = Settings::default();
-                let keep = self.s.clone();
-                self.s = Settings { snow: keep.snow, start_with_windows: keep.start_with_windows, auto_update: keep.auto_update, all_monitors: keep.all_monitors, hide_fullscreen: keep.hide_fullscreen, smooth: keep.smooth, ..d };
+                self.s.reset_lights();
             }
             if action_row(ui, "Reset snow", "Gentle snowfall with build-up and taskbar cut-outs", "Reset") {
                 let on = self.s.snow.enabled;
                 self.s.snow = Snow { enabled: on, ..Snow::default() };
+            }
+            if action_row(ui, "Reset yard", "Restore the default yard limit and sounds", "Reset") {
+                self.s.reset_yard();
             }
             if action_row(ui, "Reset everything", "Every setting back to how it started", "Reset all") {
                 let keep = self.s.start_with_windows;
@@ -1623,23 +1693,6 @@ impl SettingsApp {
             }
         });
 
-        section(ui, "", "");
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(RichText::new("Quit Holiday Lights").size(13.5));
-                    ui.label(RichText::new("Turns off the lights and snow and removes the tray icon until you start it again").size(11.5).color(MUTED));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill_button(ui, "Quit", BERRY, true) {
-                        config::save(&self.s);
-                        platform::send_copydata(platform::COPY_QUIT, &[]);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-            });
-        });
         self.update_row(ui, ctx);
         ui.add_space(10.0);
         ui.vertical_centered(|ui| {
@@ -2250,21 +2303,13 @@ fn palette_pill(ui: &mut Ui, label: &str, colors: &[[u8; 3]], selected: bool) ->
 }
 
 /// Title bar that matches the window instead of the system accent colour.
-fn style_titlebar() -> bool {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::BOOL;
+fn style_titlebar(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{BOOL, HWND};
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
     unsafe {
-        let title = HSTRING::from(platform::SETTINGS_TITLE);
-        let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), &title) else { return false };
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid != std::process::id() {
-            return false;
-        }
+        let h = HWND(hwnd as *mut _);
         let dark = BOOL(0);
         let set = |attr, v: &u32| {
             let _ = DwmSetWindowAttribute(h, attr, v as *const u32 as *const _, 4);
@@ -2284,7 +2329,7 @@ impl eframe::App for SettingsApp {
         let _t = crate::timing::span("settings.frame");
         self.finish_update(ctx);
         if !self.titlebar_done {
-            self.titlebar_done = style_titlebar();
+            self.titlebar_done = self.settings_hwnd.is_some_and(style_titlebar);
         }
         if self.last_probe.elapsed() > Duration::from_millis(1000) {
             let controller = platform::controller_hwnd();
@@ -2295,6 +2340,7 @@ impl eframe::App for SettingsApp {
             self.running = controller.is_some();
             self.last_probe = Instant::now();
         }
+        self.sync_active_effects();
         let feedback = self.controller.map_or(0, platform::yard_trash_feedback);
         if feedback >> 1 != self.trash_feedback >> 1 && feedback >> 1 != 0 {
             self.trash_poof = Some(Instant::now());
@@ -2361,16 +2407,12 @@ impl eframe::App for SettingsApp {
             self.yard_trash_rect = None;
         }
 
-        self.push_changes();
+        self.push_changes(true);
         self.publish_yard_trash(ctx.pixels_per_point());
-        if let Some(at) = self.save_at {
-            if Instant::now() >= at {
-                config::save(&self.s);
-                self.save_at = None;
-            }
-        }
-        // previews animate gently
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // Keep polling the overlay and yard notifications on static pages.
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let refresh_ms = if minimized || self.page == Page::General { 250 } else { 33 };
+        ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
 
     fn on_exit(&mut self) {
@@ -2379,6 +2421,6 @@ impl eframe::App for SettingsApp {
                 platform::send_copydata_to(controller, platform::COPY_YARD_TRASH, b"null", 25);
             }
         }
-        config::save(&self.s);
+        self.push_changes(false);
     }
 }

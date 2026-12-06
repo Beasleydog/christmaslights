@@ -899,7 +899,8 @@
       }
       if (hintFor && gifts.includes(hintFor) && performance.now() < hintUntil) {
         const hw = hint.offsetWidth / 2 + 8, hx = clamp(hintFor.x, hw, st.W - hw);
-        hint.style.left = hx + "px"; hint.style.setProperty("--ax", (hintFor.x - hx) + "px");   // the bubble stays inside, its pointer stays on the present hint.style.top = (hintFor.y - 30 * s) + "px"; hint.classList.add("on");
+        hint.style.left = hx + "px"; hint.style.setProperty("--ax", (hintFor.x - hx) + "px");   // the bubble stays inside, its pointer stays on the present
+    hint.style.top = (hintFor.y - 30 * s) + "px"; hint.classList.add("on");
       } else hint.classList.remove("on");
 
       for (let i = bits.length - 1; i >= 0; i--) {

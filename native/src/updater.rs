@@ -8,7 +8,7 @@
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use windows::core::HSTRING;
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::Urlmon::URLDownloadToFileW;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -18,6 +18,7 @@ pub const OWNER: &str = "Beasleydog";
 pub const REPO: &str = "christmaslights";
 pub const ASSET: &str = "HolidayLights.exe";
 pub const WM_APP_UPDATE_READY: u32 = WM_APP + 3;
+const UPDATE_MUTEX: PCWSTR = w!("Local\\HolidayLights.Updater");
 
 pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     let s = s.trim().trim_start_matches(['v', 'V']);
@@ -44,19 +45,26 @@ fn download(url: &str, to: &Path) -> bool {
 /// Remove the previous exe left behind by an update (it may still be locked
 /// for a moment while the old process exits).
 pub fn cleanup_old() {
-    {
-        let exe = crate::platform::exe_path();
-        let old = exe.with_extension("exe.old");
-        if old.exists() {
-            std::thread::spawn(move || {
-                for _ in 0..40 {
-                    if std::fs::remove_file(&old).is_ok() || !old.exists() {
+    let exe = crate::platform::exe_path();
+    let old = exe.with_extension("exe.old");
+    if old.exists() {
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                if let Some(_instance) = crate::platform::SingleInstance::acquire(UPDATE_MUTEX) {
+                    if exe.is_file() && remove_old(&old).is_ok() {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
                 }
-            });
-        }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+    }
+}
+
+fn remove_old(old: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(old) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -85,6 +93,9 @@ fn check_and_apply(controller: isize) -> Option<String> {
 }
 
 fn fetch_latest() -> Found {
+    let Some(_instance) = crate::platform::SingleInstance::acquire(UPDATE_MUTEX) else {
+        return Found::Failed;
+    };
     fetch_latest_inner().unwrap_or(Found::Failed)
 }
 
@@ -109,42 +120,83 @@ fn fetch_latest_inner() -> Option<Found> {
         return Some(Found::Current);
     }
     let asset = v["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(ASSET))?;
-    let url = asset["browser_download_url"].as_str()?;
-    let want_size = asset["size"].as_u64();
-    let digest = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(|s| s.to_ascii_lowercase());
-
-    let new_exe = dir.join(ASSET);
-    if !download(&format!("{url}?t={stamp}"), &new_exe) {
+    // Accept only the asset for this repository and release, with GitHub's digest.
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)) {
         return None;
     }
-    let bytes = std::fs::read(&new_exe).ok()?;
-    // sanity: a Windows executable of the advertised size and hash
-    let ok_pe = bytes.len() > 512 * 1024 && bytes.starts_with(b"MZ");
-    let ok_size = want_size.map(|s| s == bytes.len() as u64).unwrap_or(true);
-    let ok_hash = match &digest {
-        Some(d) => {
-            let h = Sha256::digest(&bytes);
-            let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
-            &hex == d
-        }
-        None => true,
-    };
-    if !(ok_pe && ok_size && ok_hash) {
-        let _ = std::fs::remove_file(&new_exe);
+    let url = format!("https://github.com/{OWNER}/{REPO}/releases/download/{tag}/{ASSET}");
+    if asset["browser_download_url"].as_str()? != url {
         return None;
     }
+    let size = asset["size"].as_u64()?;
+    let digest = asset["digest"].as_str()?.strip_prefix("sha256:")?;
 
-    // swap ourselves out
     let exe = crate::platform::exe_path();
     let old = exe.with_extension("exe.old");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old).ok()?;
-    if std::fs::copy(&new_exe, &exe).is_err() {
-        let _ = std::fs::rename(&old, &exe); // put things back
+    // Keep the backup if the installed executable is missing. A copy still in use
+    // can block deletion, so postpone the update until Windows releases it.
+    if !exe.is_file() {
         return None;
     }
-    let _ = std::fs::remove_file(&new_exe);
-    Some(Found::Swapped(tag))
+    remove_old(&old).ok()?;
+    let staged = exe.with_extension(format!("{}.update", std::process::id()));
+    let swapped = (|| {
+        if !download(&format!("{url}?t={stamp}"), &staged) {
+            return None;
+        }
+        let bytes = std::fs::read(&staged).ok()?;
+        if !valid_asset(&bytes, size, digest) {
+            return None;
+        }
+        std::fs::rename(&exe, &old).ok()?;
+        if std::fs::rename(&staged, &exe).is_err() {
+            let _ = std::fs::rename(&old, &exe);
+            return None;
+        }
+        Some(Found::Swapped(tag))
+    })();
+    if swapped.is_none() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    swapped
+}
+
+fn valid_asset(bytes: &[u8], size: u64, digest: &str) -> bool {
+    if bytes.len() <= 512 * 1024 || bytes.len() as u64 != size || !bytes.starts_with(b"MZ") {
+        return false;
+    }
+    format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_backup_can_be_removed_after_its_lock_clears() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let backup = std::env::temp_dir().join(format!("HolidayLights.{}.backup-test.exe.old", std::process::id()));
+        let locked = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&backup).unwrap();
+        assert!(remove_old(&backup).is_err());
+        drop(locked);
+        assert!(remove_old(&backup).is_ok());
+        assert!(!backup.exists());
+        assert!(remove_old(&backup).is_ok());
+    }
+
+    #[test]
+    fn asset_requires_matching_size_and_digest() {
+        let mut bytes = vec![0; 512 * 1024 + 1];
+        bytes[..2].copy_from_slice(b"MZ");
+        let size = bytes.len() as u64;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        assert!(valid_asset(&bytes, size, &digest));
+        assert!(!valid_asset(&bytes, size + 1, &digest));
+        assert!(!valid_asset(&bytes, size, ""));
+        bytes[2] = 1;
+        assert!(!valid_asset(&bytes, size, &digest));
+    }
 }
 
 /// Where a "Check for updates" click has got to (shown in settings).

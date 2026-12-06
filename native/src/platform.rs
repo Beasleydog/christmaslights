@@ -1,23 +1,24 @@
 //! Small Win32 helpers shared by the overlay and settings processes.
 
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, WIN32_ERROR, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetAncestor, GetCursorPos, GetPropW, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    EnumWindows, FindWindowW, GetAncestor, GetCursorPos, GetPropW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, PostMessageW,
     RemovePropW, SendMessageTimeoutW, SetForegroundWindow, SetPropW, ShowWindow, WindowFromPoint,
-    GA_ROOT, SMTO_ABORTIFHUNG, SW_RESTORE, WM_APP, WM_COPYDATA,
+    GA_ROOT, SMTO_ABORTIFHUNG, SW_RESTORE, WM_APP, WM_CLOSE, WM_COPYDATA,
 };
 
 pub const MSG_CLASS: PCWSTR = w!("HolidayLights.Controller");
 pub const SETTINGS_TITLE: &str = "Holiday Lights";
 pub const WM_APP_SHOW_SETTINGS: u32 = WM_APP + 2;
 
-pub const COPY_SETTINGS: usize = 1;
+pub const COPY_SETTINGS_EDITS: usize = 10;
 pub const COPY_QUIT: usize = 2;
 /// Empty the yard (from the settings window).
 pub const COPY_CLEAR_YARD: usize = 3;
@@ -83,6 +84,77 @@ pub fn set_yard_trash_feedback(controller: HWND, feedback: usize) {
     }
 }
 
+const ACTIVE_EFFECTS: PCWSTR = w!("HolidayLights.ActiveEffects");
+const SETTINGS_WINDOW: PCWSTR = w!("HolidayLights.SettingsWindow");
+
+/// The named object stays alive until the owning process drops its handle.
+pub struct SingleInstance(HANDLE);
+
+impl SingleInstance {
+    pub fn acquire(name: PCWSTR) -> Option<Self> {
+        unsafe {
+            SetLastError(WIN32_ERROR(0));
+            let mutex = CreateMutexW(None, false, name).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(mutex);
+                return None;
+            }
+            Some(Self(mutex))
+        }
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
+    }
+}
+
+#[test]
+fn named_instance_is_exclusive_until_its_handle_is_dropped() {
+    let name = windows::core::HSTRING::from(format!("Local\\HolidayLights.Test.{}", std::process::id()));
+    let name = PCWSTR(name.as_ptr());
+    let instance = SingleInstance::acquire(name).unwrap();
+    assert!(SingleInstance::acquire(name).is_none());
+    drop(instance);
+    assert!(SingleInstance::acquire(name).is_some());
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct EffectState {
+    pub on: bool,
+    revision: u8,
+}
+
+pub fn set_active_effects(controller: HWND, enabled: [bool; 3]) {
+    let previous = active_effects(controller).unwrap_or_default();
+    let mut flags = 1 << 24; // a nonzero marker, including when all effects are off
+    for (index, (enabled, previous)) in enabled.into_iter().zip(previous).enumerate() {
+        let revision = previous.revision.wrapping_add(u8::from(enabled != previous.on)) & 0x7f;
+        let state = (usize::from(revision) << 1) | usize::from(enabled);
+        flags |= state << (index * 8);
+    }
+    unsafe { let _ = SetPropW(controller, ACTIVE_EFFECTS, HANDLE(flags as *mut _)); }
+}
+
+pub fn active_effects(controller: HWND) -> Option<[EffectState; 3]> {
+    let flags = unsafe { GetPropW(controller, ACTIVE_EFFECTS) }.0 as usize;
+    (flags & (1 << 24) != 0).then(|| {
+        std::array::from_fn(|index| {
+            let state = (flags >> (index * 8)) as u8;
+            EffectState { on: state & 1 != 0, revision: state >> 1 }
+        })
+    })
+}
+
+pub fn mark_settings_window(hwnd: HWND) {
+    unsafe { let _ = SetPropW(hwnd, SETTINGS_WINDOW, HANDLE(1usize as *mut _)); }
+}
+
+pub fn close_settings_window() -> bool {
+    settings_hwnd().is_some_and(|hwnd| unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() })
+}
+
 pub fn controller_hwnd() -> Option<HWND> {
     unsafe { FindWindowW(MSG_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
 }
@@ -121,9 +193,41 @@ pub fn ask_controller_to_show_settings() -> bool {
 }
 
 pub fn settings_hwnd() -> Option<HWND> {
-    unsafe {
-        FindWindowW(PCWSTR::null(), &HSTRING::from(SETTINGS_TITLE)).ok().filter(|h| !h.is_invalid())
+    unsafe extern "system" fn find(hwnd: HWND, result: LPARAM) -> BOOL {
+        if GetPropW(hwnd, SETTINGS_WINDOW).is_invalid() && !legacy_settings_window(hwnd) {
+            return BOOL(1);
+        }
+        *(result.0 as *mut Option<HWND>) = Some(hwnd);
+        BOOL(0)
     }
+    let mut hwnd: Option<HWND> = None;
+    unsafe { let _ = EnumWindows(Some(find), LPARAM(&mut hwnd as *mut _ as isize)); }
+    hwnd
+}
+
+/// Older versions did not mark their Settings window. Identify it by executable
+/// as well as title so an upgrade can close it without touching Explorer.
+unsafe fn legacy_settings_window(hwnd: HWND) -> bool {
+    let mut title = [0u16; 32];
+    let len = GetWindowTextW(hwnd, &mut title) as usize;
+    if !title[..len].iter().copied().eq(SETTINGS_TITLE.encode_utf16()) {
+        return false;
+    }
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    let queried = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok();
+    let _ = CloseHandle(process);
+    if !queried {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    [exe_path(), crate::install::installed_exe()].into_iter().any(|exe| {
+        path.eq_ignore_ascii_case(&exe.to_string_lossy())
+            || path.eq_ignore_ascii_case(&exe.with_extension("exe.old").to_string_lossy())
+    })
 }
 
 /// Bring an already-open settings window to the front. Returns true if found.

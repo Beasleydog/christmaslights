@@ -5,8 +5,8 @@
 //!
 //! The pile can leave the taskbar's buttons, search box, tray icons and clock
 //! uncovered. Their exact rectangles come from UI Automation (the same tree
-//! screen readers use), polled on a background thread, so nothing about the
-//! taskbar layout is guessed.
+//! screen readers use), polled on a background thread. If icons are unavailable,
+//! snow and yard items can rest on the visible taskbar itself.
 
 use crate::anim::hash;
 use crate::config::Snow;
@@ -539,7 +539,7 @@ pub struct SnowLayer {
     glint_imgs: HashMap<u8, GpuImg>,
     taskbar: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>,
     taskbar_want: Arc<AtomicBool>,
-    taskbar_thread: bool,
+    taskbar_thread: Option<std::thread::Thread>,
     next_ledges: Instant,
     last_cursor: Option<(f32, f32)>,
     prev: Option<Snow>,
@@ -567,7 +567,7 @@ impl SnowLayer {
             glint_imgs: HashMap::new(),
             taskbar: Arc::new(Mutex::new(Vec::new())),
             taskbar_want: Arc::new(AtomicBool::new(false)),
-            taskbar_thread: false,
+            taskbar_thread: None,
             next_ledges: Instant::now(),
             last_cursor: None,
             prev: None,
@@ -589,6 +589,8 @@ impl SnowLayer {
         self.wins.clear();
         self.crystal_imgs.clear();
         self.dot_imgs.clear();
+        self.glint_imgs.clear();
+        self.lists.clear();
     }
 
     pub fn set_visible(&self, vis: bool) {
@@ -790,15 +792,22 @@ impl SnowLayer {
     }
 
     /// Something in the yard is moving, so frames should come at full rate.
-    fn ensure_taskbar_thread(&mut self, s: &Snow) {
-        self.taskbar_want.store(s.enabled && s.pile && s.cutouts, Ordering::Relaxed);
-        if self.taskbar_thread {
-            return;
+    pub fn refresh_taskbar(&self) {
+        if let Some(thread) = &self.taskbar_thread {
+            thread.unpark();
         }
-        self.taskbar_thread = true;
-        let out = self.taskbar.clone();
-        let want = self.taskbar_want.clone();
-        std::thread::spawn(move || taskbar_watcher(out, want));
+    }
+
+    fn ensure_taskbar_thread(&mut self, s: &Snow) {
+        let want = s.enabled && s.cutouts && (s.pile || self.yard_on);
+        let was_wanted = self.taskbar_want.swap(want, Ordering::Relaxed);
+        if want && self.taskbar_thread.is_none() {
+            let out = self.taskbar.clone();
+            let want = self.taskbar_want.clone();
+            self.taskbar_thread = Some(std::thread::spawn(move || taskbar_watcher(out, want)).thread().clone());
+        } else if want && !was_wanted {
+            self.refresh_taskbar();
+        }
     }
 
     /// Settings changed while running: refresh looks of existing flakes so the change is visible at once.
@@ -862,10 +871,10 @@ impl SnowLayer {
             self.update_ledges();
         }
         // taskbar cut-outs
-        if s.pile {
+        if s.pile || self.yard_on {
             let tb = if s.cutouts { self.taskbar.lock().map(|g| g.clone()).unwrap_or_default() } else { Vec::new() };
             for win in &mut self.wins {
-                let cuts = cuts_for(win, &tb);
+                let cuts = cuts_for(win.rect, win.scale(), &tb);
                 let h = win.h();
                 win.pile.set_cuts(cuts, h);
             }
@@ -1448,9 +1457,8 @@ fn sweep(win: &mut SnowWin, cx: f32, cy: f32, cv: (f32, f32), scale: f32, depth:
 }
 
 /// Taskbar items on this monitor, as surfaces snow sits on top of instead of covering.
-fn cuts_for(win: &SnowWin, tb: &[(RECT, Vec<RECT>)]) -> Vec<Cut> {
-    let r = win.rect;
-    let pad = 3.0 * win.scale();
+fn cuts_for(r: RECT, scale: f32, tb: &[(RECT, Vec<RECT>)]) -> Vec<Cut> {
+    let pad = 3.0 * scale;
     let mut out: Vec<Cut> = Vec::new();
     for (bar, items) in tb {
         // only a visible taskbar along the bottom of this monitor matters
@@ -1462,7 +1470,8 @@ fn cuts_for(win: &SnowWin, tb: &[(RECT, Vec<RECT>)]) -> Vec<Cut> {
         if bar.bottom < r.bottom - 2 || bar.top > r.bottom - 8 || bar.top < r.top + (r.bottom - r.top) / 2 {
             continue;
         }
-        for it in items {
+        let surfaces = if items.is_empty() { std::slice::from_ref(bar) } else { items.as_slice() };
+        for it in surfaces {
             out.push(Cut {
                 x0: (it.left - r.left) as f32 - pad,
                 x1: (it.right - r.left) as f32 + pad,
@@ -1485,6 +1494,28 @@ fn cuts_for(win: &SnowWin, tb: &[(RECT, Vec<RECT>)]) -> Vec<Cut> {
     merged
 }
 
+#[cfg(test)]
+mod taskbar_tests {
+    use super::*;
+
+    #[test]
+    fn visible_taskbar_supports_the_yard_when_icon_rectangles_are_unavailable() {
+        let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let bar = RECT { top: 1032, ..monitor };
+        let mut pile = Pile::new(1920.0, 1080.0, 1.0);
+        pile.set_cuts(cuts_for(monitor, 1.0, &[(bar, vec![])]), 1080.0);
+        assert_eq!(pile.support_y(500.0, 520.0), 1031.0);
+
+        let icon = RECT { left: 400, top: 1040, right: 430, bottom: 1070 };
+        pile.set_cuts(cuts_for(monitor, 1.0, &[(bar, vec![icon])]), 1080.0);
+        assert_eq!(pile.support_y(405.0, 425.0), 1039.0);
+        assert_eq!(pile.support_y(500.0, 520.0), 1080.0);
+
+        let hidden_bar = RECT { top: 1078, ..bar };
+        assert!(cuts_for(monitor, 1.0, &[(hidden_bar, vec![])]).is_empty());
+    }
+}
+
 // ---- taskbar items via UI Automation --------------------------------------------------------
 
 fn taskbar_watcher(out: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>, want: Arc<AtomicBool>) {
@@ -1495,16 +1526,12 @@ fn taskbar_watcher(out: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>, want: Arc<AtomicBool
         let mut uia: Option<IUIAutomation> = None;
         loop {
             if !want.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(1000));
+                std::thread::park();
                 continue;
             }
             if uia.is_none() {
                 uia = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
             }
-            let Some(a) = uia.as_ref() else {
-                std::thread::sleep(Duration::from_secs(5));
-                continue;
-            };
             let mut found = Vec::new();
             // a fullscreen window hides the taskbar under it: no ledges there
             let covered = crate::overlay::fullscreen_monitor();
@@ -1516,7 +1543,7 @@ fn taskbar_watcher(out: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>, want: Arc<AtomicBool
                 if covered.is_some_and(|m| windows::Win32::Graphics::Gdi::MonitorFromWindow(bar, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) == m) {
                     continue;
                 }
-                let items = (|| -> windows::core::Result<Vec<RECT>> {
+                let items = uia.as_ref().and_then(|a| (|| -> windows::core::Result<Vec<RECT>> {
                     let cache = a.CreateCacheRequest()?;
                     cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
                     let root = a.ElementFromHandle(bar)?;
@@ -1538,15 +1565,14 @@ fn taskbar_watcher(out: Arc<Mutex<Vec<(RECT, Vec<RECT>)>>>, want: Arc<AtomicBool
                         v.push(r);
                     }
                     Ok(v)
-                })()
-                .unwrap_or_default();
-                found.push((br, items));
+                })().ok());
+                found.push((br, items.unwrap_or_default()));
             }
             if let Ok(mut g) = out.lock() {
                 *g = found;
             }
             // the taskbar rarely changes; a few seconds of lag on new icons is invisible
-            std::thread::sleep(Duration::from_millis(4000));
+            std::thread::park_timeout(Duration::from_secs(4));
         }
     }
 }

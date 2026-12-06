@@ -299,7 +299,26 @@ impl Settings {
     }
     /// Whether the overlay process has anything to show at all.
     pub fn anything_on(&self) -> bool {
-        self.enabled || self.snow.enabled
+        self.enabled || self.snow.enabled || self.yard.enabled
+    }
+
+    pub fn reset_lights(&mut self) {
+        let keep = self.clone();
+        *self = Settings {
+            enabled: keep.enabled,
+            snow: keep.snow,
+            yard: keep.yard,
+            start_with_windows: keep.start_with_windows,
+            auto_update: keep.auto_update,
+            all_monitors: keep.all_monitors,
+            hide_fullscreen: keep.hide_fullscreen,
+            smooth: keep.smooth,
+            ..Settings::default()
+        };
+    }
+
+    pub fn reset_yard(&mut self) {
+        self.yard = Yard { enabled: self.yard.enabled, ..Yard::default() };
     }
 }
 
@@ -602,24 +621,141 @@ pub fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
-/// Returns (settings, existed_on_disk).
+/// Apply only the fields that changed in Settings to the overlay's current state.
+pub fn merge_edits(current: &Settings, before: &Settings, after: &Settings) -> Settings {
+    fn merge(current: &mut serde_json::Value, before: &serde_json::Value, after: &serde_json::Value) {
+        if before == after {
+            return;
+        }
+        if let (Some(current), Some(before), Some(after)) =
+            (current.as_object_mut(), before.as_object(), after.as_object())
+        {
+            for (key, value) in after {
+                if let (Some(current), Some(before)) = (current.get_mut(key), before.get(key)) {
+                    merge(current, before, value);
+                }
+            }
+        } else {
+            *current = after.clone();
+        }
+    }
+
+    let mut value = serde_json::json!(current);
+    merge(&mut value, &serde_json::json!(before), &serde_json::json!(after));
+    serde_json::from_value(value).unwrap_or_else(|_| current.clone())
+}
+
+pub fn read() -> std::io::Result<Option<Settings>> {
+    read_at(&settings_path())
+}
+
+fn read_at(path: &std::path::Path) -> std::io::Result<Option<Settings>> {
+    for attempt in 0..=2 {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let settings = serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}'))
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+                return Ok(Some(settings.sanitized()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if attempt == 2 => return Err(err),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    }
+    unreachable!()
+}
+
+/// Returns (settings, not known to be missing).
 pub fn load() -> (Settings, bool) {
-    match std::fs::read_to_string(settings_path()) {
-        Ok(s) => (
-            serde_json::from_str::<Settings>(s.trim_start_matches('\u{feff}')).unwrap_or_default().sanitized(),
-            true,
-        ),
-        Err(_) => (Settings::default(), false),
+    match read() {
+        Ok(Some(settings)) => (settings, true),
+        Ok(None) => (Settings::default(), false),
+        Err(_) => (Settings::default(), true),
     }
 }
 
-pub fn save(s: &Settings) {
+pub fn save(s: &Settings) -> bool {
     let dir = config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(json) = serde_json::to_string_pretty(s) {
-        let tmp = dir.join("settings.json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, settings_path());
+    let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
+    let path = settings_path();
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
+        for _ in 0..2 {
+            match std::fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => return Err(err),
+            }
         }
+        std::fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.is_ok()
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_settings_are_distinct_from_a_missing_profile() {
+        let path = std::env::temp_dir().join(format!("HolidayLights.{}.settings-test.json", std::process::id()));
+        assert!(read_at(&path).unwrap().is_none());
+        std::fs::write(&path, b"{").unwrap();
+        let result = read_at(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn yard_only_counts_as_active() {
+        let mut settings = Settings { enabled: false, ..Settings::default() };
+        settings.snow.enabled = false;
+        settings.yard.enabled = true;
+        assert!(settings.anything_on());
+        settings.yard.enabled = false;
+        assert!(!settings.anything_on());
+    }
+
+    #[test]
+    fn settings_edits_preserve_concurrent_tray_toggles() {
+        let before = Settings::default();
+        let mut current = before.clone();
+        current.enabled = !before.enabled;
+        current.snow.enabled = !before.snow.enabled;
+        current.yard.enabled = !before.yard.enabled;
+
+        let mut after = before.clone();
+        after.snow.amount = before.snow.amount / 2.0;
+        after.yard.sounds = false;
+        let merged = merge_edits(&current, &before, &after);
+        assert_eq!(merged.enabled, current.enabled);
+        assert_eq!(merged.snow.enabled, current.snow.enabled);
+        assert_eq!(merged.yard.enabled, current.yard.enabled);
+        assert_eq!(merged.snow.amount, after.snow.amount);
+        assert_eq!(merged.yard.sounds, after.yard.sounds);
+        assert_eq!(merge_edits(&current, &before, &before), current);
+    }
+
+    #[test]
+    fn scoped_resets_preserve_other_effects_and_on_off_state() {
+        let mut settings = Settings { enabled: false, brightness: 0.25, ..Settings::default() };
+        settings.yard = Yard { enabled: false, limit: false, sounds: false };
+        settings.snow.amount /= 2.0;
+        let customized = settings.clone();
+        settings.reset_lights();
+        assert!(!settings.enabled);
+        assert_eq!(settings.brightness, Settings::default().brightness);
+        assert_eq!(settings.snow, customized.snow);
+        assert_eq!(settings.yard, customized.yard);
+        settings.reset_yard();
+        assert!(!settings.yard.enabled);
+        assert!(settings.yard.limit && settings.yard.sounds);
+        assert_eq!(settings.snow, customized.snow);
     }
 }

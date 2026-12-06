@@ -23,6 +23,12 @@ jobs:
           $toml = Get-Content native/Cargo.toml -Raw
           $toml = [regex]::new('(?m)^version = ".*"').Replace($toml, "version = `"$v`"", 1)
           Set-Content native/Cargo.toml $toml -NoNewline
+          $lock = Get-Content native/Cargo.lock -Raw
+          $lock = [regex]::new('(?m)(^name = "holidaylights"\r?\nversion = )"[^"]+"').Replace($lock, [System.Text.RegularExpressions.MatchEvaluator]{
+            param($match)
+            $match.Groups[1].Value + '"' + $v + '"'
+          }, 1)
+          Set-Content native/Cargo.lock $lock -NoNewline
           $nums = @($v.Split('-')[0].Split('.')) + @('0', '0', '0')
           $comma = ($nums[0..2] + '0') -join ','
           $rc = Get-Content native/assets/app.rc -Raw
@@ -39,9 +45,17 @@ jobs:
         with:
           workspaces: native
 
+      - name: Test
+        working-directory: native
+        shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP "HolidayLightsTest"
+          New-Item -ItemType Directory -Force -Path $env:APPDATA | Out-Null
+          cargo test --locked
+
       - name: Build
         working-directory: native
-        run: cargo build --release
+        run: cargo build --release --locked
 
       # Clients poll this via the plain download URL (no API rate limit) and
       # only hit the API when it names a newer version.

@@ -7,7 +7,6 @@ use crate::platform;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
@@ -18,7 +17,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, PostMessageW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, WM_CLOSE,
+    MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
 };
 
 const UNINSTALL_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\HolidayLights");
@@ -29,7 +28,7 @@ fn env_path(var: &str) -> PathBuf {
 pub fn install_dir() -> PathBuf {
     env_path("LOCALAPPDATA").join("Programs").join("Holiday Lights")
 }
-fn installed_exe() -> PathBuf {
+pub(crate) fn installed_exe() -> PathBuf {
     install_dir().join("HolidayLights.exe")
 }
 fn shortcut_path() -> PathBuf {
@@ -50,13 +49,7 @@ fn portable() -> bool {
 /// Ask any running copy (lights + settings window) to close so its exe can be replaced.
 fn stop_running_copies() {
     platform::send_copydata(platform::COPY_QUIT, &[]);
-    unsafe {
-        if let Ok(h) = FindWindowW(PCWSTR::null(), &HSTRING::from(platform::SETTINGS_TITLE)) {
-            if !h.is_invalid() {
-                let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-        }
-    }
+    platform::close_settings_window();
     let start = Instant::now();
     while platform::controller_hwnd().is_some() && start.elapsed() < Duration::from_secs(4) {
         std::thread::sleep(Duration::from_millis(100));
@@ -141,14 +134,24 @@ pub fn ensure_installed() -> bool {
     // installing (or upgrading) from a downloaded copy
     stop_running_copies();
     let _ = std::fs::create_dir_all(install_dir());
-    if std::fs::copy(&me, &target).is_err() {
-        // the old copy may still be locked: Windows lets us rename it out of the way
-        let old = target.with_extension("exe.old");
-        let _ = std::fs::remove_file(&old);
-        let _ = std::fs::rename(&target, &old);
-        if std::fs::copy(&me, &target).is_err() {
-            return false; // couldn't install; just run from where we are
+    let staged = target.with_extension(format!("{}.install", std::process::id()));
+    let old = target.with_extension("exe.old");
+    let installed = (|| -> std::io::Result<()> {
+        std::fs::copy(&me, &staged)?;
+        if std::fs::rename(&staged, &target).is_ok() {
+            return Ok(());
         }
+        // Windows can rename an executable that it cannot replace in place.
+        std::fs::rename(&target, &old)?;
+        if let Err(err) = std::fs::rename(&staged, &target) {
+            let _ = std::fs::rename(&old, &target);
+            return Err(err);
+        }
+        Ok(())
+    })();
+    if installed.is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return false; // couldn't install; just run from where we are
     }
     let _ = create_shortcut(&target);
     write_uninstall_entry(&target);

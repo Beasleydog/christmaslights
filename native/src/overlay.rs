@@ -35,6 +35,7 @@ enum Ev {
     Display,
     ShowSettings,
     TaskbarCreated,
+    Quit,
     UpdateReady,
     YardPress(HWND, POINT),
     YardDrop(HWND, POINT),
@@ -91,7 +92,7 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         // asked to close from outside (taskkill without /F, a task manager): quit the
         // whole app the normal way, yard saved, instead of losing just this window
         WM_CLOSE => {
-            PostQuitMessage(0);
+            push(Ev::Quit);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -338,6 +339,7 @@ pub struct App {
     hinst: HINSTANCE,
     controller: HWND,
     settings: Settings,
+    save_settings_at: Option<Instant>,
     gpu: Option<Gpu>,
     gpu_lost: bool,
     strips: Vec<Strip>,
@@ -1016,8 +1018,13 @@ impl App {
         if busy != self.hidden_for_fullscreen {
             self.hidden_for_fullscreen = busy;
             self.set_visible(!busy);
+            self.snow.refresh_taskbar();
             self.dirty = true;
         }
+        self.raise_layers();
+    }
+
+    fn raise_layers(&self) {
         // stay above other topmost windows (e.g. after a toast or the taskbar pops),
         // snow first so the lights hang in front of it
         if !self.hidden_for_fullscreen {
@@ -1031,7 +1038,6 @@ impl App {
     }
 
     fn apply(&mut self, new: Settings) {
-        let new = new.sanitized();
         let old = std::mem::replace(&mut self.settings, new.clone());
         AUTO_UPDATE.store(new.auto_update, Ordering::Relaxed);
         if old.start_with_windows != new.start_with_windows {
@@ -1052,8 +1058,8 @@ impl App {
         if old.snow.enabled && !new.snow.enabled {
             self.snow.clear_snow();
         }
-        self.snow.apply(&new.snow_layer());
         self.snow.set_yard(new.yard.enabled);
+        self.snow.apply(&new.snow_layer());
         self.snow.yard.set_limit(new.yard.limit);
         self.snow.yard.set_sounds(new.yard.sounds);
         self.snow.yard.set_palette(&new.palette.colors(&new.custom_colors));
@@ -1062,6 +1068,24 @@ impl App {
         }
         self.dirty = true;
         self.update_tray();
+    }
+
+    fn change_settings(&mut self, settings: Settings) {
+        let settings = settings.sanitized();
+        if settings != self.settings {
+            self.apply(settings);
+            self.save_settings_at = Some(Instant::now() + Duration::from_millis(350));
+        }
+    }
+
+    fn save_settings(&mut self) {
+        if self.save_settings_at.is_some() {
+            self.save_settings_at = if config::save(&self.settings) {
+                None
+            } else {
+                Some(Instant::now() + Duration::from_secs(1))
+            };
+        }
     }
 
     // ---- tray ----------------------------------------------------------------
@@ -1076,11 +1100,16 @@ impl App {
             hIcon: self.tray_icon,
             ..Default::default()
         };
-        let tip = match (self.settings.enabled, self.settings.snow.enabled) {
-            (true, true) => "Holiday Lights - glowing, snowing",
-            (true, false) => "Holiday Lights - glowing",
-            (false, true) => "Holiday Lights - snowing",
-            (false, false) => "Holiday Lights - off",
+        let active = [
+            (self.settings.enabled, "lights"),
+            (self.settings.snow.enabled, "snow"),
+            (self.settings.yard.enabled, "yard"),
+        ];
+        let effects: Vec<_> = active.into_iter().filter_map(|(on, name)| on.then_some(name)).collect();
+        let tip = if effects.is_empty() {
+            "Holiday Lights - off".to_owned()
+        } else {
+            format!("Holiday Lights - {}", effects.join(", "))
         };
         for (i, c) in tip.encode_utf16().take(127).enumerate() {
             nid.szTip[i] = c;
@@ -1094,12 +1123,17 @@ impl App {
     }
 
     fn update_tray(&mut self) {
+        self.publish_active_effects();
         if self.tray_added {
             let nid = self.nid();
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
         }
+    }
+
+    fn publish_active_effects(&self) {
+        platform::set_active_effects(self.controller, [self.settings.enabled, self.settings.snow.enabled, self.settings.yard.enabled]);
     }
 
     fn balloon(&self, title: &str, text: &str) {
@@ -1127,45 +1161,30 @@ impl App {
         }
     }
 
-    fn show_settings(&self) {
+    fn show_settings(&mut self) {
         if !platform::focus_settings_window() {
+            self.save_settings();
             platform::spawn_self(&["--settings"]);
         }
     }
 
-    fn tray_menu(&mut self) -> bool {
-        const ID_SETTINGS: usize = 1;
-        const ID_TOGGLE: usize = 2;
-        const ID_SNOW: usize = 3;
-        const ID_QUIT: usize = 9;
-        const ID_PATTERN: usize = 100;
-        const ID_PALETTE: usize = 200;
+    fn tray_menu(&mut self) {
+        const ID_LIGHTS: usize = 1;
+        const ID_SNOW: usize = 2;
+        const ID_YARD: usize = 3;
+        const ID_QUIT: usize = 4;
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return true };
-            let pat = CreatePopupMenu().unwrap();
-            let pal = CreatePopupMenu().unwrap();
-            let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-            for (i, p) in config::Pattern::ALL.iter().enumerate() {
-                let fl = if *p == self.settings.pattern { MF_STRING | MF_CHECKED } else { MF_STRING };
-                let t = wide(p.label());
-                let _ = AppendMenuW(pat, fl, ID_PATTERN + i, PCWSTR(t.as_ptr()));
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (id, label, enabled) in [
+                (ID_LIGHTS, w!("Lights"), self.settings.enabled),
+                (ID_SNOW, w!("Snow"), self.settings.snow.enabled),
+                (ID_YARD, w!("Yard"), self.settings.yard.enabled),
+            ] {
+                let flags = if enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let _ = AppendMenuW(menu, flags, id, label);
             }
-            for (i, p) in config::PaletteId::ALL.iter().enumerate() {
-                let fl = if *p == self.settings.palette { MF_STRING | MF_CHECKED } else { MF_STRING };
-                let t = wide(p.label());
-                let _ = AppendMenuW(pal, fl, ID_PALETTE + i, PCWSTR(t.as_ptr()));
-            }
-            let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Open Holiday Lights..."));
-            let toggle = if self.settings.enabled { w!("Turn lights off") } else { w!("Turn lights on") };
-            let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, toggle);
-            let snow = if self.settings.snow.enabled { w!("Stop the snow") } else { w!("Let it snow") };
-            let _ = AppendMenuW(menu, MF_STRING, ID_SNOW, snow);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_POPUP, pat.0 as usize, w!("Pattern"));
-            let _ = AppendMenuW(menu, MF_POPUP, pal.0 as usize, w!("Colors"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
-            let _ = SetMenuDefaultItem(menu, ID_SETTINGS as u32, 0);
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(self.controller);
@@ -1181,38 +1200,39 @@ impl App {
             .0 as usize;
             let _ = PostMessageW(self.controller, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
+            self.raise_layers();
             let mut s = self.settings.clone();
             match cmd {
-                ID_SETTINGS => self.show_settings(),
-                ID_TOGGLE => s.enabled = !s.enabled,
+                ID_LIGHTS => s.enabled = !s.enabled,
                 ID_SNOW => s.snow.enabled = !s.snow.enabled,
-                ID_QUIT => return false,
-                c if (ID_PATTERN..ID_PATTERN + 50).contains(&c) => s.pattern = config::Pattern::ALL[c - ID_PATTERN],
-                c if (ID_PALETTE..ID_PALETTE + 50).contains(&c) => s.palette = config::PaletteId::ALL[c - ID_PALETTE],
-                _ => {}
+                ID_YARD => s.yard.enabled = !s.yard.enabled,
+                ID_QUIT => {
+                    push(Ev::Quit);
+                    return;
+                }
+                _ => return,
             }
-            if s != self.settings {
-                config::save(&s);
-                self.apply(s);
-            }
+            self.change_settings(s);
         }
-        true
     }
 
     /// Returns false when the app should exit.
     fn handle(&mut self, ev: Ev) -> bool {
         match ev {
             Ev::Tray(m) => match m {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => self.show_settings(),
-                WM_RBUTTONUP | WM_CONTEXTMENU => return self.tray_menu(),
+                WM_LBUTTONUP => self.show_settings(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => self.tray_menu(),
                 _ => {}
             },
-            Ev::Copy(COPY_SETTINGS, bytes) => {
-                if let Ok(s) = serde_json::from_slice::<Settings>(&bytes) {
-                    self.apply(s);
+            Ev::Copy(COPY_SETTINGS_EDITS, bytes) => {
+                if let Ok((before, after)) = serde_json::from_slice::<(Settings, Settings)>(&bytes) {
+                    self.change_settings(config::merge_edits(&self.settings, &before, &after));
                 }
             }
-            Ev::Copy(COPY_QUIT, _) => return false,
+            Ev::Copy(COPY_QUIT, _) | Ev::Quit => {
+                platform::close_settings_window();
+                return false;
+            }
             Ev::Copy(COPY_CLEAR_YARD, _) => self.snow.clear_yard(),
             Ev::Copy(COPY_YARD_TRASH, bytes) => {
                 if let Ok(trash) = serde_json::from_slice(&bytes) {
@@ -1234,11 +1254,19 @@ impl App {
                 return false;
             }
             Ev::Copy(..) => {}
-            Ev::Display => self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400)),
+            Ev::Display => {
+                self.snow.refresh_taskbar();
+                self.pending_rebuild = Some(Instant::now() + Duration::from_millis(400));
+            }
             Ev::ShowSettings => self.show_settings(),
-            Ev::TaskbarCreated => self.add_tray(),
+            Ev::TaskbarCreated => {
+                self.add_tray();
+                self.snow.refresh_taskbar();
+                self.raise_layers();
+            }
             Ev::UpdateReady => {
                 self.restart = true;
+                self.reopen_settings = platform::close_settings_window();
                 return false;
             }
         }
@@ -1263,25 +1291,32 @@ pub fn run() {
     unsafe {
         // ---- single instance --------------------------------------------------
         let updated = std::env::args().any(|a| a == "--updated");
-        let mut mutex = CreateMutexW(None, true, w!("Local\\HolidayLights.Overlay")).unwrap_or_default();
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        // During an update, the old copy may still be saving the yard and shutting down.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let instance = loop {
+            if let Some(instance) = platform::SingleInstance::acquire(w!("Local\\HolidayLights.Overlay")) {
+                if platform::controller_hwnd().is_none() {
+                    break instance;
+                }
+            }
             if !updated {
                 platform::ask_controller_to_show_settings();
                 return;
             }
-            // we were just swapped in by the updater: wait for the old copy to exit
-            let mut got = false;
-            for _ in 0..60 {
-                let _ = CloseHandle(mutex);
-                std::thread::sleep(Duration::from_millis(100));
-                mutex = CreateMutexW(None, true, w!("Local\\HolidayLights.Overlay")).unwrap_or_default();
-                if GetLastError() != ERROR_ALREADY_EXISTS {
-                    got = true;
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        // An older Settings process can still be open after an automatic update.
+        // Let it finish saving before this version reads the profile.
+        let closed_old_settings = updated && platform::close_settings_window();
+        if closed_old_settings {
+            for _ in 0..50 {
+                if !platform::settings_window_open() {
                     break;
                 }
-            }
-            if !got {
-                return;
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         crate::updater::cleanup_old();
@@ -1343,6 +1378,7 @@ pub fn run() {
             hinst,
             controller,
             settings,
+            save_settings_at: None,
             gpu: Gpu::new().ok(),
             gpu_lost: false,
             strips: Vec::new(),
@@ -1370,6 +1406,7 @@ pub fn run() {
         app.snow.set_yard(app.settings.yard.enabled);
         app.snow.yard.set_limit(app.settings.yard.limit);
         app.snow.yard.set_sounds(app.settings.yard.sounds);
+        app.publish_active_effects();
         app.add_tray();
         app.housekeeping();
         app.rebuild();
@@ -1382,7 +1419,7 @@ pub fn run() {
                 "Holiday Lights updated",
                 &format!("You're on version {} now. Same cozy glow, a little better.", env!("CARGO_PKG_VERSION")),
             );
-            if std::env::args().any(|a| a == "--open-settings") {
+            if closed_old_settings || std::env::args().any(|a| a == "--open-settings") {
                 // the old settings window is closing itself; let it go before opening the new one
                 for _ in 0..30 {
                     if !platform::settings_window_open() {
@@ -1417,6 +1454,7 @@ pub fn run() {
         // that can't keep up, a busy yard stays at the normal rate instead of 60 fps
         let mut snow_cost = 0.0f32;
         let mut next_house = Instant::now() + Duration::from_millis(1500);
+        let mut next_gpu_retry = Instant::now() + Duration::from_secs(2);
         let mut msg = MSG::default();
         let mut last_physics_cursor = None;
         'main: loop {
@@ -1443,13 +1481,22 @@ pub fn run() {
             }
 
             let now = Instant::now();
+            if app.save_settings_at.is_some_and(|at| now >= at) {
+                app.save_settings();
+            }
             if app.gpu_lost {
                 app.gpu_lost = false;
                 app.strips.clear();
                 app.sprites.clear();
                 app.snow.clear();
+                app.gpu = None;
+            }
+            if app.gpu.is_none() && app.settings.anything_on() && now >= next_gpu_retry {
                 app.gpu = Gpu::new().ok();
-                app.rebuild();
+                next_gpu_retry = now + Duration::from_secs(2);
+                if app.gpu.is_some() {
+                    app.rebuild();
+                }
             }
             if let Some(at) = app.pending_rebuild {
                 if now >= at {
@@ -1530,7 +1577,10 @@ pub fn run() {
             }
             app.update_trash_feedback(false);
             // sleep until the next frame, housekeeping tick, or any message
-            let mut wake = next_house;
+            let mut wake = app.save_settings_at.map_or(next_house, |at| at.min(next_house));
+            if app.gpu.is_none() && app.settings.anything_on() {
+                wake = wake.min(next_gpu_retry);
+            }
             if lights_ticking && next_lights < wake {
                 wake = next_lights;
             }
@@ -1558,11 +1608,12 @@ pub fn run() {
             }
         }
 
+        app.save_settings();
         app.strips.clear();
         app.remove_tray();
         let _ = DestroyWindow(controller);
         if app.restart {
-            let _ = CloseHandle(mutex);
+            drop(instance);
             platform::spawn_self(if app.reopen_settings { &["--updated", "--open-settings"] } else { &["--updated"] });
         }
     }
