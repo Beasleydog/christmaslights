@@ -646,13 +646,19 @@ impl Thing {
     /// sits up there).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_with(&self, ink: &mut Ink, gpu: &Gpu, sc: f32, line: f32, pal: &[Rgba], t: f32, candles: u8, at: (f32, f32), topper: bool) {
-        let u = self.unit(sc) * if self.on.is_some() { self.place.k } else { 1.0 };
         let xf = self.xf(sc, at);
-        let flip = xf.a.signum();
         let line = if self.on.is_some() { line * self.place.k.sqrt().clamp(0.6, 1.0) } else { line };
         ink.begin(xf, hex(INK), line, 1.0);
+        let pose = Pose { candles, topper, ..self.pose(sc, t) };
+        draw(ink, gpu, self.kind, &pose, pal);
+    }
+
+    /// How it is this frame, for drawing (and for what sits on it to move with it).
+    pub fn pose(&self, sc: f32, t: f32) -> Pose {
+        let u = self.unit(sc) * if self.on.is_some() { self.place.k } else { 1.0 };
+        let flip = self.xf(sc, (self.x, self.y)).a.signum();
         let (_, stride) = gait(self.kind);
-        let pose = Pose {
+        Pose {
             t: t + self.age,
             seed: self.seed,
             poked: self.poked,
@@ -664,12 +670,226 @@ impl Thing {
             crouch: self.feet.crouch,
             moving: if self.held { 0.6 } else if self.on.is_some() { self.dangle.max(0.0) } else { smoothstep(0.0, stride * 0.4 * u, self.vx.abs()) },
             blink: self.blink > 0.0,
-            candles,
+            candles: 8,
             wave: self.wave.x.clamp(0.0, 1.1),
-            topper,
-        };
-        draw(ink, gpu, self.kind, &pose, pal);
+            topper: false,
+        }
     }
+
+    /// Where a part of it is this frame, on screen: its body (whatever its upper body
+    /// does as it walks, rocks or bobs) or, `head`, its head, for one that has one
+    /// that moves of its own accord.
+    pub fn part_xf(&self, sc: f32, t: f32, head: bool) -> Xf {
+        let pose = self.pose(sc, t);
+        let root = self.xf(sc, (self.x, self.y));
+        match head_xf(self.kind, &pose).filter(|_| head) {
+            Some(h) => root.then(&h),
+            None => root.then(&body_xf(self.kind, &pose)),
+        }
+    }
+
+    /// Where its near hand is this frame, on screen, if it has one.
+    pub fn hand(&self, sc: f32, t: f32, far: bool) -> Option<Xf> {
+        let pose = self.pose(sc, t);
+        hand_xf(self.kind, &pose, far).map(|h| self.xf(sc, (self.x, self.y)).then(&h))
+    }
+
+    /// Which hands it has that can hold things: none, the near one, or both.
+    pub fn hands(&self) -> u8 {
+        let p = Pose::default();
+        hand_xf(self.kind, &p, false).is_some() as u8 + hand_xf(self.kind, &p, true).is_some() as u8
+    }
+
+    /// Has a head that moves of its own accord (something can sit on it).
+    pub fn has_head(&self) -> bool {
+        head_xf(self.kind, &Pose::default()).is_some()
+    }
+}
+
+/// How the upper body of one that walks (or rocks) moves this frame, the same as its
+/// drawing moves it, in its sketch units.
+pub fn body_xf(kind: Deco, p: &Pose) -> Xf {
+    let still = 1.0 - p.moving;
+    let up = |y: f32| Xf { y, ..Xf::ID };
+    let sc = |k: f32| Xf { a: k, d: k, ..Xf::ID };
+    match kind {
+        Deco::Elf => {
+            let hop = every(p.t, 5.0, 0.45, p.seed) * 4.0 * still;
+            let bounce = walk_bob(p, 2.6) - if p.air { 1.0 } else { 0.0 } - hop - (p.t * 3.0).sin().abs() * 0.5 * still;
+            sc(1.15).then(&up(bounce))
+        }
+        Deco::Yeti => up(walk_bob(p, 1.8)),
+        Deco::Santa => up(walk_bob(p, 1.2)),
+        Deco::Penguin => {
+            let rock = (p.phase * TAU).sin() * 0.14 * p.moving + 0.04 * (p.t * 1.3).sin() * still;
+            up(-1.0 + p.crouch * 1.5).then(&rot(rock))
+        }
+        Deco::Nutcracker => up(walk_bob(p, 1.0)),
+        Deco::Goose => Xf { x: -4.0, y: -1.0, ..Xf::ID }.then(&rot((p.phase * TAU).sin() * 0.1 * p.moving)).then(&Xf { x: 4.0, y: 1.0 + walk_bob(p, 0.8), ..Xf::ID }),
+        Deco::Piper => up(walk_bob(p, 1.0)).then(&rot(0.05 * (p.t * 2.4).sin() * (1.0 - 0.5 * p.moving))),
+        Deco::Drummer => {
+            let beat = p.t * 2.2;
+            let bounce = ((beat * TAU).sin().max(0.0) + (-(beat * TAU).sin()).max(0.0)) * 0.3;
+            up(-bounce * 0.4 + walk_bob(p, 1.0))
+        }
+        Deco::Fox => up(walk_bob(p, 1.2)),
+        Deco::Gingerbread => up(-every(p.t + 3.0, 7.0, 0.4, p.seed + 1) * 2.5).then(&rot(0.05 * (p.t * 1.4).sin())),
+        Deco::Teddy => {
+            let (side, flop) = teddy_flop(p);
+            Xf { x: -side * 8.0 * flop, ..Xf::ID }.then(&rot(side * 1.15 * flop + 0.03 * (p.t * 0.9).sin())).then(&Xf { x: side * 8.0 * flop * 0.4, ..Xf::ID })
+        }
+        Deco::Bunny => {
+            let air = if p.air { 1.0 } else { 0.0 };
+            let lift = every(p.t, 8.0, 2.0, p.seed) * (1.0 - air);
+            up(p.crouch * 1.5).then(&rot(-0.35 * p.climb * air - 0.35 * lift))
+        }
+        Deco::Swan => up(-(0.4 * (p.t * 1.1).sin() + crate::trinkets::jiggle(p, 1.8, 9.0) * 1.2) * 0.3),
+        Deco::JackInBox => {
+            let boing = crate::trinkets::jiggle(p, 3.0, 9.0);
+            let air = if p.air { p.climb } else { 0.0 };
+            let lean = 0.05 * (p.t * 1.6).sin() + 0.1 * boing - 0.25 * air;
+            up(-16.0).then(&rot(lean)).then(&up(16.0))
+        }
+        Deco::Grinch => sc(1.2).then(&up(walk_bob(p, 1.6))).then(&rot(0.06 * p.moving + 0.03 * (p.t * 1.1).sin())),
+        Deco::RockingHorse => {
+            // it rolls along its rockers as it tips
+            let rock = 0.06 * (p.t * 1.6).sin() + 0.22 * crate::trinkets::jiggle(p, 3.0, 4.5);
+            let r = 34.0;
+            Xf { x: r * rock, y: -r, ..Xf::ID }.then(&rot(rock)).then(&up(r))
+        }
+        _ => Xf::ID,
+    }
+}
+
+/// Where the near hand of one with hands is this frame (the middle of its grip), the
+/// same as its drawing puts it, in its sketch units.
+pub fn hand_xf(kind: Deco, p: &Pose, far: bool) -> Option<Xf> {
+    let still = 1.0 - p.moving;
+    let body = body_xf(kind, p);
+    let arm = |sx: f32, sy: f32, a: f32, len: f32| body.then(&Xf { x: sx, y: sy, ..Xf::ID }).then(&rot(a)).then(&Xf { y: len, ..Xf::ID }).then(&rot(-a));
+    let at = |x: f32, y: f32| body.then(&Xf { x, y, ..Xf::ID });
+    // the far hands that are out in front, where something can be held
+    if far {
+        return Some(match kind {
+            Deco::Gingerbread => at(-9.0, -15.0 + 0.6 * (p.t * 1.4).sin()),
+            Deco::Teddy => at(-8.5, -13.5),
+            Deco::Nutcracker => {
+                let (_, fb) = crate::trinkets::strides(p);
+                at(-6.7 + fb * 1.8, -12.0)
+            }
+            _ => return None,
+        });
+    }
+    Some(match kind {
+        Deco::Gingerbread => {
+            let wave = if p.poked < 2.0 { (p.poked * 12.0).sin() * (1.0 - p.poked / 2.0) } else { every(p.t, 6.0, 1.4, p.seed) * (p.t * 9.0).sin() };
+            let a = -0.35 + wave * 0.6;
+            at(4.0 + 5.4 * a.cos(), -13.0 + 5.4 * a.sin() - 1.0)
+        }
+        Deco::Teddy => {
+            let (_, flop) = teddy_flop(p);
+            let paw = every(p.t, 8.0, 1.6, p.seed) * (1.0 - flop);
+            at(8.5 + paw * 2.0, -13.5 - paw * 5.0)
+        }
+        Deco::Penguin => {
+            let flap = if p.air { 0.9 } else if p.poked < 1.2 { (p.poked * 20.0).sin() * 0.5 + 0.5 } else { every(p.t, 6.0, 0.6, p.seed) * ((p.t * 22.0).sin() * 0.4 + 0.5) };
+            let a = 0.25 + flap;
+            at(-2.0 - a.sin() * 4.2, -11.5 + a.cos() * 4.2)
+        }
+        Deco::Angel => Xf { x: 0.0, y: -13.4, ..Xf::ID },
+        Deco::Elf => {
+            let swing = (p.phase * TAU).sin() * 0.5 * p.moving;
+            let rest = 0.35 + swing * 0.9 + 0.08 * (p.t * 2.0 + 1.0).sin() * still;
+            arm(2.0, -19.5, lerp(-rest, -2.5 + (p.t * 9.0).sin() * 0.35, p.wave), 7.2)
+        }
+        Deco::Yeti => {
+            let swing = (p.phase * TAU).sin() * 0.35 * p.moving;
+            let sway = 0.06 * (p.t * 1.9).sin() * still;
+            let scratch = every(p.t, 9.0, 2.2, p.seed) * still * (1.0 - p.wave);
+            let scratch_a = -2.9 + (p.t * 14.0).sin() * 0.12;
+            arm(6.0, -38.0, lerp(lerp(-0.1 + swing - sway, scratch_a, scratch), -2.6 + (p.t * 7.0).sin() * 0.3, p.wave), 21.0)
+        }
+        Deco::Santa => {
+            let swing = (p.phase * TAU).sin() * 0.4 * p.moving;
+            arm(5.0, -27.0, lerp(lerp(-0.2 + swing, -0.7, still * 0.6), -2.7 + (p.t * 8.0).sin() * 0.3, p.wave), 11.4)
+        }
+        Deco::Grinch => {
+            let rub = (p.t * 6.0).sin() * (1.0 - p.moving) * every(p.t, 7.0, 2.0, p.seed);
+            body.then(&Xf { x: 3.6 + rub, y: -15.4, ..Xf::ID })
+        }
+        Deco::Nutcracker => {
+            let (fa, _) = crate::trinkets::strides(p);
+            body.then(&Xf { x: 6.7 + fa * 1.8, y: -12.0, ..Xf::ID })
+        }
+        _ => return None,
+    })
+}
+
+/// Where the head of one whose head moves of its own accord is this frame (centred on
+/// it), the same as its drawing puts it, in its sketch units.
+pub fn head_xf(kind: Deco, p: &Pose) -> Option<Xf> {
+    let still = 1.0 - p.moving;
+    let at = |x: f32, y: f32, a: f32| body_xf(kind, p).then(&Xf { x, y, ..Xf::ID }).then(&rot(a));
+    Some(match kind {
+        Deco::Elf => at(1.0, -25.5, 0.08 * (p.t * 0.9).sin() * still + p.look * 0.05),
+        Deco::Yeti => at(2.0, -47.0, p.look * 0.12 + 0.05 * (p.t * 0.7).sin() * still),
+        Deco::Santa => at(2.0, -37.5, 0.06 * (p.t * 0.8).sin() * still),
+        Deco::Penguin => at(1.2, -19.0, p.look * 0.12 + 0.1 * every(p.t, 5.3, 1.5, p.seed + 4)),
+        Deco::Fox => at(7.6, -14.2, p.look * 0.08 + 0.12 * every(p.t, 5.5, 1.2, p.seed) * still),
+        Deco::Gingerbread => at(0.0, -19.5, 0.0),
+        Deco::Teddy => at(0.0, -24.5, 0.12 * (p.t * 0.7).sin() + p.look * 0.08),
+        Deco::Bunny => at(4.0, -11.6, 0.0),
+        Deco::Owl => at(0.0, -48.0, 0.25 * every(p.t, 7.0, 2.0, p.seed + 5)),
+        Deco::Angel => at(0.0, -23.4, 0.0),
+        Deco::Nutcracker => at(0.0, -26.2, 0.0),
+        Deco::Piper => at(0.0, -24.0, 0.0),
+        Deco::Drummer => at(0.0, -24.5, 0.0),
+        Deco::Grinch => at(1.2, -26.6, 0.0),
+        Deco::Goose => {
+            let dip = every(p.t, 6.5, 1.6, p.seed) + crate::trinkets::jiggle(p, 1.6, 8.0).abs();
+            at(2.4 + dip * 1.8, -21.4 + dip * 3.0, dip * 0.3)
+        }
+        Deco::Swan => at(8.6, -25.2 + (0.4 * (p.t * 1.1).sin() + crate::trinkets::jiggle(p, 1.8, 9.0) * 1.2) * 0.5, 0.0),
+        Deco::JackInBox => {
+            let boing = crate::trinkets::jiggle(p, 3.0, 9.0);
+            let air = if p.air { p.climb } else { 0.0 };
+            let ext = (7.0 + 0.6 * (p.t * 2.2).sin() + 4.0 * boing - 2.5 * air.max(0.0) + 4.0 * (-air).max(0.0) - 2.5 * p.crouch).max(2.0);
+            at(0.0, -16.0 - ext - 5.2, 0.0)
+        }
+        Deco::RockingHorse => at(11.6, -22.4, 0.5),
+        _ => return None,
+    })
+}
+
+/// How big the head is (its radius, in sketch units), for one with a head.
+pub fn head_r(kind: Deco) -> f32 {
+    match kind {
+        Deco::Elf => 4.8,
+        Deco::Yeti => 8.0,
+        Deco::Santa => 6.0,
+        Deco::Penguin => 5.2,
+        Deco::Fox => 3.8,
+        Deco::Gingerbread => 5.2,
+        Deco::Teddy => 7.2,
+        Deco::Bunny => 3.9,
+        Deco::Owl => 6.2,
+        Deco::Angel => 3.5,
+        Deco::Nutcracker => 3.8,
+        Deco::Piper => 4.2,
+        Deco::Drummer => 4.0,
+        Deco::Grinch => 5.0,
+        Deco::Goose => 3.0,
+        Deco::Swan => 2.6,
+        Deco::JackInBox => 4.6,
+        Deco::RockingHorse => 4.0,
+        _ => 5.0,
+    }
+}
+
+/// Which side a teddy flops over to when poked, and how far over it is.
+fn teddy_flop(p: &Pose) -> (f32, f32) {
+    let flop = if p.poked < 3.2 { smoothstep(0.0, 0.35, p.poked) * (1.0 - smoothstep(2.2, 3.2, p.poked)) } else { 0.0 };
+    (if hash(p.seed, 9) < 0.5 { -1.0 } else { 1.0 }, flop)
 }
 
 fn rot(a: f32) -> Xf {

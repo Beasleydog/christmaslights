@@ -2569,17 +2569,8 @@ fn layers(y: &Win, sc: f32) -> Vec<Layer> {
         Target::Man(id) => y.men.iter().any(|m| m.id == id && m.held),
         Target::Gift(id) => y.gifts.iter().any(|g| g.id == id && g.held),
     };
-    // each thing in a pile is drawn after what it sits on, and a carried pile in front
-    // of everything
-    let key = |t: Target, ground: u8| {
-        let (depth, base) = play::pile_of(y, t);
-        let up = if held(base) { 20 } else { 2 };
-        if depth == 0 && up == 2 {
-            ground
-        } else {
-            up + depth
-        }
-    };
+    // a carried thing goes in front of everything; the rest as they always are
+    let key = |t: Target, ground: u8| if held(t) { 20 } else { ground };
     for g in y.gifts.iter().filter(|g| shown(Target::Gift(g.id))) {
         let b = g.bottom();
         let rect = [g.x - g.w * 0.62, b - g.h() * 1.55, g.x + g.w * 0.62, if g.y0.is_nan() || g.on.is_some() { b } else { b.min(g.y0) }];
@@ -2597,8 +2588,25 @@ fn layers(y: &Win, sc: f32) -> Vec<Layer> {
         out.push((Layer { what: Target::Pet(p.id), rect: [p.x - hl, p.y - p.breed.height() * u, p.x + hl, p.y], live: !p.feet.busy() }, key(Target::Pet(p.id), 0)));
     }
     let area = |r: &[f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
-    out.sort_by(|a, b| a.1.cmp(&b.1).then(area(&b.0.rect).total_cmp(&area(&a.0.rect))));
-    out.into_iter().map(|l| l.0).collect()
+    // something sitting on something takes its place in the order: straight after what
+    // it's on, the whole pile wherever its bottom goes
+    let own: std::collections::HashMap<Target, (u8, f32)> = out.iter().map(|(l, k)| (l.what, (*k, area(&l.rect)))).collect();
+    let mut keyed: Vec<((u8, f32, u32, u8, f32), Layer)> = out
+        .into_iter()
+        .map(|(l, k)| {
+            let (depth, base) = play::pile_of(y, l.what);
+            let (bk, ba) = own.get(&base).copied().unwrap_or((k, area(&l.rect)));
+            let tie = match base {
+                Target::Thing(i) | Target::Pet(i) | Target::Man(i) | Target::Gift(i) => i,
+            };
+            ((bk, ba, tie, depth, area(&l.rect)), l)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        let (x, z) = (a.0, b.0);
+        x.0.cmp(&z.0).then(z.1.total_cmp(&x.1)).then(x.2.cmp(&z.2)).then(x.3.cmp(&z.3)).then(z.4.total_cmp(&x.4))
+    });
+    keyed.into_iter().map(|l| l.1).collect()
 }
 
 const POOF_TIME: f32 = 0.48;
@@ -2925,6 +2933,7 @@ fn draw_one(ink: &mut Ink, gpu: &Gpu, y: &Win, what: Target, sc: f32, line: f32,
         ink.halo = None;
     }
     draw_figure(ink, gpu, y, what, sc, line, pal, candles, shift);
+    play::draw_grip(ink, gpu, y, what, sc, line, shift);
 }
 
 #[allow(clippy::too_many_arguments)]

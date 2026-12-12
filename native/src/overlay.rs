@@ -348,6 +348,8 @@ pub struct App {
     sprite_key: (config::BulbStyle, u32, config::WireColor),
     hidden_for_fullscreen: bool,
     dirty: bool,
+    /// the yard's bulb marks (outlined, put in place of) as last drawn
+    bulbs_drawn: u32,
     pending_rebuild: Option<Instant>,
     start: Instant,
     tray_icon: HICON,
@@ -624,6 +626,15 @@ impl App {
             let n = (strip.len / sample).ceil() as usize + 1;
             let ys = (0..n).map(|i| sim.wire_at(i as f32 * sample).1).collect();
             crate::physics::publish_wire(strip.hwnd.0 as isize, strip.x as f32, strip.y as f32, sample, ys);
+            let hinges = (0..sim.bulbs.len())
+                .map(|i| {
+                    let ((pu, pv), _) = sim.bulb_pose(i);
+                    let (x, y) = side.to_win(w, pu, pv);
+                    (strip.x as f32 + x, strip.y as f32 + y)
+                })
+                .collect();
+            let len = self.sprites.get(&strip.dpi).map_or(14.0 * scale, |e| e.glass_c + e.glass_ry);
+            crate::physics::publish_bulbs(strip.hwnd.0 as isize, hinges, len);
         }
         let gpu = self.gpu.as_ref().unwrap();
         strip.wire = [a, b].iter().filter_map(|pts| gpu.polyline(pts).ok()).collect();
@@ -692,6 +703,8 @@ impl App {
         let t = self.time();
         let s = self.settings.clone();
         let palette = s.palette.colors(&s.custom_colors);
+        self.bulbs_drawn = crate::physics::bulb_gen();
+        let (outlined, replaced) = crate::physics::bulb_marks();
         let wire = s.wire_color.rgb();
         let mut failed = false;
         // make sure sprites exist for all DPIs before borrowing immutably
@@ -860,9 +873,25 @@ impl App {
                         let ((pu, pv), (du, dv)) = strip.sim.as_ref().unwrap().bulb_pose(i);
                         let (px, py) = strip.side.to_win(sw_, pu, pv);
                         let (dx, dy) = strip.side.dir_win(du, dv);
-                        Matrix3x2 { M11: dy, M12: -dx, M21: dx, M22: dy, M31: px, M32: py }
+                        // something from the yard hangs in this one's place: draw nothing
+                        let k = if replaced.contains(&(strip.hwnd.0 as isize, i)) { 0.0 } else { 1.0 };
+                        Matrix3x2 { M11: dy * k, M12: -dx * k, M21: dx * k, M22: dy * k, M31: px, M32: py }
                     })
                     .collect();
+                // the bulb the yard is about to put something in place of: a gold outline
+                if let Some((_, i)) = outlined.filter(|o| o.0 == strip.hwnd.0 as isize && o.1 < mats.len()) {
+                    let sp_ = &self.sprites[&strip.dpi];
+                    let m = &mats[i];
+                    let (k, c) = (1.32, sp_.glass_c);
+                    let grow = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: c * (1.0 - k) };
+                    dc.SetTransform(&mat_mul(&grow, m));
+                    brush.SetColor(&gfx::color(1.0, 0.843, 0.37, 1.0));
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    dc.FillOpacityMask(&sp.body.bmp, brush, Some(&sp.body.rect), None);
+                    dc.FillOpacityMask(&sp.top.bmp, brush, Some(&sp.top.rect), None);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    dc.SetTransform(&gfx::identity());
+                }
                 let state = &states[si];
                 // world transform for each sparkle: scale + spin, placed in the bulb's frame
                 let entry = &self.sprites[&strip.dpi];
@@ -1405,6 +1434,7 @@ pub fn run() {
             sprite_key: (config::BulbStyle::Classic, 0, config::WireColor::Green),
             hidden_for_fullscreen: false,
             dirty: true,
+            bulbs_drawn: u32::MAX,
             pending_rebuild: None,
             start: Instant::now(),
             tray_icon,
@@ -1601,6 +1631,10 @@ pub fn run() {
                 next_snow = now;
             }
             app.update_trash_feedback(false);
+            // the yard outlined a bulb or put something in a bulb's place
+            if crate::physics::bulb_gen() != app.bulbs_drawn {
+                app.dirty = true;
+            }
             // sleep until the next frame, housekeeping tick, or any message
             let mut wake = app.save_settings_at.map_or(next_house, |at| at.min(next_house));
             if app.gpu.is_none() && app.settings.anything_on() {

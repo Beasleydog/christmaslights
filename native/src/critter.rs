@@ -234,7 +234,7 @@ fn look(b: Breed, seed: u32, far: bool) -> Look {
 }
 
 /// Body frame for this pose, in the animal's root frame (feet on y = 0, facing +x).
-fn body_frame(b: Breed, p: &Pose) -> Xf {
+pub fn body_frame(b: Breed, p: &Pose) -> Xf {
     let dog = b.is_dog();
     let center = if dog { (0.0, -13.0) } else { (0.0, -24.0) };
     let tau = p.phase * TAU;

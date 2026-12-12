@@ -479,6 +479,71 @@ pub fn forget_wire(key: isize) {
     if let Ok(mut w) = WIRES.lock() {
         w.retain(|s| s.key != key);
     }
+    if let Ok(mut b) = BULBS.lock() {
+        b.retain(|s| s.0 != key);
+    }
+}
+
+/// Where each bulb of a top string hangs from, on screen, and how long a bulb is: so the
+/// yard can hang something in a bulb's place.
+static BULBS: std::sync::Mutex<Vec<(isize, Vec<(f32, f32)>, f32)>> = std::sync::Mutex::new(Vec::new());
+/// The bulb the yard is about to put something in place of (outlined), and the bulbs
+/// something hangs in place of (not drawn); bumped `BULB_GEN` when they change.
+static BULB_MARKS: std::sync::Mutex<(Option<(isize, usize)>, Vec<(isize, usize)>)> = std::sync::Mutex::new((None, Vec::new()));
+static BULB_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn publish_bulbs(key: isize, hinges: Vec<(f32, f32)>, len: f32) {
+    let Ok(mut b) = BULBS.lock() else { return };
+    b.retain(|s| s.0 != key);
+    b.push((key, hinges, len));
+}
+
+/// The bulb (string, index, screen hinge, length) whose glass is under screen point
+/// (`sx`, `sy`), on a string along the top of a monitor whose top is between `top0` and `top1`.
+pub fn bulb_under(sx: f32, sy: f32, top0: f32, top1: f32, slack: f32) -> Option<(isize, usize, (f32, f32), f32)> {
+    let w = WIRES.lock().ok()?;
+    let keys: Vec<isize> = w.iter().filter(|s| s.top >= top0 && s.top < top1).map(|s| s.key).collect();
+    drop(w);
+    let b = BULBS.lock().ok()?;
+    let mut best: Option<(f32, (isize, usize, (f32, f32), f32))> = None;
+    for (key, hinges, len) in b.iter().filter(|s| keys.contains(&s.0)) {
+        for (i, h) in hinges.iter().enumerate() {
+            let (cx, cy) = (h.0, h.1 + len * 0.5);
+            let (dx, dy) = ((sx - cx).abs(), (sy - cy).abs());
+            if dx < len * 0.45 + slack && dy < len * 0.75 + slack {
+                let d = dx + dy * 0.5;
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, (*key, i, *h, *len)));
+                }
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// The bulb hanging from exactly screen x `sx` (a thing put in a bulb's place), if any.
+pub fn bulb_at(sx: f32, top0: f32, top1: f32) -> Option<(isize, usize)> {
+    let w = WIRES.lock().ok()?;
+    let keys: Vec<isize> = w.iter().filter(|s| s.top >= top0 && s.top < top1).map(|s| s.key).collect();
+    drop(w);
+    let b = BULBS.lock().ok()?;
+    b.iter().filter(|s| keys.contains(&s.0)).find_map(|(key, hinges, _)| hinges.iter().position(|h| (h.0 - sx).abs() < 1.5).map(|i| (*key, i)))
+}
+
+pub fn mark_bulbs(outlined: Option<(isize, usize)>, hidden: Vec<(isize, usize)>) {
+    let Ok(mut m) = BULB_MARKS.lock() else { return };
+    if m.0 != outlined || m.1 != hidden {
+        *m = (outlined, hidden);
+        BULB_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn bulb_marks() -> (Option<(isize, usize)>, Vec<(isize, usize)>) {
+    BULB_MARKS.lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+pub fn bulb_gen() -> u32 {
+    BULB_GEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The wire's height on screen at screen x `sx`, for a string along the top of a

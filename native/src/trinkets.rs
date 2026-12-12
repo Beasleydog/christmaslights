@@ -245,7 +245,7 @@ fn spiral(cx: f32, cy: f32, r: f32, sx: f32, turns: f32, a0: f32, n: usize) -> V
 }
 
 /// A wobble that rings out over `len` seconds after a click, 0 at rest.
-fn jiggle(p: &Pose, len: f32, rate: f32) -> f32 {
+pub(crate) fn jiggle(p: &Pose, len: f32, rate: f32) -> f32 {
     if p.poked < len {
         (p.poked * rate).sin() * (1.0 - p.poked / len)
     } else {
@@ -255,7 +255,7 @@ fn jiggle(p: &Pose, len: f32, rate: f32) -> f32 {
 
 /// Where each foot is in a walk: (-1..1 swing for the far foot, near foot), held
 /// apart mid-jump.
-fn strides(p: &Pose) -> (f32, f32) {
+pub(crate) fn strides(p: &Pose) -> (f32, f32) {
     if p.air {
         (-0.6, 0.6)
     } else {

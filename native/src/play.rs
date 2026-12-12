@@ -20,9 +20,15 @@
 use super::*;
 use crate::decor::Mount;
 
-/// Sitting wherever it was put (`dx`, `dy`: where on what it sits, in what it sits on's
-/// own units, as if it faced right; `to2` 1: it faces the other way to what it's on).
+/// Sitting wherever it was put, on the body of what it's on (`dx`, `dy`: where, in that
+/// body's own units; `to2` 1: it faces the other way to what it's on).
 pub const FREE: u8 = 0;
+/// The same, but on its head, moving as the head moves (bobbing, grazing, looking).
+pub const HEAD: u8 = 20;
+/// Held in its (near, or a snowman's left) hand, by where you'd hold it, or a dog's
+/// mouth; and a snowman's other hand.
+pub const HAND: u8 = 21;
+pub const HAND2: u8 = 22;
 /// hanging from the string of lights (`dx`: where along it, a share of the width)
 pub const HANG: u8 = 12;
 /// sitting on the string of lights (a bird)
@@ -38,7 +44,7 @@ const ON_LIGHTS: u8 = 4;
 /// A saved mount this version understands (older builds had special spots: those
 /// things just come back down on the snow).
 pub fn restorable(m: &Mount) -> bool {
-    m.kind <= ON_LIGHTS && matches!(m.spot, FREE | HANG | SIT) && (m.kind == ON_LIGHTS) == (m.spot != FREE)
+    m.kind <= ON_LIGHTS && matches!(m.spot, FREE | HEAD | HAND | HAND2 | HANG | SIT) && (m.kind == ON_LIGHTS) == matches!(m.spot, HANG | SIT)
 }
 
 fn kind_of(t: Target) -> u8 {
@@ -103,58 +109,199 @@ fn restless(t: Target, y: &Win) -> bool {
 
 // ---- where things are ---------------------------------------------------------------
 
-/// Something's footing on screen, for others to sit in: feet, facing and tilt.
-#[derive(Clone, Copy)]
-struct Frame {
-    x: f32,
-    y: f32,
-    flip: f32,
-    rot: f32,
+fn rot(a: f32) -> Xf {
+    let (s, c) = a.sin_cos();
+    Xf { a: c, b: s, c: -s, d: c, x: 0.0, y: 0.0 }
 }
 
-impl Frame {
-    /// A point given in this frame's units (as if it faced right), on screen.
-    fn out(&self, lx: f32, ly: f32, sc: f32) -> (f32, f32) {
-        let (s, c) = self.rot.sin_cos();
-        let (px, py) = (self.flip * lx * sc, ly * sc);
-        (self.x + px * c - py * s, self.y + px * s + py * c)
-    }
-    /// A point on screen, in this frame's units.
-    fn local(&self, x: f32, y: f32, sc: f32) -> (f32, f32) {
-        let (s, c) = self.rot.sin_cos();
-        let (dx, dy) = (x - self.x, y - self.y);
-        let (px, py) = (dx * c + dy * s, -dx * s + dy * c);
-        (px / (self.flip * sc), py / sc)
-    }
+fn at(x: f32, y: f32) -> Xf {
+    Xf { x, y, ..Xf::ID }
 }
 
-fn frame(y: &Win, t: Target, sc: f32) -> Option<Frame> {
+fn inverse(m: &Xf) -> Xf {
+    let det = m.a * m.d - m.b * m.c;
+    let det = if det.abs() < 1e-6 { 1e-6f32.copysign(det) } else { det };
+    Xf { a: m.d / det, b: -m.b / det, c: -m.c / det, d: m.a / det, x: (m.c * m.y - m.d * m.x) / det, y: (m.b * m.x - m.a * m.y) / det }
+}
+
+/// Which way a frame faces (-1 mirrored), and how far it's turned.
+fn facing_and_turn(m: &Xf) -> (f32, f32) {
+    let f = if m.a * m.d - m.b * m.c < 0.0 { -1.0 } else { 1.0 };
+    (f, (m.b * f).atan2(m.a * f))
+}
+
+/// An animal's root on screen, tipped as it's tipped.
+fn pet_root(y: &Win, p: &Pet, sc: f32) -> (Xf, critter::Pose) {
+    let (root, pose) = pet_pose(p, y.t, sc, (0.0, 0.0));
+    (at(p.x, p.y).then(&rot(p.rot)).then(&root), pose)
+}
+
+/// The middle of a snowman's head, from its feet (px), and the head's tilt.
+fn man_head(m: &Man) -> ((f32, f32), f32) {
+    let shrink = 1.0 - 0.3 * m.melt;
+    let r = [m.r[0] * shrink, m.r[1] * shrink, m.r[2] * shrink];
+    let c = snowman::centres(r, &m.parts, m.melt);
+    ((c[2].0, c[2].1 + m.pop.x), m.tilt.x)
+}
+
+/// A part of something on screen, for what sits on it to move with: its body (whatever
+/// its upper body does as it walks, rocks, bobs or turns), or its head.
+fn part_frame(y: &Win, t: Target, part: u8, sc: f32) -> Option<Xf> {
+    let head = part == HEAD;
+    let hand = matches!(part, HAND | HAND2);
     Some(match t {
         Target::Thing(id) => {
             let th = y.things.iter().find(|t| t.id == id)?;
-            let xf = th.xf(sc, (th.x, th.y));
-            let mut rot = th.wob.x.clamp(-0.6, 0.6) * 0.18 + if th.on.is_some() { th.place.rot } else { 0.0 };
-            if th.kind == Deco::RockingHorse {
-                // it rocks, and whatever's on it with it
-                rot += 0.06 * ((y.t + th.age) * 1.6).sin();
+            if hand {
+                th.hand(sc, y.t, part == HAND2)?
+            } else {
+                th.part_xf(sc, y.t, head)
             }
-            Frame { x: th.x, y: th.y, flip: xf.a.signum(), rot }
         }
         Target::Pet(id) => {
             let p = y.pets.iter().find(|p| p.id == id)?;
-            let (root, _) = pet_pose(p, y.t, sc, (p.x, p.y));
-            let (x, yy) = root.apply(0.0, 0.0);
-            Frame { x, y: yy, flip: root.a.signum(), rot: p.rot }
+            let (root, pose) = pet_root(y, p, sc);
+            if hand {
+                // a dog carries it in its mouth
+                if !p.breed.is_dog() {
+                    return None;
+                }
+                root.then(&critter::head_xf(p.breed, &pose)).then(&at(5.5, 2.6))
+            } else {
+                root.then(&if head { critter::head_xf(p.breed, &pose) } else { critter::body_frame(p.breed, &pose) })
+            }
         }
         Target::Man(id) => {
             let m = y.men.iter().find(|m| m.id == id)?;
-            Frame { x: m.x, y: m.y, flip: 1.0, rot: m.lean.x }
+            let root = at(m.x, m.y).then(&rot(m.lean.x));
+            if head {
+                let (c, tilt) = man_head(m);
+                root.then(&at(c.0, c.1)).then(&rot(tilt))
+            } else if hand {
+                let h = man_hand(m, y.t, part == HAND2);
+                root.then(&at(h.0, h.1))
+            } else {
+                root
+            }
         }
         Target::Gift(id) => {
+            if hand {
+                return None;
+            }
             let g = y.gifts.iter().find(|g| g.id == id)?;
-            Frame { x: g.x, y: g.bottom(), flip: 1.0, rot: g.rot }
+            at(g.x, g.bottom()).then(&rot(g.rot)).then(&Xf { a: sc, d: sc, ..Xf::ID })
         }
     })
+}
+
+/// Where a snowman's hand is, from its feet (px, before it leans), the same as its
+/// drawing puts it: its left one, or `right` (the one it waves).
+fn man_hand(m: &Man, t: f32, right: bool) -> (f32, f32) {
+    let shrink = 1.0 - 0.3 * m.melt;
+    let r = [m.r[0] * shrink, m.r[1] * shrink, m.r[2] * shrink];
+    let c = snowman::centres(r, &m.parts, m.melt);
+    let side = if right { 1.0 } else { -1.0 };
+    let ang = if right { 0.35 + m.wave.x.clamp(0.0, 1.2) * (0.75 + 0.32 * (t * 9.0).sin()) } else { 0.42 + 0.06 * (t * 0.7 + m.parts.seed as f32).sin() };
+    let len = r[1] * 1.25;
+    let (bx, by) = (c[1].0 + side * r[1] * 0.8, c[1].1 - r[1] * 0.12);
+    let (sa, ca) = ang.sin_cos();
+    (bx + side * ca * len, by - sa * len)
+}
+
+fn is_hat(k: Deco) -> bool {
+    matches!(k, Deco::KnitHat | Deco::SantaHat | Deco::ElfHat)
+}
+
+/// How big the head of `host` is, in its head frame's units.
+fn head_size(y: &Win, host: Target) -> f32 {
+    match host {
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id).map_or(5.0, |t| decor::head_r(t.kind)),
+        Target::Pet(id) => y.pets.iter().find(|p| p.id == id).map_or(5.5, |p| if p.breed.is_dog() { 5.0 } else { 5.5 }),
+        Target::Man(id) => y.men.iter().find(|m| m.id == id).map_or(10.0, |m| m.r[2] * (1.0 - 0.3 * m.melt)),
+        Target::Gift(_) => 5.0,
+    }
+}
+
+/// Where you'd hold a thing (or a present): from its feet, px, as if it faced right
+/// and were drawn at size `k`.
+fn hold_point(y: &Win, t: Target, sc: f32, k: f32) -> Option<(f32, f32)> {
+    match t {
+        Target::Thing(id) => {
+            let th = y.things.iter().find(|t| t.id == id)?;
+            let u = th.unit(sc) * k;
+            let (gx, gy) = thing_grip(th.kind);
+            // ones with a loop or a top are held by it; the rest round the middle
+            let by_top = matches!(th.kind, Deco::Lantern | Deco::JingleBell | Deco::Stocking | Deco::Ornament | Deco::StarOrnament);
+            let gy = if gx == 0.0 && !by_top { gy * 0.55 } else { gy };
+            Some((gx * u, gy * u))
+        }
+        Target::Gift(id) => y.gifts.iter().find(|g| g.id == id).map(|g| (0.0, -g.h() * 1.22)),
+        _ => None,
+    }
+}
+
+/// How big a thing is drawn on what it's on, so it fits: a hat about the size of the
+/// head it's on, something held about half the height of what holds it, something
+/// big on something small a little smaller. Never bigger than it is.
+fn fit(y: &Win, child: Target, host: Target, part: u8, sc: f32) -> f32 {
+    let Target::Thing(id) = child else { return 1.0 };
+    let Some(th) = y.things.iter().find(|t| t.id == id) else { return 1.0 };
+    let u = th.unit(sc);
+    let (hw, h) = th.kind.size();
+    let (cw, ch) = (hw * 2.0 * u, h * u);
+    let host_h = rect(y, host, sc).map_or(ch, |r| r[3] - r[1]);
+    match part {
+        HEAD => {
+            let head = match host {
+                Target::Thing(hid) => y.things.iter().find(|t| t.id == hid).map_or(6.0 * sc, |t| decor::head_r(t.kind) * 1.1 * t.unit(sc)),
+                Target::Pet(pid) => y.pets.iter().find(|p| p.id == pid).map_or(6.0 * sc, |p| if p.breed.is_dog() { 6.0 } else { 6.5 } * sc * p.size()),
+                Target::Man(mid) => y.men.iter().find(|m| m.id == mid).map_or(10.0 * sc, |m| m.r[2]),
+                Target::Gift(_) => 10.0 * sc,
+            };
+            (head * if is_hat(th.kind) { 2.2 } else { 1.8 } / cw).clamp(0.3, 1.0)
+        }
+        HAND | HAND2 => (host_h * 0.5 / ch.max(cw * 0.8)).clamp(0.4, 1.0),
+        _ => (host_h * 1.3 / ch).clamp(0.75, 1.0),
+    }
+}
+
+/// Which part of `host` something put down at `f` goes on: a hand if where you'd hold it
+/// is at a hand, the head if it's put on (or right by) the head, else the body.
+fn part_at(y: &Win, host: Target, child: Target, f: (f32, f32), sc: f32) -> u8 {
+    if let Some(g) = hold_point(y, child, sc, fit(y, child, host, HAND, sc)) {
+        let f2 = (f.0 + g.0 * facing(y, child), f.1 + g.1);
+        let reach = match host {
+            Target::Man(id) => y.men.iter().find(|m| m.id == id).map_or(0.0, |m| m.r[1] * 0.6),
+            Target::Pet(id) => y.pets.iter().find(|p| p.id == id).map_or(0.0, |p| 7.0 * sc * p.size()),
+            _ => 8.0 * sc * decor::UNIT,
+        };
+        let n = match host {
+            Target::Man(_) => 2,
+            Target::Thing(id) => y.things.iter().find(|t| t.id == id).map_or(0, |t| t.hands()),
+            _ => 1,
+        };
+        let hands = &[HAND, HAND2][..n as usize];
+        let best = hands
+            .iter()
+            .filter_map(|&h| part_frame(y, host, h, sc).map(|x| (h, (x.x - f2.0).hypot(x.y - f2.1))))
+            .filter(|c| c.1 < reach)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((h, _)) = best {
+            return h;
+        }
+    }
+    let near = |reach: f32| part_frame(y, host, HEAD, sc).is_some_and(|h| (h.x - f.0).hypot(h.y - f.1) < reach);
+    let on_head = match host {
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id).is_some_and(|t| t.has_head() && near(11.0 * t.unit(sc))),
+        Target::Pet(id) => y.pets.iter().find(|p| p.id == id).is_some_and(|p| near(10.0 * sc * p.size())),
+        Target::Man(id) => y.men.iter().find(|m| m.id == id).is_some_and(|m| near(m.r[2] * 1.9)),
+        Target::Gift(_) => false,
+    };
+    if on_head {
+        HEAD
+    } else {
+        FREE
+    }
 }
 
 /// Where something's feet are (the bottom of a present).
@@ -453,8 +600,16 @@ pub fn candidate(y: &Win, t: Target, sc: f32, stack: bool) -> Option<Snap> {
     let wire = wire_at(&y.play, hook.0, sc);
     let near = hook.1 - (wire.1 + if perches(t, y) { 0.0 } else { HOOK * sc });
     if near.abs() < 40.0 * sc {
-        let spot = if perches(t, y) { SIT } else { HANG };
-        return Some(Snap { to: 0, kind: ON_LIGHTS, spot, at: (hook.0, wire.1) });
+        if perches(t, y) {
+            return Some(Snap { to: 0, kind: ON_LIGHTS, spot: SIT, at: (hook.0, wire.1) });
+        }
+        // put over a bulb, it hangs in that bulb's place
+        let p = &y.play;
+        let (top0, top1) = (p.origin.1 - 2.0, p.origin.1 + p.size.1 * 0.5);
+        if let Some((_, _, h, _)) = crate::physics::bulb_under(p.origin.0 + hook.0, p.origin.1 + hook.1, top0, top1, 5.0 * sc) {
+            return Some(Snap { to: 0, kind: ON_LIGHTS, spot: HANG, at: (h.0 - p.origin.0, h.1 - p.origin.1) });
+        }
+        return Some(Snap { to: 0, kind: ON_LIGHTS, spot: HANG, at: (hook.0, wire.1) });
     }
     if !stack {
         return None;
@@ -502,10 +657,17 @@ pub fn attach(y: &mut Win, t: Target, s: Snap, rng: &mut Rng, pal: &[Rgba], sc: 
         Mount { to: 0, kind: ON_LIGHTS, spot: s.spot, dx: s.at.0 / w, dy: 0.0, to2: 0 }
     } else {
         let Some(host) = host_of(&Mount { to: s.to, kind: s.kind, spot: FREE, dx: 0.0, dy: 0.0, to2: 0 }) else { return };
-        let (Some(fr), Some(f)) = (frame(y, host, sc), feet(y, t)) else { return };
-        let (dx, dy) = fr.local(f.0, f.1, sc);
-        let turned = facing(y, t) * fr.flip < 0.0;
-        Mount { to: s.to, kind: s.kind, spot: FREE, dx, dy, to2: turned as u32 }
+        let Some(f) = feet(y, t) else { return };
+        let part = part_at(y, host, t, f, sc);
+        let Some(fr) = part_frame(y, host, part, sc) else { return };
+        let (mut dx, mut dy) = inverse(&fr).apply(f.0, f.1);
+        // a hat goes on properly: on the crown, pulled down a little
+        if part == HEAD && matches!(t, Target::Thing(id) if y.things.iter().any(|o| o.id == id && is_hat(o.kind))) {
+            let r = head_size(y, host);
+            (dx, dy) = (0.0, -r * 0.55);
+        }
+        let turned = facing(y, t) * facing_and_turn(&fr).0 < 0.0;
+        Mount { to: s.to, kind: s.kind, spot: part, dx, dy, to2: turned as u32 }
     };
     match t {
         Target::Thing(id) => {
@@ -604,14 +766,25 @@ fn place_mounts(y: &mut Win, sc: f32, rng: &mut Rng) {
         let spot = if on.kind == ON_LIGHTS {
             hang(y, t, on, sc, rng).map(|h| (h.at, h.rot, None, h.kick))
         } else {
-            // wherever what it's on is (even while that's being carried)
-            host_of(&on).filter(|&h| h != t).and_then(|h| frame(y, h, sc)).map(|fr| {
-                let at = fr.out(on.dx, on.dy, sc);
-                let turn = fr.flip * if on.to2 == 1 { -1.0 } else { 1.0 };
-                (at, fr.rot, Some(turn), 0.0)
+            // wherever the part of what it's on is (even while that's being carried)
+            host_of(&on).filter(|&h| h != t).and_then(|h| Some((h, part_frame(y, h, on.spot, sc)?))).map(|(h, fr)| {
+                let (flip, turn) = facing_and_turn(&fr);
+                let face = flip * if on.to2 == 1 { -1.0 } else { 1.0 };
+                let k = fit(y, t, h, on.spot, sc);
+                let feet = match hold_point(y, t, sc, k).filter(|_| matches!(on.spot, HAND | HAND2)) {
+                    // held: where you'd hold it is in the hand, upright as the body is
+                    Some(g) => {
+                        let (s, c) = turn.sin_cos();
+                        let g = (g.0 * face, g.1);
+                        (fr.x - (g.0 * c - g.1 * s), fr.y - (g.0 * s + g.1 * c))
+                    }
+                    None => fr.apply(on.dx, on.dy),
+                };
+                (feet, turn, Some(face), -k)
             })
         };
         match spot {
+            // (a negative kick carries how big it's drawn there)
             Some((at, rot, turn, kick)) => put(y, t, at, rot, turn, kick),
             None => drop_off(y, t, sc),
         }
@@ -626,18 +799,23 @@ fn put(y: &mut Win, t: Target, at: (f32, f32), rot: f32, turn: Option<f32>, kick
     match t {
         Target::Thing(id) => {
             if let Some(th) = y.things.iter_mut().find(|th| th.id == id) {
+                // it turns round with what it's on (a hat with the head it's on)
                 let flip = match turn {
-                    Some(f) if th.kind.moves() => {
-                        th.dir = f;
+                    Some(f) => {
+                        if th.kind.moves() {
+                            th.dir = f;
+                        }
                         f
                     }
-                    _ if th.kind.moves() => th.dir.signum(),
-                    _ => 1.0,
+                    None if th.kind.moves() => th.dir.signum(),
+                    None => 1.0,
                 };
-                th.place = decor::Place { x: at.0, y: at.1, k: 1.0, rot, flip };
+                let k = if kick < 0.0 { -kick } else { 1.0 };
+                th.place.k += (k - th.place.k) * (1.0 - (-dt * 12.0).exp());
+                th.place = decor::Place { rot, flip, ..th.place };
                 th.x = at.0;
                 th.y = at.1;
-                th.dangle = kick;
+                th.dangle = kick.max(0.0);
             }
         }
         Target::Pet(id) => {
@@ -803,6 +981,7 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, _puffs: &mut Vec<Puff
             *lively = true;
         }
     }
+    mark_bulbs(y);
     for e in &mut y.play.marks {
         e.age += c.dt;
     }
@@ -812,7 +991,78 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, _puffs: &mut Vec<Puff
     }
 }
 
+/// Tell the lights which bulb would be put in place of (outlined) and which have
+/// something hanging in their place (hidden till it's taken down).
+fn mark_bulbs(y: &Win) {
+    let p = &y.play;
+    let (top0, top1) = (p.origin.1 - 2.0, p.origin.1 + p.size.1 * 0.5);
+    let bulb = |x: f32| crate::physics::bulb_at(p.origin.0 + x, top0, top1);
+    let outlined = p.snap.iter().chain(p.demo_snap.iter()).find(|s| s.kind == ON_LIGHTS && s.spot == HANG).and_then(|s| bulb(s.at.0));
+    let w = p.size.0.max(1.0);
+    let hung = y
+        .things
+        .iter()
+        .filter(|t| !t.held)
+        .filter_map(|t| t.on)
+        .chain(y.pets.iter().filter(|q| !q.held).filter_map(|q| q.on))
+        .chain(y.men.iter().filter(|m| !m.held).filter_map(|m| m.on))
+        .chain(y.gifts.iter().filter(|g| !g.held).filter_map(|g| g.on));
+    let mut hidden: Vec<(isize, usize)> = hung.filter(|m| m.kind == ON_LIGHTS && m.spot == HANG).filter_map(|m| bulb(m.dx * w)).collect();
+    hidden.sort();
+    hidden.dedup();
+    crate::physics::mark_bulbs(outlined, hidden);
+}
+
 // ---- drawing ---------------------------------------------------------------------------
+
+/// The fingers of whatever holds `what` drawn over it, so it's held, not stuck on.
+pub fn draw_grip(ink: &mut Ink, gpu: &Gpu, y: &Win, what: Target, sc: f32, line: f32, shift: (f32, f32)) {
+    let Some(on) = mount_of(y, what).filter(|m| matches!(m.spot, HAND | HAND2)) else { return };
+    let Some(host) = host_of(&on) else { return };
+    if !shown(y, host) {
+        return;
+    }
+    let Some(fr) = part_frame(y, host, on.spot, sc) else { return };
+    let fr = at(shift.0, shift.1).then(&fr);
+    let skin = hex(decor::SKIN);
+    match host {
+        Target::Thing(id) => {
+            let Some(th) = y.things.iter().find(|t| t.id == id) else { return };
+            ink.begin(fr, hex(0x24170f), line, 1.0);
+            match th.kind {
+                Deco::Elf => ink.circle(0.0, 0.0, 1.6, skin),
+                Deco::Santa => {
+                    ink.rect(-2.6, -3.2, 5.2, 2.0, 0.8, hex(0xfbfaf6));
+                    ink.circle(0.0, 0.0, 2.3, hex(0x17171c));
+                }
+                Deco::Yeti => ink.ell(0.0, 0.0, 4.0, 3.3, hex(0xf1f5fb)),
+                Deco::Grinch => ink.circle(0.0, 0.0, 1.4, hex(0x86b33c)),
+                Deco::Nutcracker => ink.circle(0.0, 0.4, 1.5, skin),
+                Deco::Gingerbread => ink.circle(0.0, 0.0, 2.3, hex(0xb8743c)),
+                Deco::Angel => ink.circle(0.0, 0.0, 1.5, skin),
+                Deco::Penguin => ink.ell(0.0, 0.0, 1.6, 2.2, hex(0x1d2129)),
+                Deco::Teddy => {
+                    let fur = hex(crate::trinkets::pick(&th.pose(sc, y.t), &crate::trinkets::TEDDY_FUR));
+                    ink.ell(0.0, 0.0, 2.6, 2.8, fur);
+                }
+                _ => return,
+            }
+            ink.flush(gpu);
+        }
+        Target::Man(_) => {
+            // twiggy fingers curled round it
+            let r = y.men.iter().find(|m| Target::Man(m.id) == host).map_or(10.0, |m| m.r[1]);
+            let w = (r * 0.11).max(1.2);
+            ink.begin(fr, hex(0x24170f), line * 0.6, 1.0);
+            let side = if on.spot == HAND2 { 1.0 } else { -1.0 };
+            let twig = hex(0x5b3a24);
+            ink.line(-side * r * 0.22, -r * 0.05, side * r * 0.12, -r * 0.16, w, twig);
+            ink.line(-side * r * 0.22, r * 0.12, side * r * 0.14, r * 0.04, w * 0.9, twig);
+            ink.flush(gpu);
+        }
+        _ => {}
+    }
+}
 
 /// The little gold hooks things hang from the lights by.
 pub fn draw_hooks(ink: &mut Ink, gpu: &Gpu, y: &Win, sc: f32) {
@@ -872,7 +1122,8 @@ pub fn draw_front(ink: &mut Ink, gpu: &Gpu, y: &Win, c: &Ctx, _pal: &[Rgba]) {
     }
     ink.begin(Xf::ID, hex(0x24170f), 1.25 * sc, 1.0);
     // where it would go: a soft glow, pulsing (a ring around it on the lights)
-    for s in snaps.iter().filter(|s| s.kind == ON_LIGHTS) {
+    let (top0, top1) = (p.origin.1 - 2.0, p.origin.1 + p.size.1 * 0.5);
+    for s in snaps.iter().filter(|s| s.kind == ON_LIGHTS && !(s.spot == HANG && crate::physics::bulb_at(p.origin.0 + s.at.0, top0, top1).is_some())) {
         let pulse = 0.5 + 0.5 * (y.t * 7.0).sin();
         let gold = hex(0xffe08a);
         ink.glow(s.at.0, s.at.1, 22.0 * sc, gold, 0.5 + 0.25 * pulse);
@@ -885,6 +1136,34 @@ pub fn draw_front(ink: &mut Ink, gpu: &Gpu, y: &Win, c: &Ctx, _pal: &[Rgba]) {
             })
             .collect();
         ink.path(&ring, 1.6 * sc, alpha(gold, 0.95));
+    }
+    // the head or hand it would go on, lit up
+    let carried = y.drag.as_ref().map(|d| d.target).or(p.demo.as_ref().map(|d| d.what));
+    for s in snaps.iter().filter(|s| s.kind != ON_LIGHTS) {
+        let (Some(child), Some(host)) = (carried, host_of(&Mount { to: s.to, kind: s.kind, spot: FREE, dx: 0.0, dy: 0.0, to2: 0 })) else { continue };
+        let Some(f) = feet(y, child) else { continue };
+        let part = part_at(y, host, child, f, sc);
+        if part == FREE {
+            continue;
+        }
+        let Some(fr) = part_frame(y, host, part, sc) else { continue };
+        let r = match (host, part) {
+            (Target::Man(id), HEAD) => y.men.iter().find(|m| m.id == id).map_or(8.0, |m| m.r[2] * (1.0 - 0.3 * m.melt)),
+            (Target::Man(id), _) => y.men.iter().find(|m| m.id == id).map_or(3.0, |m| m.r[1] * 0.28),
+            (_, HEAD) => head_size(y, host),
+            (Target::Pet(_), _) => 3.2,
+            _ => 2.8,
+        };
+        let pulse = 0.5 + 0.5 * (y.t * 7.0).sin();
+        let gold = hex(0xffd75e);
+        ink.flush(gpu);
+        ink.begin(fr, hex(0x24170f), 1.25 * sc, 1.0);
+        ink.glow(0.0, 0.0, r * 2.4, gold, 0.55 + 0.25 * pulse);
+        ink.details(true);
+        ink.circle(0.0, 0.0, r * 1.08, alpha(gold, 0.5 + 0.15 * pulse));
+        ink.details(false);
+        ink.flush(gpu);
+        ink.begin(Xf::ID, hex(0x24170f), 1.25 * sc, 1.0);
     }
     for e in &p.marks {
         let Some(base) = top_of(y, e.on, sc) else { continue };
@@ -920,6 +1199,10 @@ enum Goal {
     On(Target, f32, f32),
     /// on an animal's back
     Back(Target),
+    /// on someone's head
+    Head(Target),
+    /// in someone's hand (`true`: a snowman's other hand)
+    Hand(Target, bool),
     /// up on the string of lights, at this share of the width
     Wire(f32),
 }
@@ -960,7 +1243,7 @@ pub struct Stage {
     carry: Option<(Target, (f32, f32), f32, f32)>,
 }
 
-pub const SCENES: [(&str, &str); 11] = [
+pub const SCENES: [(&str, &str); 14] = [
     ("hang", "Hang things on the string of lights (birds sit on it)"),
     ("hang-all", "Anything hangs: each by where you'd hook it"),
     ("wriggle", "The ones that walk kick and wriggle up there"),
@@ -970,6 +1253,9 @@ pub const SCENES: [(&str, &str); 11] = [
     ("riders", "Riders on the sled, the train and the rocking horse"),
     ("animal-riders", "Riders on the reindeer, the moose, the dog and the yeti"),
     ("anything", "Animals and snowmen go on things too"),
+    ("on-the-move", "Hats and riders stay put on things that move"),
+    ("hands", "Things held in hands (and a dog's mouth)"),
+    ("more-hands", "Gingerbread, teddy, angel, nutcracker and penguin hold things"),
     ("carry", "Pick up the bottom of a pile and it all comes along"),
     ("tidy", "A crowded yard, tidied up"),
 ];
@@ -1187,6 +1473,67 @@ fn set_out(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, n:
             let gift = put_gift(sh, y, rng, sc, x(340.0));
             vec![Wait(1.2), Drag(dog, Top(igloo)), Drag(man, On(house, -8.0, -34.0)), Drag(gift, Top(fire)), Wait(3.0)]
         }
+        "on-the-move" => {
+            let elf = thing!(Deco::Elf, -320.0);
+            let pen = thing!(Deco::Penguin, -160.0);
+            let santa = thing!(Deco::Santa, 0.0);
+            let deer = put_pet(sh, y, pile, rng, sc, Breed::Reindeer, x(170.0));
+            let dog = put_pet(sh, y, pile, rng, sc, Breed::BlackDog, x(340.0));
+            let a = thing!(Deco::SantaHat, -240.0);
+            let b = thing!(Deco::KnitHat, -80.0);
+            let bird = thing!(Deco::Cardinal, 80.0);
+            let e = thing!(Deco::ElfHat, 260.0);
+            let ted = thing!(Deco::Teddy, 420.0);
+            vec![Wait(1.0), Drag(a, Head(elf)), Drag(b, Head(pen)), Drag(bird, Head(santa)), Drag(e, Head(deer)), Drag(ted, Back(dog)), Wait(9.0)]
+        }
+        "hands" => {
+            let santa = thing!(Deco::Santa, -330.0);
+            let elf = thing!(Deco::Elf, -170.0);
+            let man = put_man(sh, y, pile, rng, sc, x(10.0), true);
+            let dog = put_pet(sh, y, pile, rng, sc, Breed::BlackDog, x(190.0));
+            let yeti = thing!(Deco::Yeti, 350.0);
+            let a = thing!(Deco::Lantern, -250.0);
+            let b = thing!(Deco::CandyCane, -90.0);
+            let c1 = thing!(Deco::Cocoa, 90.0);
+            let c2 = thing!(Deco::JingleBell, -40.0);
+            let d = thing!(Deco::Stocking, 270.0);
+            let e = thing!(Deco::Teddy, 430.0);
+            vec![
+                Wait(1.0),
+                Drag(a, Hand(santa, false)),
+                Drag(b, Hand(elf, false)),
+                Drag(c1, Hand(man, false)),
+                Drag(c2, Hand(man, true)),
+                Drag(d, Hand(dog, false)),
+                Drag(e, Hand(yeti, false)),
+                Wait(7.0),
+            ]
+        }
+        "more-hands" => {
+            let gb = thing!(Deco::Gingerbread, -330.0);
+            let ted = thing!(Deco::Teddy, -170.0);
+            let angel = thing!(Deco::Angel, -10.0);
+            let nut = thing!(Deco::Nutcracker, 150.0);
+            let pen = thing!(Deco::Penguin, 310.0);
+            let a = thing!(Deco::CandyCane, -250.0);
+            let b = thing!(Deco::Lollipop, -400.0);
+            let c = thing!(Deco::Ornament, -90.0);
+            let d = thing!(Deco::StarOrnament, 70.0);
+            let e = thing!(Deco::Lantern, 230.0);
+            let f = thing!(Deco::JingleBell, 400.0);
+            let h = thing!(Deco::SantaHat, 470.0);
+            vec![
+                Wait(1.0),
+                Drag(a, Hand(gb, false)),
+                Drag(b, Hand(gb, true)),
+                Drag(c, Hand(ted, false)),
+                Drag(d, Hand(angel, false)),
+                Drag(e, Hand(nut, true)),
+                Drag(f, Hand(pen, false)),
+                Drag(h, Head(ted)),
+                Wait(7.0),
+            ]
+        }
         "carry" => {
             let fort = thing!(Deco::SnowFort, -150.0);
             let pres = thing!(Deco::Presents, 0.0);
@@ -1367,8 +1714,27 @@ fn demo_goal(y: &Win, d: &Demo, sc: f32) -> Option<((f32, f32), Snap)> {
         Goal::Back(h) => {
             let Target::Pet(id) = h else { return None };
             let p = y.pets.iter().find(|p| p.id == id)?;
-            let (root, pose) = pet_pose(p, y.t, sc, (p.x, p.y));
+            let (root, pose) = pet_root(y, p, sc);
             let at = root.then(&critter::back_xf(p.breed, &pose)).apply(0.0, 0.0);
+            (at, host_snap(h, at))
+        }
+        Goal::Hand(h, other) => {
+            let hand = part_frame(y, h, if other { HAND2 } else { HAND }, sc)?;
+            let k = fit(y, d.what, h, HAND, sc);
+            let g = hold_point(y, d.what, sc, k)?;
+            let at = (hand.x - g.0 * facing(y, d.what), hand.y - g.1);
+            (at, host_snap(h, at))
+        }
+        Goal::Head(h) => {
+            let head = part_frame(y, h, HEAD, sc)?;
+            let at = match h {
+                Target::Pet(_) => head.apply(0.0, -head_size(y, h) * 0.55),
+                Target::Man(id) => {
+                    let m = y.men.iter().find(|m| m.id == id)?;
+                    head.apply(0.0, -head_size(y, h) * 0.55)
+                }
+                _ => head.apply(0.0, -head_size(y, h) * 0.55),
+            };
             (at, host_snap(h, at))
         }
         Goal::Wire(share) => {
@@ -1376,6 +1742,10 @@ fn demo_goal(y: &Win, d: &Demo, sc: f32) -> Option<((f32, f32), Snap)> {
             if perches(d.what, y) {
                 (anchor, Snap { to: 0, kind: ON_LIGHTS, spot: SIT, at: anchor })
             } else {
+                // in place of the nearest bulb, if there's one close by
+                let p = &y.play;
+                let (top0, top1) = (p.origin.1 - 2.0, p.origin.1 + p.size.1 * 0.5);
+                let anchor = crate::physics::bulb_under(p.origin.0 + anchor.0, p.origin.1 + anchor.1 + 8.0 * sc, top0, top1, 24.0 * sc).map_or(anchor, |b| (b.2 .0 - p.origin.0, b.2 .1 - p.origin.1));
                 let (g, _) = grip(y, d.what, sc)?;
                 let at = (anchor.0 - g.0, anchor.1 + HOOK * sc - g.1);
                 (at, Snap { to: 0, kind: ON_LIGHTS, spot: HANG, at: anchor })
