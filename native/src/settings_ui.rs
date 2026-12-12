@@ -1510,6 +1510,9 @@ impl SettingsApp {
         if !self.s.yard.enabled {
             note(ui, "The yard is off. Everything in it is kept for when you turn it back on.");
         }
+        if self.controller.is_some_and(platform::save_trouble) {
+            note(ui, "Your yard isn't being saved. Holiday Lights can't write its save file, so recent changes, including what you put in the box, will be lost when it closes. Restarting your computer often clears this up.");
+        }
 
         // what's been found, re-read whenever the yard writes it down
         let view = self.yard.get_or_insert_with(|| YardView::new(

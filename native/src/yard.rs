@@ -217,7 +217,82 @@ fn save_path() -> std::path::PathBuf {
 }
 
 fn load_saved() -> Saved {
-    read_saved().unwrap_or_default()
+    // An old or busy machine can fail a read for a moment (a scanner holding the file).
+    for _ in 0..5 {
+        if let Some(saved) = read_saved() {
+            return saved;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Still unreadable: keep a copy, so starting over can never cost the old yard.
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let keep = crate::config::config_dir().join(format!("yard.unreadable-{secs}.json"));
+    if std::fs::copy(save_path(), &keep).is_ok() {
+        crate::config::log_line(&format!("yard.json couldn't be read; kept a copy as {}", keep.display()));
+    }
+    Saved::default()
+}
+
+fn backup_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("yard.backup.json")
+}
+
+/// Leftover temp files from saves that never finished. Call once at startup,
+/// before anything saves.
+pub fn clean_temp_files() {
+    let Ok(entries) = std::fs::read_dir(crate::config::config_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("yard.") && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Write `bytes` to `path` without ever leaving it half written: into a temp file of
+/// its own, then swapped in. A virus scanner or indexer often holds a fresh file open
+/// for a moment, so the swap gets a few quick tries before it counts as a failure.
+pub fn write_file_safely(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().map_or_else(|| "save".into(), |n| n.to_string_lossy());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}-{n}.tmp", std::process::id()));
+    let result = std::fs::write(&tmp, bytes).and_then(|()| {
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&tmp, path) {
+                Err(_) if tries < 3 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15 * tries));
+                }
+                result => return result,
+            }
+        }
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// How long to wait before trying a failed save again: quickly at first, then less often.
+fn retry_delay(fails: u32) -> f32 {
+    [0.1, 0.25, 0.5, 1.0, 2.0][(fails.max(1) - 1).min(4) as usize]
+}
+
+/// Saves failing this long count as real trouble, worth telling the person about.
+pub const SAVE_TROUBLE_AFTER: f32 = 30.0;
+
+#[derive(Default)]
+struct SaveHealth {
+    /// failed writes in a row
+    fails: u32,
+    /// seconds since the first of them
+    failing_for: f32,
+    error: String,
 }
 
 fn read_saved() -> Option<Saved> {
@@ -306,6 +381,9 @@ pub struct Shared {
     /// the last thing written to yard.json, so an unchanged yard isn't rewritten
     last_json: String,
     save_check: f32,
+    save_health: SaveHealth,
+    /// yard.json was copied to yard.backup.json before this run first replaced it
+    backed_up: bool,
     fast: bool,
     ink: Ink,
     /// admin commands waiting for the next step (they need a window and its snow)
@@ -355,6 +433,8 @@ impl Shared {
             save_due: false,
             last_json: String::new(),
             save_check: 0.0,
+            save_health: SaveHealth::default(),
+            backed_up: false,
             admin: Vec::new(),
             remove: Vec::new(),
             fast,
@@ -556,6 +636,12 @@ impl Shared {
     }
 
     /// True once after the yard limit blocked an addition.
+    /// Why saving has kept failing, once it has for `SAVE_TROUBLE_AFTER` seconds.
+    pub fn save_trouble(&self) -> Option<&str> {
+        let h = &self.save_health;
+        (h.fails > 0 && h.failing_for >= SAVE_TROUBLE_AFTER).then_some(h.error.as_str())
+    }
+
     pub fn take_limit_help(&mut self) -> bool {
         std::mem::take(&mut self.want_limit_help)
     }
@@ -1183,6 +1269,9 @@ pub fn snapshot(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
 /// Write the yard to disk now and then (and right away after something big), but only
 /// when it actually changed.
 pub fn save_if_due(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)], dt: f32) {
+    if sh.save_health.fails > 0 {
+        sh.save_health.failing_for += dt;
+    }
     sh.save_check -= dt;
     if sh.save_check <= 0.0 {
         sh.save_check = 15.0;
@@ -1196,18 +1285,37 @@ pub fn save_if_due(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)], dt: f32
     write_saved(sh);
 }
 
-fn write_saved(sh: &mut Shared) {
-    let Ok(json) = serde_json::to_string_pretty(&sh.saved) else { return };
+/// True once the yard on disk matches the one in memory.
+fn write_saved(sh: &mut Shared) -> bool {
+    let Ok(json) = serde_json::to_string_pretty(&sh.saved) else { return false };
     if json == sh.last_json {
-        return;
+        return true;
     }
-    let dir = crate::config::config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let tmp = dir.join("yard.json.tmp");
-    if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, save_path()).is_ok() {
-        sh.last_json = json;
-    } else {
-        sh.save_check = sh.save_check.min(1.0);
+    if !sh.backed_up {
+        // the yard as this run found it, a restore point if anything goes wrong later
+        sh.backed_up = true;
+        if save_path().exists() {
+            let _ = write_file_safely(&backup_path(), &std::fs::read(save_path()).unwrap_or_default());
+        }
+    }
+    match write_file_safely(&save_path(), json.as_bytes()) {
+        Ok(()) => {
+            if sh.save_health.fails > 0 {
+                crate::config::log_line(&format!("yard saved again after {} failed tries", sh.save_health.fails));
+            }
+            sh.save_health = SaveHealth::default();
+            sh.last_json = json;
+            true
+        }
+        Err(error) => {
+            if sh.save_health.fails == 0 {
+                crate::config::log_line(&format!("couldn't save the yard: {error}"));
+            }
+            sh.save_health.fails += 1;
+            sh.save_health.error = error.to_string();
+            sh.save_check = sh.save_check.min(retry_delay(sh.save_health.fails));
+            false
+        }
     }
 }
 
@@ -1215,6 +1323,19 @@ fn write_saved(sh: &mut Shared) {
 pub fn save_now(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
     snapshot(sh, yards, dims);
     write_saved(sh);
+}
+
+/// The last save before the app closes: there's no later frame to try again on, so
+/// keep at it for up to a second.
+pub fn save_on_exit(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
+    snapshot(sh, yards, dims);
+    for _ in 0..10 {
+        if write_saved(sh) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    crate::config::log_line(&format!("closed without saving the yard: {}", sh.save_health.error));
 }
 
 /// Start over: no snowmen, presents, animals or decorations. What's been found
@@ -2013,6 +2134,61 @@ impl Saved {
 #[cfg(test)]
 mod inventory_tests {
     use super::*;
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hl-save-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn leftovers(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp")).collect()
+    }
+
+    #[test]
+    fn safe_write_replaces_the_file_and_leaves_no_temp_files() {
+        let dir = scratch_dir("replace");
+        let path = dir.join("yard.json");
+        write_file_safely(&path, b"first").unwrap();
+        write_file_safely(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert!(leftovers(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_write_fails_cleanly_while_another_program_locks_the_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch_dir("locked");
+        let path = dir.join("yard.json");
+        write_file_safely(&path, b"good").unwrap();
+        // a scanner that opened it without letting anyone delete or replace it
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(write_file_safely(&path, b"new").is_err());
+        assert!(leftovers(&dir).is_empty());
+        drop(lock);
+        assert_eq!(std::fs::read(&path).unwrap(), b"good");
+        write_file_safely(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_trouble_waits_for_failures_to_last_and_clears_on_success() {
+        let mut sh = Shared::new();
+        assert!(sh.save_trouble().is_none());
+        sh.save_health = SaveHealth { fails: 3, failing_for: SAVE_TROUBLE_AFTER - 1.0, error: "locked".into() };
+        assert!(sh.save_trouble().is_none());
+        sh.save_health.failing_for = SAVE_TROUBLE_AFTER;
+        assert_eq!(sh.save_trouble(), Some("locked"));
+        sh.save_health = SaveHealth::default();
+        assert!(sh.save_trouble().is_none());
+        assert_eq!(retry_delay(1), 0.1);
+        assert_eq!(retry_delay(99), 2.0);
+    }
 
     #[test]
     fn tree_help_waits_for_the_first_unboxed_tree_to_settle() {

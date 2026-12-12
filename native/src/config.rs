@@ -638,6 +638,21 @@ impl SnowPreset {
     }
 }
 
+/// Add a timestamped line to holidaylights.log beside the settings (for trouble
+/// that would otherwise go unseen). The log starts over once it gets big.
+pub fn log_line(text: &str) {
+    use std::io::Write;
+    let path = config_dir().join("holidaylights.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let _ = std::fs::create_dir_all(config_dir());
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{secs}] {text}");
+    }
+}
+
 pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)

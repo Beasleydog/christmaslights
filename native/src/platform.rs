@@ -114,6 +114,23 @@ pub fn set_yard_trash_feedback(controller: HWND, feedback: usize) {
     }
 }
 
+const SAVE_TROUBLE: PCWSTR = w!("HolidayLights.SaveTrouble");
+
+/// The overlay has been unable to save the yard for a while (Settings shows a warning).
+pub fn set_save_trouble(controller: HWND, trouble: bool) {
+    unsafe {
+        if trouble {
+            let _ = SetPropW(controller, SAVE_TROUBLE, HANDLE(1 as *mut _));
+        } else {
+            let _ = RemovePropW(controller, SAVE_TROUBLE);
+        }
+    }
+}
+
+pub fn save_trouble(controller: HWND) -> bool {
+    unsafe { !GetPropW(controller, SAVE_TROUBLE).0.is_null() }
+}
+
 const ACTIVE_EFFECTS: PCWSTR = w!("HolidayLights.ActiveEffects");
 const SETTINGS_WINDOW: PCWSTR = w!("HolidayLights.SettingsWindow");
 

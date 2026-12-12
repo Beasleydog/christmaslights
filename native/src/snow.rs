@@ -709,6 +709,16 @@ impl SnowLayer {
         yard::save_now(&mut self.yard, &yards, &dims);
     }
 
+    /// The final save as the app closes, given a little longer to get through.
+    pub fn save_yard_on_exit(&mut self) {
+        if !self.yard_on || self.wins.is_empty() {
+            return;
+        }
+        let dims = self.yard_dims();
+        let yards: Vec<&yard::Win> = self.wins.iter().map(|w| &w.yard).collect();
+        yard::save_on_exit(&mut self.yard, &yards, &dims);
+    }
+
     /// Empty the yard (the collection of finds stays).
     pub fn clear_yard(&mut self) {
         let hwnds: Vec<isize> = self.wins.iter().map(|w| w.hwnd.0 as isize).collect();

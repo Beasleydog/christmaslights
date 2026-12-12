@@ -373,6 +373,8 @@ pub struct App {
     snow: SnowLayer,
     yard_trash: Option<YardTrash>,
     yard_trash_feedback: usize,
+    /// the "yard isn't being saved" notification is showing
+    save_warned: bool,
 }
 
 impl App {
@@ -1364,6 +1366,7 @@ pub fn run() {
             }
         }
         crate::updater::cleanup_old();
+        crate::yard::clean_temp_files();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -1446,6 +1449,7 @@ pub fn run() {
             snow: SnowLayer::new(),
             yard_trash: None,
             yard_trash_feedback: 0,
+            save_warned: false,
         };
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
         let pal = app.settings.palette.colors(&app.settings.custom_colors);
@@ -1509,7 +1513,7 @@ pub fn run() {
             // drain the Windows message queue
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
-                    app.snow.save_yard();
+                    app.snow.save_yard_on_exit();
                     break 'main;
                 }
                 let _ = TranslateMessage(&msg);
@@ -1517,7 +1521,7 @@ pub fn run() {
             }
             while let Some(ev) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
                 if !app.handle(ev) {
-                    app.snow.save_yard();
+                    app.snow.save_yard_on_exit();
                     break 'main;
                 }
             }
@@ -1526,6 +1530,21 @@ pub fn run() {
                 if std::fs::write(config::tree_help_flag(), b"").is_ok() {
                     app.show_settings();
                 }
+            }
+            // saving has kept failing: say so once, and clear it when a save gets through
+            match (app.snow.yard.save_trouble().map(str::to_owned), app.save_warned) {
+                (Some(error), false) => {
+                    app.save_warned = true;
+                    config::log_line(&format!("told the user the yard isn't being saved: {error}"));
+                    platform::set_save_trouble(app.controller, true);
+                    app.balloon("Your yard isn't being saved",
+                        "Holiday Lights can't write its save file, so recent changes will be lost when it closes. Restarting your computer often clears this up.");
+                }
+                (None, true) => {
+                    app.save_warned = false;
+                    platform::set_save_trouble(app.controller, false);
+                }
+                _ => {}
             }
             if app.snow.yard.take_limit_help() {
                 // a present was clicked in a full yard: settings explains, at the limit
