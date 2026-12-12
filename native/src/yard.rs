@@ -78,7 +78,7 @@ struct SavedThing {
     seed: u32,
 }
 
-/// Everyone's sleigh runs on one clock: time is cut into windows of this many seconds
+/// The regular schedule uses one clock: time is cut into windows of this many seconds
 /// (counted from 1970, UTC), and each window gets exactly one sleigh at a time picked
 /// from the window's number. Every copy of the app works out the same times, so they
 /// all see it together, with no server.
@@ -101,7 +101,22 @@ fn sleigh_in_window(n: u64) -> u64 {
 fn next_shared_sleigh(t: u64) -> u64 {
     let n = t / SLEIGH_WINDOW;
     let here = sleigh_in_window(n);
-    if here > t { here } else { sleigh_in_window(n + 1) }
+    let regular = if here > t { here } else { sleigh_in_window(n + 1) };
+
+    // Dec 17, 2026 at 8:30 and 9:30 PM EST (Dec 18 at 01:30 and 02:30 UTC).
+    const BONUS: [u64; 2] = [1_797_557_400, 1_797_561_000];
+    BONUS.into_iter().filter(|&at| at > t).fold(regular, u64::min)
+}
+
+#[test]
+fn december_17_bonus_drops_preserve_the_regular_schedule() {
+    let afternoon = 1_797_539_346; // 3:29:06 PM EST
+    let evening = 1_797_564_142; // 10:22:22 PM EST
+    assert_eq!(next_shared_sleigh(afternoon - 1), afternoon);
+    assert_eq!(next_shared_sleigh(afternoon), 1_797_557_400);
+    assert_eq!(next_shared_sleigh(1_797_557_400), 1_797_561_000);
+    assert_eq!(next_shared_sleigh(1_797_561_000), evening);
+    assert_eq!(next_shared_sleigh(evening), 1_797_574_825); // 1:20:25 AM EST
 }
 
 fn unix_now() -> u64 {
