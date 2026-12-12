@@ -65,6 +65,7 @@ struct Saved {
     found: Vec<String>,
     found_colors: std::collections::BTreeMap<String, Vec<u32>>,
     next_id: u32,
+    packed: Vec<Packed>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -157,6 +158,43 @@ struct SavedGift {
     cap: f32,
 }
 
+/// A packed copy retains its own appearance, even for non-calendar items.
+/// The ID is a single-use ticket so a repeated click can't withdraw it twice.
+#[derive(Clone, Serialize, Deserialize)]
+struct Packed {
+    id: u32,
+    content: Content,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Content {
+    Find(String, u32),
+    Snowman([f32; 3], snowman::Parts),
+    Present(SavedGift),
+}
+
+pub struct BoxTile {
+    pub id: u32,
+    pub name: &'static str,
+    pub art: Option<(Find, crate::album::Look)>,
+}
+
+impl Packed {
+    fn tile(&self) -> Option<BoxTile> {
+        let (name, art) = match &self.content {
+            Content::Find(key, seed) => {
+                let item = advent::by_key(key)?;
+                (item.name, Some((item.find, crate::album::Look { seed: Some(*seed), ..Default::default() })))
+            }
+            Content::Snowman(r, parts) => ("Snowman", Some((Find::Snowman, crate::album::Look {
+                snowman: Some((*r, *parts)), ..Default::default()
+            }))),
+            Content::Present(_) => ("Wrapped present", None),
+        };
+        Some(BoxTile { id: self.id, name, art })
+    }
+}
+
 fn save_path() -> std::path::PathBuf {
     crate::config::config_dir().join("yard.json")
 }
@@ -180,6 +218,7 @@ impl Saved {
         self.next_id = self.things.iter().map(|t| t.id)
             .chain(self.critters.iter().map(|p| p.id))
             .chain(self.snowmen.iter().map(|m| m.id))
+            .chain(self.packed.iter().map(|p| p.id))
             .max().unwrap_or(0).max(self.next_id);
         let ids = self.things.iter_mut().map(|t| &mut t.id)
             .chain(self.critters.iter_mut().map(|p| &mut p.id))
@@ -255,7 +294,7 @@ pub struct Shared {
     remove: Vec<(&'static Item, u8)>,
     /// presents stay shut once the yard is full (`config::YARD_LIMIT`)
     limit: bool,
-    /// a present was clicked in a full yard: the settings window should explain
+    /// A present or box placement was blocked by a full yard.
     want_limit_help: bool,
     /// the reel's grey shadows, on the GPU
     reveal_imgs: reveal::Imgs,
@@ -465,7 +504,7 @@ impl Shared {
         self.limit && s.things.len() + s.critters.len() + s.snowmen.len() >= crate::config::YARD_LIMIT
     }
 
-    /// True once after a present was clicked in a full yard.
+    /// True once after the yard limit blocked an addition.
     pub fn take_limit_help(&mut self) -> bool {
         std::mem::take(&mut self.want_limit_help)
     }
@@ -1551,7 +1590,7 @@ fn run_admin(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, 
         let ty = pile.support_y(x - 4.0 * sc, x + 4.0 * sc);
         let seed = sh.tint_seed(item, (rng.next() * 4e9) as u32);
         let u = Unwrap { item, seed, from: (x, ty), to: (x, ty), t: SHOW_END, new: false, start: None };
-        arrive(sh, y, pile, rng, c, &u);
+        arrive(sh, y, pile, rng, c.sc, &u);
     };
     match cmd {
         Admin::Gift(item) => {
@@ -1623,11 +1662,179 @@ fn remove_target(sh: &mut Shared, y: &mut Win, target: Target) {
     }
 }
 
-pub fn trash_dragged(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32) -> bool {
+pub fn trash_dragged(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32, slot: usize) -> bool {
     let Some(drag) = y.drag.filter(|drag| drag.moved_to(point, sc)) else { return false };
+    let content = match drag.target {
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id).and_then(|t| {
+            advent::all().find(|it| it.find == Find::Thing(t.kind)).map(|it| Content::Find(it.key.into(), t.seed))
+        }),
+        Target::Pet(id) => y.pets.iter().find(|p| p.id == id).and_then(|p| {
+            advent::all().find(|it| it.find == Find::Pet(p.breed)).map(|it| Content::Find(it.key.into(), p.seed))
+        }),
+        Target::Man(id) => y.men.iter().find(|m| m.id == id).map(|m| Content::Snowman(m.r.map(|r| r / sc), m.parts)),
+        Target::Gift(id) => y.gifts.iter().find(|g| g.id == id).map(|g| Content::Present(SavedGift {
+            find: g.find.map(|i| i.key.into()).unwrap_or_default(), rarity: g.rarity,
+            seed: g.seed, w: g.w / sc, cap: g.cap, ..Default::default()
+        })),
+    };
+    let Some(content) = content else { return false };
+    let id = sh.id();
+    sh.saved.packed.insert(slot.min(sh.saved.packed.len()), Packed { id, content });
     remove_target(sh, y, drag.target);
     y.hover = None;
     true
+}
+
+/// Settings starts a drag, but the actual figure travels on the desktop layer.
+/// Keep the ticket in the save until release, so cancellation and restarts are safe.
+pub struct BoxDrag {
+    id: u32,
+    scale: f32,
+    half_height: f32,
+    figure: Figure,
+    last_x: Option<f32>,
+}
+
+enum Figure {
+    Thing(Thing),
+    Pet(Pet),
+    Man(Man),
+    Gift(Gift),
+}
+
+impl Shared {
+    // Both ends are tickets, so a stale Settings view cannot move another copy.
+    pub fn move_in_box(&mut self, id: u32, target: u32) {
+        let packed = &mut self.saved.packed;
+        let Some(from) = packed.iter().position(|p| p.id == id) else { return };
+        let Some(to) = packed.iter().position(|p| p.id == target) else { return };
+        if from != to {
+            let item = packed.remove(from);
+            packed.insert(to, item);
+            write_saved(self);
+        }
+    }
+}
+
+impl BoxDrag {
+    pub fn start(sh: &Shared, id: u32, scale: f32) -> Option<Self> {
+        let packed = sh.saved.packed.iter().find(|p| p.id == id)?;
+        let mut rng = Rng(sh.rng.0);
+        let (figure, height) = match &packed.content {
+            Content::Find(key, seed) => {
+                let find = advent::all().find(|it| it.key == key)?.find;
+                let figure = match find {
+                    Find::Thing(d) => {
+                        let mut t = Thing::new(id, d, *seed, 0.0);
+                        t.held = true;
+                        Figure::Thing(t)
+                    }
+                    Find::Pet(b) => {
+                        let mut p = Pet::new(id, b, *seed, 0.0, &mut rng);
+                        p.held = true;
+                        p.happy = 1.0;
+                        Figure::Pet(p)
+                    }
+                    Find::Snowman => return None,
+                };
+                (figure, find_size(find).1 * scale)
+            }
+            Content::Snowman(r, parts) => {
+                let mut m = Man::new(id, 0.0, r.map(|v| v * scale), *parts, &mut rng);
+                m.born = 1.0;
+                m.placed = true;
+                let height = snowman::height(m.r, parts);
+                (Figure::Man(m), height)
+            }
+            Content::Present(g) => {
+                let mut gift = new_gift(id, 0.0, 0.0, g.rarity, g.seed, g.w * scale);
+                gift.find = advent::by_key(&g.find);
+                gift.cap = g.cap;
+                let height = gift.h();
+                (Figure::Gift(gift), height)
+            }
+        };
+        Some(Self { id, scale, half_height: height * 0.5, figure, last_x: None })
+    }
+
+    pub fn follow(&mut self, x: f32, dt: f32) {
+        let dx = x - self.last_x.replace(x).unwrap_or(x);
+        let sway = (-dx / (self.scale * dt.max(0.001) * 900.0)).clamp(-0.5, 0.5);
+        match &mut self.figure {
+            Figure::Thing(t) => { t.wob.step(sway * 4.0, 10.0, 0.65, dt); }
+            Figure::Pet(p) => p.phase += dt * 2.2,
+            Figure::Man(m) => { m.lean.step(sway, 9.0, 0.45, dt); }
+            Figure::Gift(g) => g.rot += (sway * 0.4 - g.rot) * (1.0 - (-dt * 15.0).exp()),
+        }
+    }
+
+    pub fn rescale(&mut self, scale: f32) {
+        if scale == self.scale { return }
+        let k = scale / self.scale;
+        self.half_height *= k;
+        match &mut self.figure {
+            Figure::Man(m) => m.r = m.r.map(|r| r * k),
+            Figure::Gift(g) => g.w *= k,
+            _ => {}
+        }
+        self.scale = scale;
+    }
+
+    pub fn draw(&self, sh: &mut Shared, gpu: &Gpu, time: f32, pointer: (f32, f32)) {
+        let at = (pointer.0, pointer.1 + self.half_height);
+        let sc = self.scale;
+        let line = 1.25 * sc;
+        match &self.figure {
+            Figure::Thing(t) => t.draw(&mut sh.ink, gpu, sc, line, &sh.palette, time, sh.candles, at),
+            Figure::Pet(p) => draw_pet(&mut sh.ink, gpu, p, time, line, sc, at),
+            Figure::Man(m) => draw_man(&mut sh.ink, gpu, m, time, line, &sh.palette, at),
+            Figure::Gift(g) => draw_gift(&mut sh.ink, gpu, g, &sh.palette, time, line, sc, at),
+        }
+    }
+
+    pub fn release(self, sh: &mut Shared, y: &mut Win, width: f32, pointer: (f32, f32)) -> bool {
+        let Some(i) = sh.saved.packed.iter().position(|p| p.id == self.id) else { return false };
+        if !matches!(self.figure, Figure::Gift(_)) && sh.full() {
+            sh.want_limit_help = true;
+            return false;
+        }
+        let sc = self.scale;
+        let bottom = pointer.1 + self.half_height;
+        let x = |half: f32| {
+            let margin = half.min(width * 0.5);
+            pointer.0.clamp(margin, width - margin)
+        };
+        match self.figure {
+            Figure::Thing(mut t) => {
+                t.x = x(t.kind.size().0 * t.unit(sc));
+                t.y = bottom;
+                t.drop_from_hand(0.0, 0.0);
+                y.things.push(t);
+            }
+            Figure::Pet(mut p) => {
+                p.x = x(p.breed.half_len() * sc * p.size());
+                p.y = bottom;
+                p.held = false;
+                p.feet.launch(&mut p.vx, 0.0, 0.0);
+                sh.saved.critters.push(SavedPet { id: p.id, breed: p.breed.to_u8(), seed: p.seed });
+                y.pets.push(p);
+            }
+            Figure::Man(mut m) => {
+                m.x = x(m.r[0]);
+                m.y = bottom;
+                m.air = true;
+                y.men.push(m);
+            }
+            Figure::Gift(mut g) => {
+                g.x = x(g.w);
+                g.y = bottom;
+                y.gifts.push(g);
+            }
+        }
+        sh.saved.packed.remove(i);
+        sh.save_due = true;
+        true
+    }
 }
 
 pub fn poof(sh: &mut Shared, y: &mut Win, center: (f32, f32), sc: f32) {
@@ -1640,6 +1847,7 @@ pub struct Inventory {
     pub found: Vec<String>,
     pub colors: std::collections::BTreeMap<String, Vec<u32>>,
     pub total: usize,
+    pub packed: Vec<BoxTile>,
 }
 
 /// The collection and individual items from the same saved snapshot.
@@ -1650,13 +1858,18 @@ pub fn inventory() -> Option<Inventory> {
 impl Saved {
     fn into_inventory(self) -> Inventory {
         let total = self.things.len() + self.critters.len() + self.snowmen.len();
-        Inventory { found: self.found, colors: self.found_colors, total }
+        let packed = self.packed.iter().filter_map(Packed::tile).collect();
+        Inventory { found: self.found, colors: self.found_colors, total, packed }
     }
 }
 
 #[cfg(test)]
 mod inventory_tests {
     use super::*;
+
+    fn place(sh: &mut Shared, y: &mut Win, sc: f32, width: f32, at: f32, id: u32) -> bool {
+        BoxDrag::start(sh, id, sc).is_some_and(|d| d.release(sh, y, width, (at, 100.0)))
+    }
 
     #[test]
     fn upgrades_old_copies_and_keeps_discovered_colors() {
@@ -1690,8 +1903,89 @@ mod inventory_tests {
     }
 
     #[test]
+    fn finds_cannot_spawn_copies_and_identical_items_withdraw_separately() {
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
+        let mut y = Win::new();
+        sh.discover("candycane");
+        assert!(!place(&mut sh, &mut y, 1.0, 900.0, 100.0, 1));
+        for id in [1, 2] {
+            sh.saved.packed.push(Packed { id, content: Content::Find("candycane".into(), 41) });
+        }
+        sh.saved.upgrade();
+        let tiles = sh.saved.clone().into_inventory().packed;
+        assert_eq!(tiles.len(), 2);
+        assert_ne!(tiles[0].id, tiles[1].id);
+        assert!(place(&mut sh, &mut y, 1.0, 900.0, 300.0, tiles[1].id));
+        assert!(!place(&mut sh, &mut y, 1.0, 900.0, 310.0, tiles[1].id));
+        assert_eq!(sh.saved.packed.len(), 1);
+        assert!(place(&mut sh, &mut y, 1.0, 900.0, 400.0, tiles[0].id));
+        assert_eq!(y.things.len(), 2);
+        assert!(sh.saved.packed.is_empty());
+    }
+
+    #[test]
+    fn carry_keeps_ticket_until_release_and_falls_from_the_pointer() {
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
+        sh.saved.packed.push(Packed { id: 10, content: Content::Find("teddy".into(), 123) });
+        sh.saved.upgrade();
+        let mut y = Win::new();
+        {
+            let mut canceled = BoxDrag::start(&sh, 10, 1.0).unwrap();
+            canceled.follow(300.0, 0.033);
+            canceled.follow(350.0, 0.033);
+        }
+        assert_eq!(sh.saved.packed.len(), 1);
+        let mut drag = BoxDrag::start(&sh, 10, 1.0).unwrap();
+        let half = drag.half_height;
+        drag.rescale(1.5);
+        assert!(drag.release(&mut sh, &mut y, 1600.0, (550.0, 200.0)));
+        assert_eq!(y.things[0].y, 200.0 + half * 1.5);
+        assert_eq!(y.things[0].x, 550.0);
+        assert!(!y.things[0].held);
+        assert!(sh.saved.packed.is_empty());
+    }
+
+    #[test]
+    fn packed_snowman_survives_reload_and_dpi_change() {
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
+        let mut y = Win::new();
+        let (r, parts) = snowman::from_gift(42);
+        let mut m = Man::new(1, 200.0, r.map(|v| v * 2.0), parts, &mut sh.rng);
+        m.y = 500.0;
+        m.born = 1.0;
+        y.men.push(m);
+        begin_drag(&mut y, (200.0, 500.0 - r[0] * 2.0), 2.0);
+        for id in [10, 11] {
+            sh.saved.packed.push(Packed { id, content: Content::Find("ornament".into(), 41) });
+        }
+        assert!(trash_dragged(&mut sh, &mut y, (100.0, 50.0), 2.0, 1));
+        snapshot(&mut sh, &[&y], &[(900.0, 2.0)]);
+        sh.saved = serde_json::from_slice(&serde_json::to_vec(&sh.saved).unwrap()).unwrap();
+        sh.saved.upgrade();
+        let inv = sh.saved.clone().into_inventory();
+        assert_eq!(inv.total, 0);
+        assert_eq!(inv.packed.len(), 3);
+        assert_eq!((inv.packed[0].id, inv.packed[2].id), (10, 11));
+        let src = inv.packed[1].id;
+        sh.saved.things.resize(crate::config::YARD_LIMIT, SavedThing::default());
+        assert!(!place(&mut sh, &mut y, 1.0, 900.0, 100.0, src));
+        assert_eq!(sh.saved.packed.len(), 3);
+        sh.saved.things.clear();
+        assert!(place(&mut sh, &mut y, 1.0, 900.0, 320.0, src));
+        assert!(!place(&mut sh, &mut y, 1.0, 900.0, 100.0, src));
+        assert_eq!(y.men[0].r, r);
+        assert_eq!(y.men[0].x, 320.0);
+        assert!(y.men[0].air && y.men[0].placed);
+        assert_eq!(serde_json::to_value(y.men[0].parts).unwrap(), serde_json::to_value(parts).unwrap());
+    }
+
+    #[test]
     fn trash_drop_requires_a_drag_and_removes_only_the_grabbed_copy() {
         let mut shared = Shared::new();
+        shared.saved = Saved::default();
         let mut window = Win::new();
         for id in [1, 2, 3] {
             let mut thing = Thing::new(id, Deco::CandyCane, 41, 50.0 * id as f32);
@@ -1701,28 +1995,40 @@ mod inventory_tests {
         let from = (100.0, 100.0);
         begin_drag(&mut window, from, 1.5);
         assert_eq!(window.drag.unwrap().target, Target::Thing(2));
-        assert!(!trash_dragged(&mut shared, &mut window, (107.0, 100.0), 1.5));
+        assert!(!trash_dragged(&mut shared, &mut window, (107.0, 100.0), 1.5, usize::MAX));
         assert_eq!(window.things.len(), 3);
-        assert!(trash_dragged(&mut shared, &mut window, (150.0, 100.0), 1.5));
-        assert!(!trash_dragged(&mut shared, &mut window, (150.0, 100.0), 1.5));
+        assert!(trash_dragged(&mut shared, &mut window, (150.0, 100.0), 1.5, usize::MAX));
+        assert!(!trash_dragged(&mut shared, &mut window, (150.0, 100.0), 1.5, usize::MAX));
         assert_eq!(window.things.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 3]);
+        let src = shared.saved.clone().into_inventory().packed[0].id;
+        assert!(place(&mut shared, &mut window, 1.0, 800.0, 410.0, src));
+        assert_eq!(window.things[2].seed, 41);
+        assert_eq!(window.things[2].x, 410.0);
+        assert!(window.things[2].y > 100.0 && window.things[2].y < 200.0);
     }
 
     #[test]
     fn trashing_a_present_does_not_open_it() {
         let mut shared = Shared::new();
+        shared.saved = Saved::default();
         let mut window = Win::new();
         let mut gift = new_gift(1, 100.0, 120.0, 0, 10, 40.0);
         gift.state = GState::Land;
         window.gifts.push(gift);
         begin_drag(&mut window, (100.0, 110.0), 1.0);
-        assert!(trash_dragged(&mut shared, &mut window, (150.0, 80.0), 1.0));
+        assert!(trash_dragged(&mut shared, &mut window, (150.0, 80.0), 1.0, usize::MAX));
         assert!(window.gifts.is_empty() && window.reveal.is_none());
+        let src = shared.saved.clone().into_inventory().packed[0].id;
+        assert!(place(&mut shared, &mut window, 1.5, 800.0, 100.0, src));
+        assert_eq!(window.gifts[0].seed, 10);
+        assert_eq!(window.gifts[0].w, 60.0);
+        assert!(window.reveal.is_none());
     }
 
     #[test]
     fn trashing_one_pet_keeps_the_other_pet_with_the_same_seed() {
         let mut shared = Shared::new();
+        shared.saved = Saved::default();
         let mut window = Win::new();
         let breed = Breed::Reindeer;
         shared.saved.critters.clear();
@@ -1733,15 +2039,18 @@ mod inventory_tests {
             shared.saved.critters.push(SavedPet { id, breed: breed.to_u8(), seed: 13 });
         }
         begin_drag(&mut window, (75.0, 135.0), 1.0);
-        assert!(trash_dragged(&mut shared, &mut window, (300.0, 150.0), 1.0));
+        assert!(trash_dragged(&mut shared, &mut window, (300.0, 150.0), 1.0, usize::MAX));
         assert_eq!(window.pets.iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
         assert_eq!(shared.saved.critters.iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+        let src = shared.saved.clone().into_inventory().packed[0].id;
+        assert!(place(&mut shared, &mut window, 1.0, 800.0, 100.0, src));
+        assert_eq!(window.pets[1].seed, 13);
+        assert_eq!(window.pets[1].breed, breed);
     }
 }
 
 /// A shown-off find reaches its spot and comes to life there.
-fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, u: &Unwrap) {
-    let sc = c.sc;
+fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, sc: f32, u: &Unwrap) {
     let (x, gy) = u.to;
     let id = sh.id();
     match u.item.find {
@@ -2117,7 +2426,7 @@ fn step_bits(sh: &mut Shared, y: &mut Win, pile: &mut Pile, rng: &mut Rng, c: &C
             continue;
         }
         let u = y.unwraps.remove(i);
-        arrive(sh, y, pile, rng, c, &u);
+        arrive(sh, y, pile, rng, c.sc, &u);
     }
 }
 

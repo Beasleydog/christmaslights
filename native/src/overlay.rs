@@ -1233,6 +1233,16 @@ impl App {
                 platform::close_settings_window();
                 return false;
             }
+            Ev::Copy(COPY_BOX_DRAG, bytes) => {
+                if let Ok(id) = <[u8; 4]>::try_from(bytes.as_slice()) {
+                    self.snow.begin_box_drag(u32::from_le_bytes(id));
+                }
+            }
+            Ev::Copy(COPY_BOX_MOVE, bytes) => {
+                if let Ok((id, target)) = serde_json::from_slice::<(u32, u32)>(&bytes) {
+                    self.snow.move_in_box(id, target);
+                }
+            }
             Ev::Copy(COPY_CLEAR_YARD, _) => self.snow.clear_yard(),
             Ev::Copy(COPY_YARD_TRASH, bytes) => {
                 if let Ok(trash) = serde_json::from_slice(&bytes) {
@@ -1274,12 +1284,13 @@ impl App {
     }
 
     fn update_trash_feedback(&mut self, fallback_poof: bool) {
-        let armed = crate::yard::HELD.load(Ordering::Relaxed) && self.yard_trash.is_some_and(|trash| {
+        let slot = self.yard_trash.filter(|_| crate::yard::HELD.load(Ordering::Relaxed)).and_then(|trash| {
             let mut cursor = POINT::default();
-            (unsafe { GetCursorPos(&mut cursor).is_ok() }) && self.snow.trash_is_armed(trash, cursor)
+            unsafe { GetCursorPos(&mut cursor).ok()? };
+            self.snow.trash_is_armed(trash, cursor).then(|| trash.slot(cursor))
         });
-        let sequence = (self.yard_trash_feedback & !1).wrapping_add(2 * usize::from(fallback_poof));
-        let feedback = sequence | usize::from(armed);
+        let sequence = (self.yard_trash_feedback >> 16).wrapping_add(usize::from(fallback_poof));
+        let feedback = (sequence << 16) | slot.map_or(0, |i| i.min(65534) + 1);
         if feedback != self.yard_trash_feedback {
             self.yard_trash_feedback = feedback;
             platform::set_yard_trash_feedback(self.controller, feedback);
@@ -1528,7 +1539,12 @@ pub fn run() {
             let lights_interval = Duration::from_micros(lights_us);
             // the yard and snow follow the same setting: 30 fps, or 60 with "Extra smooth"
             // (dropping back to 30 on a machine that can't keep up)
-            let snow_interval = Duration::from_micros(if app.settings.smooth && snow_cost >= 0.008 { 33_333 } else { full });
+            // Give the pointer a fast frame clock just while carrying a figure.
+            let snow_interval = Duration::from_micros(if (app.settings.smooth || app.snow.dragging()) && snow_cost < 0.008 {
+                16_667
+            } else {
+                33_333
+            });
             if lights_ticking {
                 if now >= next_lights {
                     let dt = now.saturating_duration_since(last_lights).as_secs_f32().min(0.05);
@@ -1562,6 +1578,7 @@ pub fn run() {
                     let began = Instant::now();
                     {
                         let _t = crate::timing::span("snow.step");
+                        app.snow.track_box_drag(app.yard_trash, cursor, dt);
                         app.snow.step(&snow_settings, dt, cursor);
                     }
                     app.render_snow();

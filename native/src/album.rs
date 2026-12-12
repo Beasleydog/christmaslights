@@ -28,6 +28,7 @@ pub struct Painter {
 #[derive(Clone, Copy, Default)]
 pub struct Look {
     pub seed: Option<u32>,
+    pub snowman: Option<([f32; 3], crate::snowman::Parts)>,
     /// Time into the item's existing click reaction.
     pub reaction: Option<f32>,
 }
@@ -189,7 +190,7 @@ fn paint_look(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: 
         Find::Pet(b) => {
             ink.begin(root, hex(0x24170f), line, 1.0);
             let blink = (t * 0.6).fract() < 0.04;
-            let mut pose = critter::Pose { blink, seed: 11, look: -0.05, t, ..Default::default() };
+            let mut pose = critter::Pose { blink, seed: look.seed.unwrap_or(11), look: -0.05, t, ..Default::default() };
             if let Some(reaction) = look.reaction {
                 let lift = crate::ink::smoothstep(0.0, 0.4, reaction)
                     * (1.0 - crate::ink::smoothstep(1.4, 2.2, reaction));
@@ -199,7 +200,7 @@ fn paint_look(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: 
             critter::draw(ink, gpu, b, &pose, false);
         }
         Find::Snowman => {
-            let (r, parts) = crate::snowman::from_gift(7);
+            let (r, parts) = look.snowman.unwrap_or_else(|| crate::snowman::from_gift(7));
             ink.begin(root, hex(crate::snowman::INK), line, 1.0);
             let blink = (t * 0.5).fract() < 0.04;
             crate::snowman::draw(ink, gpu, r, &parts, &crate::snowman::Pose { t, born: 1.0, twinkle: 1.0, blink, ..Default::default() }, pal);

@@ -550,6 +550,7 @@ pub struct SnowLayer {
     /// the yard is switched on (its contents are kept in yard.json while it's off)
     yard_on: bool,
     yard_pointer: Option<POINT>,
+    box_drag: Option<yard::BoxDrag>,
     puffs: Vec<yard::Puff>,
 }
 
@@ -575,6 +576,7 @@ impl SnowLayer {
             yard: yard::Shared::new(),
             yard_on: false,
             yard_pointer: None,
+            box_drag: None,
             puffs: Vec::new(),
         }
     }
@@ -692,6 +694,7 @@ impl SnowLayer {
                 yard::release(&mut w.yard, w.hwnd.0 as isize);
                 w.yard = yard::Win::new();
             }
+            self.box_drag = None;
             self.yard_on = false;
         }
     }
@@ -729,7 +732,7 @@ impl SnowLayer {
         let local = ((point.x - w.rect.left) as f32, (point.y - w.rect.top) as f32);
         let scale = w.scale();
         yard::release(&mut w.yard, hwnd.0 as isize);
-        if !trash.accepts(point) || !yard::trash_dragged(&mut self.yard, &mut w.yard, local, scale) {
+        if !trash.accepts(point) || !yard::trash_dragged(&mut self.yard, &mut w.yard, local, scale, trash.slot(point)) {
             return false;
         }
         if let Some(index) = screen {
@@ -753,6 +756,57 @@ impl SnowLayer {
         match screen {
             Some(w) => yard::hit_behind(&w.yard, w.hwnd.0 as isize, || trash.accepts(point)),
             None => trash.accepts(point),
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.box_drag.is_some() || yard::HELD.load(Ordering::Relaxed)
+    }
+
+    pub fn move_in_box(&mut self, id: u32, target: u32) {
+        if self.yard_on {
+            self.box_drag = None;
+            self.yard.move_in_box(id, target);
+        }
+    }
+
+    pub fn begin_box_drag(&mut self, id: u32) {
+        if self.yard_on {
+            self.box_drag = yard::BoxDrag::start(&self.yard, id, 1.0);
+        }
+    }
+
+    /// The settings window keeps mouse capture. Follow the physical pointer here
+    /// even after it has left that window, without sending per-frame messages.
+    pub fn track_box_drag(&mut self, target: Option<crate::platform::YardTrash>, cursor: Option<POINT>, dt: f32) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON};
+        let Some(mut drag) = self.box_drag.take() else { return };
+        let (Some(target), Some(point)) = (target, cursor) else { return };
+        let window = HWND(target.window as *mut _);
+        let held = unsafe {
+            if !IsWindow(window).as_bool() || IsIconic(window).as_bool() || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 {
+                return;
+            }
+            let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+            GetAsyncKeyState(button.0 as i32) < 0
+        };
+        let win = self.wins.iter_mut().find(|w| {
+            let r = w.rect;
+            point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
+        });
+        if let Some(w) = &win {
+            drag.rescale(w.scale());
+        }
+        if held {
+            drag.follow(point.x as f32, dt);
+            self.box_drag = Some(drag);
+        } else if let Some(w) = win {
+            if target.contains_screen_point(point) { return }
+            let pointer = ((point.x - w.rect.left) as f32, (point.y - w.rect.top) as f32);
+            let width = w.w();
+            if drag.release(&mut self.yard, &mut w.yard, width, pointer) {
+                self.save_yard();
+            }
         }
     }
 
@@ -1317,6 +1371,11 @@ impl SnowLayer {
                         let pointer = ((point.x - origin.left) as f32, (point.y - origin.top) as f32);
                         let from = &self.wins[source];
                         yard::draw_carried(&mut self.yard, &from.yard, gpu, from.scale(), pointer);
+                    }
+                    // Draw on both sides of a monitor seam. Each surface clips its own half.
+                    if let (Some(drag), Some(point)) = (&self.box_drag, self.yard_pointer) {
+                        let pointer = ((point.x - win.rect.left) as f32, (point.y - win.rect.top) as f32);
+                        drag.draw(&mut self.yard, gpu, t, pointer);
                     }
                 }
                 // the GPU's share mostly lands here, when the frame is flushed

@@ -202,7 +202,7 @@ struct SettingsApp {
     snow_advanced: bool,
     titlebar_done: bool,
     yard: Option<YardView>,
-    yard_trash_rect: Option<Rect>,
+    yard_trash_rect: Option<(Rect, platform::BoxGrid)>,
     sent_yard_trash: Option<(isize, Option<platform::YardTrash>)>,
     controller: Option<windows::Win32::Foundation::HWND>,
     settings_hwnd: Option<isize>,
@@ -212,10 +212,8 @@ struct SettingsApp {
     flag_check: Instant,
     /// the "yard is full" explanation is up
     limit_help: bool,
-    /// bring the yard limit into view on the next frame of the Yard page
+    /// bring the box into view on the next frame of the Yard page
     scroll_to_room: bool,
-    /// when the limit setting was last pointed out (it glows for a moment)
-    room_flash: Option<Instant>,
     /// the "Check for updates" button's progress, filled in by its thread
     update: std::sync::Arc<std::sync::Mutex<crate::updater::Manual>>,
     /// when a swapped-in update was handed to the app to restart into
@@ -227,6 +225,9 @@ struct YardView {
     painter: Option<crate::album::Painter>,
     pics: std::collections::HashMap<String, egui::TextureHandle>,
     inventory: crate::yard::Inventory,
+    held: Option<u32>,
+    positions: std::collections::HashMap<u32, Vec2>,
+    withdrawing: std::collections::HashMap<u32, Instant>,
     gift_previews: std::collections::HashMap<&'static str, GiftPreview>,
     gift_start: Instant,
     gift_seed: u32,
@@ -238,6 +239,28 @@ struct YardView {
     confirm_clear: bool,
     /// a found one opened up big, moving
     zoom: Option<Zoom>,
+}
+
+impl YardView {
+    fn new(inventory: crate::yard::Inventory, gift_seed: u32) -> Self {
+        Self {
+            painter: None,
+            pics: Default::default(),
+            inventory,
+            held: None,
+            positions: Default::default(),
+            withdrawing: Default::default(),
+            gift_previews: Default::default(),
+            gift_start: Instant::now(),
+            gift_seed,
+            admin_pick: 0,
+            admin_day: crate::advent::pretend_day(),
+            zoom: None,
+            read_at: Instant::now(),
+            stamp: yard_stamp(),
+            confirm_clear: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -299,7 +322,7 @@ impl GiftPreview {
         let frame_ms_elapsed = cycle_ms - cycle_ms % frame_ms;
         let frame_key = (px, playback.map(|_| cycle * GIFT_CYCLE_MS + frame_ms_elapsed), seed);
         if self.last_frame != Some(frame_key) {
-            let look = crate::album::Look { seed, reaction: None };
+            let look = crate::album::Look { seed, ..Default::default() };
             if let std::collections::hash_map::Entry::Vacant(entry) = self.bounds.entry(seed) {
                 if let Some(bounds) = painter.look_bounds(item.find, look) {
                     entry.insert(bounds);
@@ -341,6 +364,317 @@ struct Zoom {
     item: &'static crate::advent::Item,
     day: usize,
     preview: GiftPreview,
+}
+
+/// A kraft box with folding flaps, red ribbon and a paper label.
+fn paint_box(p: &egui::Painter, c: Pos2, open: bool) {
+    let brown = Color32::from_rgb(129, 76, 40);
+    let kraft = Color32::from_rgb(227, 166, 94);
+    let edge = Stroke::new(1.2_f32, brown);
+    let body = Rect::from_center_size(c + vec2(0.0, 4.0), vec2(26.0, 18.0));
+    p.rect(body, 2.0, kraft, edge, StrokeKind::Inside);
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, 4.0), vec2(5.0, 16.0)), 0.0, BERRY);
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, 5.0), vec2(13.0, 6.0)), 1.5, Color32::from_rgb(255, 242, 207));
+    p.line_segment([c + vec2(-4.0, 5.0), c + vec2(4.0, 5.0)], Stroke::new(1.0_f32, brown));
+    let lift = if open { 6.0 } else { 0.0 };
+    p.rect_filled(Rect::from_center_size(c - vec2(0.0, 6.0), vec2(25.0, 4.0)), 1.0, brown);
+    for side in [-1.0, 1.0] {
+        let x = side * (5.0 + lift);
+        p.circle_filled(c + vec2(x, -9.0 - lift), 4.5, BERRY);
+        p.circle_filled(c + vec2(x - 1.2, -10.5 - lift), 1.1, Color32::WHITE);
+        let flap = vec![c + vec2(0.0, -4.0), c + vec2(13.0 * side, -4.0),
+            c + vec2(17.0 * side, -9.0 - lift), c + vec2((2.0 + lift) * side, -9.0 - lift)];
+        p.add(Shape::convex_polygon(flap, Color32::from_rgb(249, 201, 135), edge));
+    }
+}
+
+/// A shallow gift box lined with printed paper. Draw only the visible rows.
+fn box_lining(p: &egui::Painter, bounds: Rect, armed: bool, pulse: f32) {
+    let rim = if armed || pulse > 0.0 { ACCENT } else { Color32::from_rgb(161, 57, 54) };
+    p.rect_filled(bounds.translate(vec2(0.0, 2.0)), 13.0, Color32::from_black_alpha(24));
+    p.rect_filled(bounds, 13.0, rim);
+    p.rect_stroke(bounds.shrink(2.0), 11.0, Stroke::new(1.0_f32, Color32::from_white_alpha(92)), StrokeKind::Inside);
+    let paper = bounds.shrink(5.0);
+    let fill = if armed { ACCENT_SOFT } else { Color32::from_rgb(255, 249, 235) };
+    p.rect_filled(paper, 8.0, fill);
+    p.rect_stroke(paper, 8.0, Stroke::new(1.5_f32, Color32::from_black_alpha(28)), StrokeKind::Inside);
+    let rows = (paper.height() / 26.0).floor() as i32;
+    let cols = (paper.width() / 44.0).floor() as i32;
+    for row in 0..rows {
+        let y = paper.center().y + (row as f32 - (rows - 1) as f32 * 0.5) * 26.0;
+        if y < p.clip_rect().top() - 9.0 || y > p.clip_rect().bottom() + 9.0 { continue }
+        for col in 0..cols - row % 2 {
+            let x = paper.center().x + (col as f32 - (cols - 1 - row % 2) as f32 * 0.5) * 44.0;
+            let c = pos2(x, y);
+            let pine = Color32::from_rgba_unmultiplied(37, 106, 68, 65);
+            let red = Color32::from_rgba_unmultiplied(173, 44, 48, 62);
+            match (row + col) % 3 {
+                0 => {
+                    for h in [-3.0, 1.0, 5.0] {
+                        let w = 4.0 + h * 0.25;
+                        p.add(Shape::convex_polygon(vec![c + vec2(-w, h), c + vec2(0.0, h - 5.0), c + vec2(w, h)], pine, Stroke::NONE));
+                    }
+                    p.line_segment([c + vec2(0.0, 5.0), c + vec2(0.0, 7.0)], Stroke::new(1.6_f32, pine));
+                }
+                1 => {
+                    for v in [vec2(0.0, 6.0), vec2(5.2, 3.0), vec2(-5.2, 3.0)] {
+                        p.line_segment([c - v, c + v], Stroke::new(1.5_f32, red));
+                    }
+                }
+                _ => {
+                    for d in [vec2(-2.5, 0.0), vec2(2.5, 0.0), vec2(0.0, 4.0)] {
+                        p.circle_filled(c + d, 2.3, red);
+                    }
+                    p.line_segment([c - vec2(1.0, 2.0), c - vec2(4.0, 5.0)], Stroke::new(2.6_f32, pine));
+                }
+            }
+            if col + 1 < cols - row % 2 {
+                p.circle_filled(c + vec2(22.0, 0.0), 1.4, Color32::from_rgb(230, 204, 155));
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum BoxAction {
+    Pick(u32),
+    Move(u32, u32),
+}
+
+/// One continuous drop surface. Every item gets its own drag handle, even
+/// when its art and color match another one exactly.
+fn decoration_box(ui: &mut Ui, view: &mut YardView, active: bool, feedback: usize, poof: Option<Instant>, mut send: impl FnMut(BoxAction)) -> Option<(Rect, platform::BoxGrid)> {
+    let tiles = &mut view.inventory.packed;
+    view.withdrawing.retain(|id, since| since.elapsed() < Duration::from_millis(600)
+        && tiles.iter().any(|tile| tile.id == *id));
+    view.positions.retain(|id, _| tiles.iter().any(|tile| tile.id == *id));
+    if !active || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        view.held = None;
+    }
+    let width = ui.available_width();
+    let cols = ((width - 20.0) / 70.0).floor().max(1.0) as usize;
+    let pitch = (width - 20.0) / cols as f32;
+    let size = pitch.min(74.0) - 8.0;
+    let px = (size * ui.ctx().pixels_per_point()).round() as u32;
+    let incoming = (feedback & 0xffff).checked_sub(1).filter(|_| active && view.held.is_none());
+    let armed = incoming.is_some();
+    let count = tiles.len() - view.withdrawing.len();
+    let height = 32.0 + (count + usize::from(armed)).div_ceil(cols).max(1) as f32 * pitch;
+    let (bounds, _) = ui.allocate_exact_size(vec2(width, height.max(104.0)), Sense::hover());
+    let clipped = bounds.intersect(ui.clip_rect());
+    if !clipped.is_positive() { return None }
+    let scale = ui.ctx().pixels_per_point();
+    let grid = platform::BoxGrid {
+        origin: [((bounds.left() + 10.0) * scale).round() as i32, ((bounds.top() + 16.0) * scale).round() as i32],
+        width: ((width - 20.0) * scale).round() as u32,
+        cols: cols as u32,
+    };
+    let pulse = poof.map_or(0.0, |t| (1.0 - t.elapsed().as_secs_f32() / TRASH_POOF_DURATION.as_secs_f32()).max(0.0));
+    let p = ui.painter().clone();
+    box_lining(&p, bounds, armed, pulse);
+    let slot = |i: usize| vec2(10.0 + (i % cols) as f32 * pitch + pitch * 0.5,
+        16.0 + (i / cols) as f32 * pitch + pitch * 0.5);
+    let mut order: Vec<_> = tiles.iter().filter(|tile| !view.withdrawing.contains_key(&tile.id))
+        .map(|tile| tile.id).collect();
+    let (press, pointer, released, down, dt) = ui.input(|i| (
+        i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        }),
+        i.pointer.interact_pos(), i.pointer.primary_released(), i.pointer.primary_down(), i.stable_dt,
+    ));
+    if let Some(pos) = press.filter(|pos| active && clipped.contains(*pos)) {
+        for (i, &id) in order.iter().enumerate() {
+            let center = bounds.min + view.positions.get(&id).copied().unwrap_or_else(|| slot(i));
+            if Rect::from_center_size(center, Vec2::splat(size)).contains(pos) {
+                view.held = Some(id);
+                send(BoxAction::Pick(id));
+                break;
+            }
+        }
+    }
+    let draw_gap = |to: usize| {
+        let gap = Rect::from_center_size(bounds.min + slot(to), Vec2::splat(size));
+        p.rect(gap, 10.0, ACCENT_SOFT, Stroke::new(1.5_f32, ACCENT), StrokeKind::Inside);
+    };
+    let insertion = incoming.map(|i| i.min(order.len()));
+    if let Some(to) = insertion {
+        draw_gap(to);
+        ui.ctx().request_repaint();
+    }
+    // Only commit on release. Leaving the box or cancelling restores the original order.
+    if let Some(id) = view.held {
+        ui.ctx().request_repaint();
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let Some(from) = order.iter().position(|&item| item == id) {
+            if let Some(pos) = pointer.filter(|pos| clipped.contains(*pos)) {
+                let local = pos - bounds.min;
+                let to = grid.slot((pos.x * scale).round() as i32, (pos.y * scale).round() as i32)
+                    .min(order.len() - 1);
+                let target = order[to];
+                order.remove(from);
+                order.insert(to, id);
+                if released {
+                    if from != to {
+                        send(BoxAction::Move(id, target));
+                        let src = tiles.iter().position(|t| t.id == id).unwrap();
+                        let dst = tiles.iter().position(|t| t.id == target).unwrap();
+                        let item = tiles.remove(src);
+                        tiles.insert(dst, item);
+                    }
+                    view.positions.insert(id, local);
+                } else {
+                    draw_gap(to);
+                    let edge = ui.clip_rect();
+                    let speed = (pos.y - edge.bottom() + 32.0).max(0.0) - (edge.top() + 32.0 - pos.y).max(0.0);
+                    if speed != 0.0 { ui.scroll_with_delta(vec2(0.0, -speed * dt * 14.0)); }
+                }
+            } else if released || down {
+                order.remove(from);
+                // Hide the stale ticket until the overlay saves, with a fallback for rejected drops.
+                if released { view.withdrawing.insert(id, Instant::now()); }
+            }
+        }
+        if released || !down { view.held = None; }
+    }
+    if tiles.is_empty() && !armed {
+        let c = bounds.center();
+        let label = if active { "Drag items here to store them" } else { "Your box is empty" };
+        let tag = Rect::from_center_size(c, vec2(246.0, 46.0));
+        p.rect(tag, 9.0, SURFACE, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        paint_box(&p, c - vec2(95.0, 0.0), armed);
+        p.text(c + vec2(16.0, 0.0), Align2::CENTER_CENTER, label, semibold(12.5), ACCENT);
+    }
+    for (i, id) in order.into_iter().enumerate() {
+        if view.held == Some(id) { continue }
+        let tile = tiles.iter().find(|t| t.id == id).unwrap();
+        let key = format!("box-{px}-{}", tile.id);
+        let dest = slot(i + usize::from(insertion.is_some_and(|to| i >= to)));
+        let offset = view.positions.entry(id).or_insert(dest);
+        if (*offset - dest).length_sq() > 0.04 {
+            *offset += (dest - *offset) * (1.0 - (-24.0 * dt.min(0.05)).exp());
+            ui.ctx().request_repaint();
+        } else {
+            *offset = dest;
+        }
+        let rect = Rect::from_center_size(bounds.min + *offset, Vec2::splat(size));
+        if !ui.is_rect_visible(rect) { continue }
+        let resp = ui.interact(rect, ui.id().with(("packed", id)), if active { Sense::drag() } else { Sense::hover() });
+        if active && view.held.is_none() && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            p.rect_filled(rect, 10.0, Color32::WHITE);
+        }
+        if let Some((find, look)) = tile.art {
+            if !view.pics.contains_key(&key) {
+                if let Some(pic) = view.painter.as_mut().and_then(|p| {
+                    let bounds = p.look_bounds(find, look)?;
+                    p.look_in(px, find, 0.75, bounds, 0.90, look)
+                }) {
+                    view.pics.insert(key.clone(), ui.ctx().load_texture(&key, picture_image(pic, false), egui::TextureOptions::LINEAR));
+                }
+            }
+            if let Some(tex) = view.pics.get(&key) {
+                p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            } else {
+                p.text(rect.center(), Align2::CENTER_CENTER, tile.name, FontId::proportional(10.0), TEXT);
+            }
+        } else {
+            let c = rect.center();
+            p.rect_filled(Rect::from_center_size(c, vec2(32.0, 28.0)), 3.0, BERRY);
+            p.rect_filled(Rect::from_center_size(c - vec2(0.0, 10.0), vec2(36.0, 8.0)), 2.0, ACCENT);
+            let gold = Color32::from_rgb(248, 196, 69);
+            p.rect_filled(Rect::from_center_size(c, vec2(6.0, 28.0)), 1.0, gold);
+            for x in [-5.0, 5.0] {
+                p.circle_stroke(c + vec2(x, -18.0), 4.5, Stroke::new(3.0_f32, gold));
+            }
+        }
+        resp.on_hover_text(tile.name);
+    }
+    active.then_some((clipped, grid))
+}
+
+#[test]
+fn incoming_yard_item_opens_a_gap_without_mutating_inventory() {
+    let mut view = YardView::new(Default::default(), 0);
+    for id in [10, 11] {
+        view.inventory.packed.push(crate::yard::BoxTile { id, name: "Present", art: None });
+    }
+    let ctx = egui::Context::default();
+    let mut frame = |feedback| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                decoration_box(ui, &mut view, true, feedback, None, |_| panic!("unexpected pickup"));
+            });
+        });
+        (view.positions[&10], view.positions[&11])
+    };
+    let initial = frame(0);
+    let preview = frame(2); // slot 1, between the two copies
+    assert_eq!(preview.0, initial.0);
+    assert!(preview.1.x > initial.1.x);
+    assert!(frame(0).1.x < preview.1.x);
+    assert_eq!(view.inventory.packed.len(), 2);
+}
+
+#[test]
+fn box_reorders_matching_copies_only_on_release() {
+    use egui::{Event, PointerButton, RawInput};
+    let mut view = YardView::new(Default::default(), 0);
+    view.inventory.packed.push(crate::yard::BoxTile { id: 42, name: "Present", art: None });
+    for id in [43, 44] {
+        view.inventory.packed.push(crate::yard::BoxTile { id, name: "Present", art: None });
+    }
+    let ctx = egui::Context::default();
+    let mut pickups = Vec::new();
+    let mut frame = |events| {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                decoration_box(ui, &mut view, true, 0, None, |id| pickups.push(id));
+            });
+        });
+    };
+    let start = pos2(55.0, 58.0);
+    let end = pos2(200.0, 58.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(vec![]);
+    frame(vec![Event::PointerMoved(start), button(start, true)]);
+    frame(vec![Event::PointerMoved(end)]);
+    frame(vec![button(end, false)]);
+    assert_eq!(pickups, [BoxAction::Pick(42), BoxAction::Move(42, 44)]);
+    assert_eq!(view.inventory.packed.iter().map(|t| t.id).collect::<Vec<_>>(), [43, 44, 42]);
+    assert!(view.withdrawing.is_empty());
+}
+
+#[test]
+fn box_gesture_hands_off_once_even_when_drag_leaves_settings() {
+    use egui::{Event, PointerButton, RawInput};
+    let mut view = YardView::new(Default::default(), 0);
+    view.inventory.packed.push(crate::yard::BoxTile { id: 42, name: "Present", art: None });
+    let ctx = egui::Context::default();
+    let mut pickups = Vec::new();
+    let mut frame = |events| {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                decoration_box(ui, &mut view, true, 0, None, |id| pickups.push(id));
+            });
+        });
+    };
+    let start = pos2(55.0, 58.0);
+    let outside = pos2(720.0, 240.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(vec![]);
+    frame(vec![Event::PointerMoved(start), button(start, true), Event::PointerMoved(pos2(380.0, 180.0))]);
+    frame(vec![Event::PointerMoved(pos2(240.0, 120.0))]);
+    frame(vec![Event::PointerMoved(outside)]);
+    frame(vec![button(outside, false), Event::PointerGone]);
+    assert_eq!(pickups, [BoxAction::Pick(42)]);
+    assert!(view.withdrawing.contains_key(&42));
 }
 
 /// A little padlock over a tile whose day hasn't come yet.
@@ -475,7 +809,7 @@ impl SettingsApp {
             start: Instant::now(),
             quirks: (0..96).map(Quirks::new).collect(),
             designs: (0..24).map(|i| flakes::crystal(i * 31 + 7)).collect(),
-            page: Page::General,
+            page: if crate::updater::dev_build() && std::env::args().any(|arg| arg == "--yard") { Page::Yard } else { Page::General },
             twinkle_advanced: false,
             sparkles_advanced: false,
             snow_advanced: false,
@@ -490,7 +824,6 @@ impl SettingsApp {
             flag_check: Instant::now() - Duration::from_secs(1),
             limit_help: false,
             scroll_to_room: false,
-            room_flash: None,
             update: Default::default(),
             update_sent: None,
         }
@@ -571,7 +904,7 @@ impl SettingsApp {
             self.sent_yard_trash = None;
             return;
         };
-        let trash = self.yard_trash_rect.and_then(|rect| self.trash_target(rect, pixels_per_point));
+        let trash = self.yard_trash_rect.and_then(|(rect, grid)| self.trash_target(rect, grid, pixels_per_point));
         let sent = (controller.0 as isize, trash);
         if self.sent_yard_trash != Some(sent) {
             if let Ok(bytes) = serde_json::to_vec(&trash) {
@@ -582,11 +915,12 @@ impl SettingsApp {
         }
     }
 
-    fn trash_target(&self, rect: Rect, ppp: f32) -> Option<platform::YardTrash> {
+    fn trash_target(&self, rect: Rect, grid: platform::BoxGrid, ppp: f32) -> Option<platform::YardTrash> {
         Some(platform::YardTrash {
             window: self.settings_hwnd?,
             process: std::process::id(),
             rect: trash_client_rect(rect, ppp)?,
+            grid,
         })
     }
 
@@ -1166,7 +1500,7 @@ impl SettingsApp {
     fn yard_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         // the page's width, before anything on it can stretch it
         let page_w = ui.available_width();
-        if let Some(on) = self.page_header(ui, "Yard", "A sleigh with presents, and three new finds for every day of December", Some(self.s.yard.enabled)) {
+        if let Some(on) = self.page_header(ui, "Yard", "Collect presents and decorate your desktop", Some(self.s.yard.enabled)) {
             self.s.yard.enabled = on;
         }
         if !self.s.yard.enabled {
@@ -1174,26 +1508,20 @@ impl SettingsApp {
         }
 
         // what's been found, re-read whenever the yard writes it down
-        let view = self.yard.get_or_insert_with(|| YardView {
-            painter: None,
-            pics: Default::default(),
-            inventory: crate::yard::inventory().unwrap_or_default(),
-            gift_previews: Default::default(),
-            gift_start: Instant::now(),
-            gift_seed: self.start.elapsed().as_micros() as u32,
-            admin_pick: 0,
-            admin_day: crate::advent::pretend_day(),
-            zoom: None,
-            read_at: Instant::now(),
-            stamp: yard_stamp(),
-            confirm_clear: false,
-        });
-        if view.read_at.elapsed() > Duration::from_millis(800) {
+        let view = self.yard.get_or_insert_with(|| YardView::new(
+            crate::yard::inventory().unwrap_or_default(), self.start.elapsed().as_micros() as u32,
+        ));
+        if view.read_at.elapsed() > Duration::from_millis(120) {
             view.read_at = Instant::now();
             let st = yard_stamp();
             if st != view.stamp {
                 if let Some(inventory) = crate::yard::inventory() {
                     view.stamp = st;
+                    // Tickets keep their appearance across moves. Retain their textures
+                    // so a save during a drag does not rerender the entire box.
+                    view.pics.retain(|key, _| !key.starts_with("box-") || key.rsplit('-').next()
+                        .and_then(|id| id.parse::<u32>().ok())
+                        .is_some_and(|id| inventory.packed.iter().any(|tile| tile.id == id)));
                     view.inventory = inventory;
                 }
             }
@@ -1204,12 +1532,34 @@ impl SettingsApp {
         let ppp = ctx.pixels_per_point();
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
 
-        section(ui, "How it works", "");
+        // Keep the play instructions and the box together, above the calendar.
         card(ui, |ui| {
-            para(ui, "Every few hours a sleigh flies over and drops presents. Click one to open it.");
-            para(ui, "Each day of December opens up three more things that can come out of them. Now and then one holds a snowman.");
-            para(ui, "Drag anything in the yard to move it, or click it to see what it does.");
+            ui.label(RichText::new("How it works").font(semibold(14.0)).color(TEXT));
+            ui.add_space(3.0);
+            para(ui, "Every few hours the sleigh drops presents. Click one to unwrap it. Three new finds join the mix each day through December 25.");
+            para(ui, "Click a decoration to see what it does. Drag it into the box to store it, move it within the box to reorder, or drag it out to play.");
         });
+
+        let total = view.inventory.total;
+        let limit = &mut self.s.yard.limit;
+        if self.scroll_to_room {
+            self.scroll_to_room = false;
+            ui.scroll_to_rect(Rect::from_min_size(ui.cursor().min, Vec2::splat(1.0)), Some(egui::Align::TOP));
+        }
+        let count = if *limit { format!("{total} of {} in yard", config::YARD_LIMIT) } else { format!("{total} in yard") };
+        section(ui, "Decoration box", &count);
+        let active = self.running && self.s.yard.enabled && self.settings_hwnd.is_some() && !self.limit_help && view.zoom.is_none();
+        self.yard_trash_rect = decoration_box(ui, view, active, self.trash_feedback, self.trash_poof, |action| {
+            match action {
+                BoxAction::Pick(id) => { platform::send_copydata(platform::COPY_BOX_DRAG, &id.to_le_bytes()); }
+                BoxAction::Move(id, target) => {
+                    platform::send_copydata(platform::COPY_BOX_MOVE, &serde_json::to_vec(&(id, target)).unwrap());
+                }
+            }
+        });
+        if *limit && total >= config::YARD_LIMIT {
+            note(ui, "Your yard is full. Drag something into the box to make room.");
+        }
 
         // ---- the calendar, a card for each day: found ones in full, the rest as
         // shadows, days still to come locked
@@ -1330,92 +1680,12 @@ impl SettingsApp {
           ui.add_space(gap - ui.spacing().item_spacing.y);
         }
 
-        // ---- manage what's in the desktop yard
-        let total = view.inventory.total;
-        let limit = &mut self.s.yard.limit;
-        let things = if total == 1 { "1 thing".to_string() } else { format!("{total} things") };
-        if self.scroll_to_room {
-            self.scroll_to_room = false;
-            ui.scroll_to_rect(Rect::from_min_size(ui.cursor().min - vec2(0.0, 16.0), vec2(1.0, 1.0)), Some(egui::Align::TOP));
-        }
-        section(ui, "In your yard", &if *limit { format!("{total} of {}", config::YARD_LIMIT) } else { things });
-        let flash = self.room_flash.map(|t| t.elapsed().as_secs_f32()).filter(|t| *t < 2.6);
-        if flash.is_none() {
-            self.room_flash = None;
-        }
+        section(ui, "Yard options", "");
         card(ui, |ui| {
-            // the limit, glowing for a moment when a full yard sent you here
-            let top = ui.cursor().min;
-            setting_row(
-                ui,
-                &format!("Keep the yard to {} things", config::YARD_LIMIT),
-                "Presents wait until there's room",
-                limit,
-            );
-            if let Some(t) = flash {
-                let a = if t < 1.2 { 1.0 } else { 1.0 - (t - 1.2) / 1.4 };
-                let r = Rect::from_min_max(top, pos2(ui.max_rect().right(), ui.cursor().min.y - 6.0)).expand2(vec2(8.0, 6.0));
-                ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(2.0_f32, ACCENT.gamma_multiply(a)), StrokeKind::Outside);
-                ui.ctx().request_repaint();
-            }
-            if *limit && total >= config::YARD_LIMIT {
-                note(ui, "Full. Remove something to open your next present.");
-            }
+            setting_row(ui, "Present sounds", "Play ticks and chimes when you unwrap a present", &mut self.s.yard.sounds);
             divider(ui);
-            let active = self.running && self.s.yard.enabled && self.settings_hwnd.is_some();
-            let resting_subtitle = if active {
-                "Drop a yard item here to remove it"
-            } else if !self.s.yard.enabled {
-                "Turn on the Yard to use Trash"
-            } else {
-                "Trash is unavailable while the Yard is disconnected"
-            };
-            let width = ui.available_width();
-            let wrap_width = (width - 56.0).max(1.0);
-            let font = FontId::proportional(12.0);
-            let words = ui.painter().layout(resting_subtitle.to_string(), font.clone(), Color32::PLACEHOLDER, wrap_width);
-            let height = (41.0 + words.size().y).max(65.0);
-            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-            let clipped = rect.intersect(ui.clip_rect());
-            let armed = active && self.trash_feedback & 1 != 0 && !self.limit_help && view.zoom.is_none()
-                && self.settings_hwnd.zip(trash_client_rect(clipped, ppp)).is_some_and(|(window, rect)| {
-                    platform::YardTrash { window, process: std::process::id(), rect }.contains_cursor()
-                });
-            let subtitle = if armed { "Release to remove" } else { resting_subtitle };
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, active, format!("Trash. {subtitle}")));
-            if ui.is_rect_visible(rect) {
-                let paint = ui.painter().with_clip_rect(clipped);
-                let ink = if armed { Color32::WHITE } else if active { Color32::from_rgb(125, 31, 41) } else { MUTED };
-                let fill = if armed { BERRY } else if active { Color32::from_rgb(251, 226, 228) } else { SURFACE2 };
-                let border = if armed { BERRY } else if active { Color32::from_rgb(225, 161, 167) } else { BORDER };
-                let corner = CornerRadius::same(10);
-                paint.rect_filled(rect, corner, fill);
-                paint.rect_stroke(rect, corner, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-                let icon = rect.left_center() + vec2(25.0, 0.0);
-                let line = Stroke::new(1.5_f32, ink);
-                paint.line_segment([icon + vec2(-8.0, -5.0), icon + vec2(8.0, -5.0)], line);
-                paint.line_segment([icon + vec2(-3.0, -8.0), icon + vec2(3.0, -8.0)], line);
-                let bin = Rect::from_min_max(icon + vec2(-6.0, -2.0), icon + vec2(6.0, 8.0));
-                paint.rect_stroke(bin, CornerRadius::same(2), line, StrokeKind::Inside);
-                let left = rect.left() + 44.0;
-                paint.text(pos2(left, rect.top() + 11.0), Align2::LEFT_TOP, "Trash", semibold(14.0), ink);
-                let words = if armed { paint.layout(subtitle.to_string(), font, ink, wrap_width) } else { words };
-                paint.galley(pos2(left, rect.top() + 30.0), words, ink);
-                if let Some(poof) = self.trash_poof {
-                    let t = poof.elapsed().as_secs_f32() / TRASH_POOF_DURATION.as_secs_f32();
-                    for i in 0..9 {
-                        let angle = i as f32 * std::f32::consts::TAU / 9.0;
-                        let offset = vec2(angle.cos(), angle.sin()) * (7.0 + 21.0 * t);
-                        let fade = (1.0 - t).clamp(0.0, 1.0);
-                        let outline = Color32::from_rgb(151, 48, 63).gamma_multiply(fade);
-                        let fill = Color32::WHITE.gamma_multiply(fade);
-                        paint.circle(icon + offset, 2.5 + t * 1.6, fill, Stroke::new(1.1_f32, outline));
-                    }
-                }
-                if active {
-                    self.yard_trash_rect = Some(clipped);
-                }
-            }
+            setting_row(ui, &format!("Limit the yard to {} items", config::YARD_LIMIT),
+                "Keep things running smoothly. Stored items don't count toward the limit.", limit);
         });
 
         // ---- admin, for trying things out (only in builds run from cargo's target folder)
@@ -1533,16 +1803,11 @@ impl SettingsApp {
             view.zoom = None;
         }
 
-        // ---- sounds, just above starting over
-        card(ui, |ui| {
-            setting_row(ui, "Sounds", "Ticks and chimes when you open a present", &mut self.s.yard.sounds);
-        });
-
         // ---- start over
         section(ui, "Start over", "");
         card(ui, |ui| {
             if !view.confirm_clear {
-                para(ui, "Clear away every snowman, present and find in the yard. What you've found stays in your collection.");
+                para(ui, "Clear away every snowman, present and find in the yard. Packed items and your collection stay safe.");
                 if ui.button("Clear the yard").clicked() {
                     view.confirm_clear = true;
                 }
@@ -1569,7 +1834,7 @@ impl SettingsApp {
                 ui.set_width(380.0);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.label(RichText::new("Your yard is full").font(semibold(19.0)));
-                para(ui, "Too much in the yard can slow your computer down. Remove something to open this present, or turn off the limit.");
+                para(ui, "Too much in the yard can slow your computer down. Pack something away or turn off the limit.");
                 ui.add_space(6.0);
                 let mut out = None;
                 ui.horizontal(|ui| {
@@ -1591,7 +1856,6 @@ impl SettingsApp {
                 }
                 self.limit_help = false;
                 self.scroll_to_room = true;
-                self.room_flash = Some(Instant::now());
             }
             None if modal.should_close() => self.limit_help = false,
             None => {}
@@ -2342,13 +2606,20 @@ impl eframe::App for SettingsApp {
         }
         self.sync_active_effects();
         let feedback = self.controller.map_or(0, platform::yard_trash_feedback);
-        if feedback >> 1 != self.trash_feedback >> 1 && feedback >> 1 != 0 {
+        if feedback >> 16 != self.trash_feedback >> 16 && feedback >> 16 != 0 {
             self.trash_poof = Some(Instant::now());
         } else if self.trash_poof.is_some_and(|start| start.elapsed() >= TRASH_POOF_DURATION) {
             self.trash_poof = None;
         }
+        // The overlay saves before clearing the hover slot. Read that save
+        // immediately so the preview gap never closes between those frames.
+        if self.trash_feedback & 0xffff != 0 && feedback & 0xffff == 0 {
+            if let Some(view) = &mut self.yard {
+                view.read_at = Instant::now() - Duration::from_secs(1);
+            }
+        }
         self.trash_feedback = feedback;
-        // a present was clicked in a full yard: go to the limit and say why
+        // a present was clicked in a full yard: show the box and explain why
         if self.flag_check.elapsed() > Duration::from_millis(250) {
             self.flag_check = Instant::now();
             let flag = config::yard_full_flag();
@@ -2357,7 +2628,6 @@ impl eframe::App for SettingsApp {
                 self.select_page(Page::Yard);
                 self.limit_help = true;
                 self.scroll_to_room = true;
-                self.room_flash = Some(Instant::now());
             }
         }
 

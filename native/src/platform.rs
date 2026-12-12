@@ -9,7 +9,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetAncestor, GetCursorPos, GetPropW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    EnumWindows, FindWindowW, GetAncestor, GetPropW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, PostMessageW,
     RemovePropW, SendMessageTimeoutW, SetForegroundWindow, SetPropW, ShowWindow, WindowFromPoint,
     GA_ROOT, SMTO_ABORTIFHUNG, SW_RESTORE, WM_APP, WM_CLOSE, WM_COPYDATA,
 };
@@ -18,6 +18,8 @@ pub const MSG_CLASS: PCWSTR = w!("HolidayLights.Controller");
 pub const SETTINGS_TITLE: &str = "Holiday Lights";
 pub const WM_APP_SHOW_SETTINGS: u32 = WM_APP + 2;
 
+pub const COPY_BOX_DRAG: usize = 11;
+pub const COPY_BOX_MOVE: usize = 12;
 pub const COPY_SETTINGS_EDITS: usize = 10;
 pub const COPY_QUIT: usize = 2;
 /// Empty the yard (from the settings window).
@@ -34,19 +36,47 @@ pub struct YardTrash {
     pub window: isize,
     pub process: u32,
     pub rect: [i32; 4],
+    // Unclipped grid in physical client pixels, even when scrolled.
+    pub grid: BoxGrid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BoxGrid {
+    pub origin: [i32; 2],
+    pub width: u32,
+    pub cols: u32,
+}
+
+impl BoxGrid {
+    pub fn slot(self, x: i32, y: i32) -> usize {
+        let cols = self.cols.max(1) as usize;
+        let cell = |v: i32, start| v.saturating_sub(start).max(0) as usize * cols / self.width.max(1) as usize;
+        cell(y, self.origin[1]) * cols + cell(x, self.origin[0]).min(cols - 1)
+    }
+}
+
+#[test]
+fn box_slot_keeps_scrolled_rows_and_clamps_padding() {
+    let grid = BoxGrid { origin: [400, -60], width: 450, cols: 4 };
+    assert_eq!(grid.slot(398, 10), 0);
+    assert_eq!(grid.slot(515, 10), 1);
+    assert_eq!(grid.slot(860, 10), 3);
+    assert_eq!(grid.slot(420, 60), 4);
 }
 
 impl YardTrash {
+    pub fn slot(self, mut point: POINT) -> usize {
+        if unsafe { ScreenToClient(HWND(self.window as *mut _), &mut point).as_bool() } {
+            self.grid.slot(point.x, point.y)
+        } else {
+            usize::MAX
+        }
+    }
+
     pub fn accepts(self, point: POINT) -> bool {
         let hwnd = HWND(self.window as *mut _);
         self.contains_screen_point(point)
             && unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd }
-    }
-
-    /// Guard against a stale feedback bit if the pointer or the clipped rect has moved.
-    pub fn contains_cursor(self) -> bool {
-        let mut point = POINT::default();
-        (unsafe { GetCursorPos(&mut point).is_ok() }) && self.contains_screen_point(point)
     }
 
     pub fn contains_screen_point(self, mut point: POINT) -> bool {
@@ -69,7 +99,7 @@ impl YardTrash {
 
 const YARD_TRASH_FEEDBACK: PCWSTR = w!("HolidayLights.YardTrashFeedback");
 
-/// Low bit: the current drag is over an eligible Trash target. Other bits: poof sequence.
+/// Low 16 bits hold the insertion slot plus one (zero when outside). Upper bits count poofs.
 pub fn yard_trash_feedback(controller: HWND) -> usize {
     unsafe { GetPropW(controller, YARD_TRASH_FEEDBACK).0 as usize }
 }
