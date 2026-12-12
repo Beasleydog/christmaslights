@@ -189,6 +189,7 @@ pub struct Settings {
     pub physics: bool,
     pub fade_near_cursor: bool,
     pub hide_fullscreen: bool,
+    pub backdrop: Backdrop,
     pub smooth: bool,
     pub start_with_windows: bool,
     pub auto_update: bool,
@@ -196,6 +197,21 @@ pub struct Settings {
     pub sparkles: Sparkles,
     pub snow: Snow,
     pub yard: Yard,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Backdrop {
+    pub enabled: bool,
+    pub minutes: u32,
+    pub opacity: f32,
+    pub fade_seconds: f32,
+}
+
+impl Default for Backdrop {
+    fn default() -> Self {
+        Self { enabled: false, minutes: 5, opacity: 0.85, fade_seconds: 3.0 }
+    }
 }
 
 /// The yard along the bottom of the screen: snowballs to push into snowmen, a sleigh
@@ -250,6 +266,7 @@ impl Default for Settings {
             physics: true,
             fade_near_cursor: false,
             hide_fullscreen: true,
+            backdrop: Backdrop::default(),
             smooth: false,
             start_with_windows: false,
             auto_update: true,
@@ -273,6 +290,9 @@ impl Settings {
     }
 
     pub fn sanitized(mut self) -> Self {
+        self.backdrop.minutes = self.backdrop.minutes.clamp(1, 120);
+        self.backdrop.opacity = self.backdrop.opacity.clamp(0.0, 1.0);
+        self.backdrop.fade_seconds = self.backdrop.fade_seconds.clamp(0.5, 15.0);
         self.bulb_size = self.bulb_size.clamp(0.5, 2.0);
         self.spacing = self.spacing.clamp(20.0, 120.0);
         self.brightness = self.brightness.clamp(0.1, 1.6);
@@ -312,6 +332,7 @@ impl Settings {
             auto_update: keep.auto_update,
             all_monitors: keep.all_monitors,
             hide_fullscreen: keep.hide_fullscreen,
+            backdrop: keep.backdrop,
             smooth: keep.smooth,
             ..Settings::default()
         };

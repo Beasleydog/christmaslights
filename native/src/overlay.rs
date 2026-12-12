@@ -26,6 +26,7 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod backdrop;
 pub(crate) const OVERLAY_CLASS: PCWSTR = w!("HolidayLights.Strip");
 const WM_TRAY: u32 = WM_APP + 1;
 
@@ -262,7 +263,11 @@ fn monitors() -> Vec<MonitorInfo> {
 /// True when another app's window has focus and covers its whole monitor
 /// (borderless games, fullscreen video). Ignores our own windows and the desktop.
 fn foreground_is_fullscreen() -> bool {
-    fullscreen_monitor().is_some()
+    // QUNS_BUSY can be triggered by our own monitor-sized overlay. Check the
+    // foreground window directly for borderless games and browser video.
+    matches!(unsafe { SHQueryUserNotificationState() },
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN) | Ok(QUNS_PRESENTATION_MODE))
+        || fullscreen_monitor().is_some()
 }
 
 /// The monitor a fullscreen window (a video, a game, a slideshow) is covering, if the
@@ -347,6 +352,7 @@ pub struct App {
     sprites: HashMap<u32, SpriteEntry>,
     sprite_key: (config::BulbStyle, u32, config::WireColor),
     hidden_for_fullscreen: bool,
+    backdrop: backdrop::Layer,
     dirty: bool,
     /// the yard's bulb marks (outlined, put in place of) as last drawn
     bulbs_drawn: u32,
@@ -477,6 +483,7 @@ impl App {
     }
 
     fn rebuild(&mut self) {
+        self.backdrop = backdrop::Layer::default();
         self.pending_rebuild = None;
         self.dirty = true;
         self.rebuild_snow();
@@ -1038,20 +1045,7 @@ impl App {
     }
 
     fn housekeeping(&mut self) {
-        // hide while a fullscreen game / video / presentation is in front
-        // QUNS_BUSY alone can't be trusted: our own monitor-sized topmost snow window
-        // trips it, which would make us hide/show in a loop. So for that case check the
-        // foreground window ourselves.
-        let busy = if self.settings.hide_fullscreen {
-            // Windows doesn't always call a browser's fullscreen video "busy", so look at
-            // the window in front every time too
-            match unsafe { SHQueryUserNotificationState() } {
-                Ok(QUNS_RUNNING_D3D_FULL_SCREEN) | Ok(QUNS_PRESENTATION_MODE) => true,
-                _ => foreground_is_fullscreen(),
-            }
-        } else {
-            false
-        };
+        let busy = self.settings.hide_fullscreen && foreground_is_fullscreen();
         if busy != self.hidden_for_fullscreen {
             self.hidden_for_fullscreen = busy;
             self.set_visible(!busy);
@@ -1065,6 +1059,7 @@ impl App {
         // stay above other topmost windows (e.g. after a toast or the taskbar pops),
         // snow first so the lights hang in front of it
         if !self.hidden_for_fullscreen {
+            self.backdrop.raise();
             self.snow.keep_on_top();
             for s in &self.strips {
                 unsafe {
@@ -1388,6 +1383,7 @@ pub fn run() {
             ..Default::default()
         };
         RegisterClassExW(&wc2);
+        backdrop::register(hinst);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
         let controller = CreateWindowExW(
@@ -1433,6 +1429,7 @@ pub fn run() {
             sprites: HashMap::new(),
             sprite_key: (config::BulbStyle::Classic, 0, config::WireColor::Green),
             hidden_for_fullscreen: false,
+            backdrop: backdrop::Layer::default(),
             dirty: true,
             bulbs_drawn: u32::MAX,
             pending_rebuild: None,
@@ -1559,6 +1556,17 @@ pub fn run() {
                 next_house = now + Duration::from_millis(if snowing { 700 } else { 1500 });
             }
 
+            let next_backdrop = if app.settings.backdrop.enabled && !app.hidden_for_fullscreen
+                && (!app.strips.is_empty() || !app.snow.is_empty()) {
+                let (next, created) = app.backdrop.tick(now, &app.settings, app.hinst);
+                if created {
+                    app.raise_layers();
+                }
+                Some(next)
+            } else {
+                app.backdrop = backdrop::Layer::default();
+                None
+            };
             let showing = app.settings.enabled && !app.hidden_for_fullscreen && !app.strips.is_empty();
             let physics_live = showing && (app.physics_awake() || app.cursor_near() || app.hole_drawn);
             let lights_animating = showing && (!app.settings.is_static() || physics_live);
@@ -1637,6 +1645,9 @@ pub fn run() {
             }
             // sleep until the next frame, housekeeping tick, or any message
             let mut wake = app.save_settings_at.map_or(next_house, |at| at.min(next_house));
+            if let Some(next) = next_backdrop {
+                wake = wake.min(next);
+            }
             if app.gpu.is_none() && app.settings.anything_on() {
                 wake = wake.min(next_gpu_retry);
             }

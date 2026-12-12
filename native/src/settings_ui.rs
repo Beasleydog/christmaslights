@@ -1959,6 +1959,19 @@ impl SettingsApp {
             setting_row(ui, "Extra smooth", "60 fps instead of 30; uses a little more power", &mut self.s.smooth);
         });
 
+        section(ui, "Idle backdrop", "Always off in fullscreen");
+        card(ui, |ui| {
+            let bg = &mut self.s.backdrop;
+            setting_row(ui, "Dim the desktop", "Fade to black behind the decorations until you move the mouse", &mut bg.enabled);
+            if bg.enabled {
+                let mut minutes = bg.minutes as f32;
+                slider(ui, "Mouse idle for", &mut minutes, 1.0..=120.0, true, |v| format!("{v:.0} min"));
+                bg.minutes = minutes.round() as u32;
+                slider(ui, "Opacity", &mut bg.opacity, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
+                slider(ui, "Fade in", &mut bg.fade_seconds, 0.5..=15.0, false, |v| format!("{v:.1} s"));
+            }
+        });
+
         section(ui, "System", "");
         card(ui, |ui| {
             setting_row(ui, "Start with Windows", "Come on automatically when you sign in", &mut self.s.start_with_windows);
