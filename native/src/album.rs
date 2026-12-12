@@ -692,6 +692,41 @@ mod tests {
     }
 
     #[test]
+    fn large_tree_draws_on_first_frame_and_after_resize() {
+        let mut p = Painter::new(&[[255, 60, 60]]).unwrap();
+        let mut tree = decor::Thing::new(1, decor::Deco::Tree, 1, 320.0);
+        for height in [0.9, 0.55] {
+            tree.grow_tree(Some(height), 960.0, 640.0, 1.0, 3.0);
+            let pic = p.draw(640, |ink, gpu| {
+                tree.draw(ink, gpu, 1.0, 1.25, &[], 0.0, 8, (320.0, 610.0));
+            }).unwrap();
+            let pixel = |x: usize, y: usize| &pic.rgba[(y * 640 + x) * 4..][..4];
+            let middle = pixel(320, 610 - (height * 320.0) as usize);
+            assert!(middle[1] > middle[0] && middle[3] == 255);
+            assert_eq!(pixel(10, 10)[3], 0);
+            assert_eq!(pixel(320, 150)[3] > 0, height > 0.8);
+            if height > 0.8 {
+                if let Some(path) = std::env::var_os("HL_TREE_PREVIEW") {
+                    std::fs::write(path, &pic.rgba).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn countdown_is_ornament_sized_in_the_yard() {
+        let mut p = Painter::new(&[[255, 60, 60], [80, 200, 255]]).unwrap();
+        let mut size = |key| {
+            let [l, t, r, b] = p.find_bounds(crate::advent::by_key(key).unwrap().find).unwrap();
+            (r - l, b - t)
+        };
+        let clock = size("countdown");
+        let star = size("starornament");
+        let bell = size("jinglebell");
+        assert!(clock.0 <= star.0 + 1.0 && clock.1 <= bell.1 + 1.0, "clock {clock:?}, star {star:?}, bell {bell:?}");
+    }
+
+    #[test]
     fn draws_every_find_and_its_shadow() {
         let mut p = Painter::new(&[[255, 60, 60], [80, 200, 255]]).expect("a Direct2D device");
         let ink = |pic: &Pic| pic.rgba.chunks(4).filter(|c| c[3] > 0).count();

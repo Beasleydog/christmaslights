@@ -212,6 +212,7 @@ struct SettingsApp {
     flag_check: Instant,
     /// the "yard is full" explanation is up
     limit_help: bool,
+    tree_help: bool,
     /// bring the box into view on the next frame of the Yard page
     scroll_to_room: bool,
     /// the "Check for updates" button's progress, filled in by its thread
@@ -825,6 +826,7 @@ impl SettingsApp {
             titlebar_done: false,
             flag_check: Instant::now() - Duration::from_secs(1),
             limit_help: false,
+            tree_help: false,
             scroll_to_room: false,
             update: Default::default(),
             update_sent: None,
@@ -1538,7 +1540,7 @@ impl SettingsApp {
         card(ui, |ui| {
             ui.label(RichText::new("How it works").font(semibold(14.0)).color(TEXT));
             ui.add_space(3.0);
-            para(ui, "Every few hours the sleigh drops presents. Click one to unwrap it. Three new finds join the mix each day through December 25.");
+            para(ui, "Every few hours the sleigh drops presents. Click one to unwrap it. Your first gift holds a tree. More finds join the mix each day through December 25.");
             para(ui, "Click a decoration to see what it does. Drag it into the box to store it, move it within the box to reorder, or drag it out to play.");
         });
 
@@ -1550,7 +1552,7 @@ impl SettingsApp {
         }
         let count = if *limit { format!("{total} of {} in yard", config::YARD_LIMIT) } else { format!("{total} in yard") };
         section(ui, "Decoration box", &count);
-        let active = self.running && self.s.yard.enabled && self.settings_hwnd.is_some() && !self.limit_help && view.zoom.is_none();
+        let active = self.running && self.s.yard.enabled && self.settings_hwnd.is_some() && !self.limit_help && !self.tree_help && view.zoom.is_none();
         self.yard_trash_rect = decoration_box(ui, view, active, self.trash_feedback, self.trash_poof, |action| {
             match action {
                 BoxAction::Pick(id) => { platform::send_copydata(platform::COPY_BOX_DRAG, &id.to_le_bytes()); }
@@ -1566,7 +1568,9 @@ impl SettingsApp {
         // ---- the calendar, a card for each day: found ones in full, the rest as
         // shadows, days still to come locked
         let days = crate::advent::days(crate::advent::season_year());
-        let cal: Vec<&'static crate::advent::Item> = days.concat();
+        let tree = [&crate::advent::TREE];
+        let mut cal = days.concat();
+        cal.push(tree[0]);
         let open = crate::advent::open_days().clamp(1, days.len());
         let have = |key: &str| view.inventory.found.iter().any(|f| f == key);
         let n_found = cal.iter().filter(|it| have(it.key)).count();
@@ -1584,25 +1588,35 @@ impl SettingsApp {
         let min_card = pad * 2.0 + 58.0 * 3.0 + tgap * 2.0;
         let cols = (((page_w + gap) / (min_card + gap)).floor() as usize).clamp(1, 5);
         let card_w = ((page_w - gap * (cols - 1) as f32) / cols as f32).floor();
-        let tile = ((card_w - pad * 2.0 - tgap * 2.0) / 3.0).floor().min(84.0);
+        let tile = ((card_w - pad * 2.0 - tgap * 2.0) / crate::advent::PER_DAY as f32).floor().min(84.0);
         let card_h = head + tile + pad;
-        let mut days_iter = days.iter().enumerate().peekable();
-        while days_iter.peek().is_some() {
+        // A separate row for the first gift, then the regular December grid.
+        let mut days_iter = std::iter::once((0, tree.as_slice()))
+            .chain(days.iter().enumerate().map(|(i, items)| (i + 1, items.as_slice())))
+            .peekable();
+        while let Some(&(first, _)) = days_iter.peek() {
           ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, gap);
-            for (i, items) in days_iter.by_ref().take(cols) {
-                let day = i + 1;
+            for (day, items) in days_iter.by_ref().take(if first == 0 { 1 } else { cols }) {
+                let first_gift = day == 0;
+                let grey = first_gift && !have(tree[0].key);
                 let locked = day > open;
                 let is_today = in_season && day == open;
+                let card_w = if first_gift { tile + 2.0 * pad } else { card_w };
                 let (card, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
                 let pt = ui.painter().clone();
-                pt.rect_filled(card, CornerRadius::same(12), if locked { SURFACE2 } else { SURFACE });
+                pt.rect_filled(card, CornerRadius::same(12), if locked || grey { SURFACE2 } else { SURFACE });
                 pt.rect_stroke(card, CornerRadius::same(12), if is_today { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) }, StrokeKind::Inside);
                 // the header: the date, and how many of the day's finds you have
                 let got = items.iter().filter(|it| have(it.key)).count();
                 let title = card.left_top() + vec2(pad + 2.0, 6.0);
-                pt.text(title, egui::Align2::LEFT_TOP, format!("Dec {day}"), semibold(12.5), if locked { FAINT } else { TEXT });
                 let right = card.right_top() + vec2(-pad - 2.0, 7.0);
+                let (title, align, label) = if first_gift {
+                    (card.center_top() + vec2(0.0, 6.0), egui::Align2::CENTER_TOP, tree[0].name.to_string())
+                } else {
+                    (title, egui::Align2::LEFT_TOP, format!("Dec {day}"))
+                };
+                pt.text(title, align, label, semibold(12.5), if locked || grey { FAINT } else { TEXT });
                 if locked {
                     pt.text(right, egui::Align2::RIGHT_TOP, "Locked", egui::FontId::proportional(11.0), FAINT);
                 } else if is_today {
@@ -1610,16 +1624,13 @@ impl SettingsApp {
                     let chip = Rect::from_min_size(right - vec2(g.size().x + 12.0, 2.0), g.size() + vec2(12.0, 4.0));
                     pt.rect_filled(chip, CornerRadius::same(8), ACCENT);
                     pt.galley(chip.min + vec2(6.0, 2.0), g, ACCENT_INK);
-                } else {
+                } else if !first_gift {
                     let done = got == items.len();
                     pt.text(right, egui::Align2::RIGHT_TOP, format!("{got}/{}", items.len()), egui::FontId::proportional(11.0), if done { ACCENT } else { MUTED });
                 }
-                // three slots; a day with fewer finds leaves the rest empty
-                for k in 0..crate::advent::PER_DAY {
-                    let r = Rect::from_min_size(card.left_top() + vec2(pad + k as f32 * (tile + tgap), head), vec2(tile, tile));
-                    let Some(item) = items.get(k).copied() else {
-                        continue;
-                    };
+                let offset = (card_w - items.len() as f32 * (tile + tgap) + tgap) * 0.5;
+                for (k, &item) in items.iter().enumerate() {
+                    let r = Rect::from_min_size(card.left_top() + vec2(offset + k as f32 * (tile + tgap), head), vec2(tile, tile));
                     if locked {
                         pt.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
                         continue;
@@ -1671,7 +1682,7 @@ impl SettingsApp {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                     }
-                    resp.on_hover_text(if state == 0 { format!("{} (click to see it bigger)", item.name) } else { "Not found yet".to_string() });
+                    resp.on_hover_text(if state == 0 { format!("{} (click to see it bigger)", item.name) } else if first_gift { "Open your first present to unlock the tree".to_string() } else { "Not found yet".to_string() });
                 }
                 if locked {
                     padlock(&pt, card.left_top() + vec2(card_w * 0.5, head + tile * 0.5 - 4.0));
@@ -1684,6 +1695,11 @@ impl SettingsApp {
 
         section(ui, "Yard options", "");
         card(ui, |ui| {
+            setting_row(ui, "Big tree", "Click to shrink or grow the tree. Ctrl-hover opens it until 3 seconds after you move away.", &mut self.s.yard.big_tree);
+            if self.s.yard.big_tree {
+                slider(ui, "Screen height", &mut self.s.yard.tree_height, 0.25..=0.90, false, |v| format!("{:.0}%", v * 100.0));
+            }
+            divider(ui);
             setting_row(ui, "Present sounds", "Play ticks and chimes when you unwrap a present", &mut self.s.yard.sounds);
             divider(ui);
             setting_row(ui, &format!("Limit the yard to {} items", config::YARD_LIMIT),
@@ -1726,6 +1742,7 @@ impl SettingsApp {
                     .iter()
                     .enumerate()
                     .flat_map(|(i, d)| d.iter().map(move |it| (format!("{:>2}  {}", i + 1, it.name), it.key)))
+                    .chain(std::iter::once((crate::advent::TREE.name.to_string(), crate::advent::TREE.key)))
                     .chain(std::iter::once(("Snowman".to_string(), crate::advent::SNOWMAN.key)))
                     .collect();
                 view.admin_pick = view.admin_pick.min(items.len() - 1);
@@ -1816,7 +1833,7 @@ impl SettingsApp {
                     pt.image(tex.id(), pic, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
                 pt.text(pos2(card.center().x, pic.bottom() + 14.0), Align2::CENTER_TOP, z.item.name, FontId::proportional(20.0), TEXT);
-                pt.text(pos2(card.center().x, pic.bottom() + 42.0), Align2::CENTER_TOP, format!("December {}", z.day), FontId::proportional(13.0), MUTED);
+                pt.text(pos2(card.center().x, pic.bottom() + 42.0), Align2::CENTER_TOP, if z.day == 0 { "First gift".to_string() } else { format!("December {}", z.day) }, FontId::proportional(13.0), MUTED);
                 if resp.clicked() {
                     close = true;
                 }
@@ -1850,6 +1867,29 @@ impl SettingsApp {
                 });
             }
         });
+    }
+
+    fn tree_popup(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::new("first-tree"))
+            .frame(Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(24)))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.spacing_mut().item_spacing.y = 12.0;
+                ui.label(RichText::new("Your tree is ready to decorate").font(semibold(19.0)).color(TEXT));
+                para(ui, "Hold Ctrl and drag a decoration onto a branch. When the tree lights up, let go to hang it there.");
+                divider(ui);
+                setting_row(ui, "Big tree", "Grow your tree to make room for more decorations.", &mut self.s.yard.big_tree);
+                if self.s.yard.big_tree {
+                    slider(ui, "Screen height", &mut self.s.yard.tree_height, 0.25..=0.90, false, |v| format!("{:.0}%", v * 100.0));
+                }
+                para(ui, "Click the big tree to shrink it or grow it back. You can change its size anytime in Yard options.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pill_button(ui, "Done", ACCENT, true)
+                }).inner
+            });
+        if modal.inner || modal.should_close() {
+            self.tree_help = false;
+        }
     }
 
     /// Why a present wouldn't open: the yard is full. Make room, or lift the limit.
@@ -1962,10 +2002,10 @@ impl SettingsApp {
         section(ui, "Idle backdrop", "Always off in fullscreen");
         card(ui, |ui| {
             let bg = &mut self.s.backdrop;
-            setting_row(ui, "Dim the desktop", "Fade to black behind the decorations until you move the mouse", &mut bg.enabled);
+            setting_row(ui, "Dim the desktop", "Fade to black behind the decorations until you move the mouse or type", &mut bg.enabled);
             if bg.enabled {
                 let mut minutes = bg.minutes as f32;
-                slider(ui, "Mouse idle for", &mut minutes, 1.0..=120.0, true, |v| format!("{v:.0} min"));
+                slider(ui, "Idle for", &mut minutes, 1.0..=120.0, true, |v| format!("{v:.0} min"));
                 bg.minutes = minutes.round() as u32;
                 slider(ui, "Opacity", &mut bg.opacity, 0.0..=1.0, false, |v| format!("{:.0}%", v * 100.0));
                 slider(ui, "Fade in", &mut bg.fade_seconds, 0.5..=15.0, false, |v| format!("{v:.1} s"));
@@ -2661,6 +2701,10 @@ impl eframe::App for SettingsApp {
         // a present was clicked in a full yard: show the box and explain why
         if self.flag_check.elapsed() > Duration::from_millis(250) {
             self.flag_check = Instant::now();
+            if std::fs::remove_file(config::tree_help_flag()).is_ok() {
+                self.select_page(Page::Yard);
+                self.tree_help = true;
+            }
             let flag = config::yard_full_flag();
             if flag.exists() {
                 let _ = std::fs::remove_file(&flag);
@@ -2708,7 +2752,10 @@ impl eframe::App for SettingsApp {
                     });
             });
 
-        if self.limit_help {
+        if self.tree_help {
+            self.tree_popup(ctx);
+            self.yard_trash_rect = None;
+        } else if self.limit_help {
             self.yard_full_popup(ctx);
             self.yard_trash_rect = None;
         }

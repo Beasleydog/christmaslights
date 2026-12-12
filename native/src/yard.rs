@@ -292,6 +292,9 @@ pub struct Ctx<'a> {
 // ---- shared across monitors ----------------------------------------------------------------
 
 pub struct Shared {
+    pub tree_height: Option<f32>,
+    // Includes a tree currently being unwrapped on any monitor.
+    tree_claimed: bool,
     rng: Rng,
     pub palette: Vec<Rgba>,
     sleigh_in: f32,
@@ -313,6 +316,7 @@ pub struct Shared {
     limit: bool,
     /// A present or box placement was blocked by a full yard.
     want_limit_help: bool,
+    tree_help_in: Option<f32>,
     /// the reel's grey shadows, on the GPU
     reveal_imgs: reveal::Imgs,
     /// the reel ticks and chimes
@@ -340,6 +344,8 @@ impl Shared {
         let mut rng = Rng(0x5107_BA11 ^ (std::process::id().wrapping_mul(2654435761)));
         let _ = rng.next();
         let mut sh = Shared {
+            tree_height: None,
+            tree_claimed: false,
             rng,
             palette: vec![hex(0xc23a2f), hex(0x2f8f5b), hex(0xe3b34c), hex(0x2446a8)],
             sleigh_in: 0.0,
@@ -355,6 +361,7 @@ impl Shared {
             ink: Ink::new(),
             limit: true,
             want_limit_help: false,
+            tree_help_in: None,
             reveal_imgs: reveal::Imgs::default(),
             sounds: true,
         };
@@ -450,7 +457,27 @@ impl Shared {
         }
     }
 
-    /// What the next present holds. While any of today's finds are still out there,
+    /// Check live windows, including in-flight rewards, before processing any clicks.
+    /// A tree recorded in the calendar alone doesn't mean it's still owned.
+    pub fn check_trees<'a>(&mut self, mut yards: impl Iterator<Item = &'a Win>) {
+        self.tree_claimed = yards.any(|y| {
+            y.things.iter().any(|t| t.kind == Deco::Tree)
+                || y.reveal.as_ref().and_then(|r| r.unopened()).and_then(|g| g.find).is_some_and(|i| i.key == "tree")
+                || y.unwraps.iter().any(|u| u.item.key == "tree")
+        });
+    }
+
+    /// Outstanding gifts (including boxed ones) may have been rolled before
+    /// the first tree was earned. Reserve it only when a gift is actually opened.
+    fn open_find(&mut self, rolled: Option<&'static Item>, rng: &mut Rng) -> &'static Item {
+        if !self.tree_claimed && !self.saved.packed.iter().any(|p| matches!(&p.content, Content::Find(k, _) if k == "tree")) {
+            self.tree_claimed = true;
+            return &advent::TREE;
+        }
+        rolled.filter(|it| it.key != "tree").unwrap_or_else(|| self.pick_find(rng))
+    }
+
+    /// Regular gifts exclude the guaranteed tree. While any of today's finds are still out there,
     /// every present has the same fair shot at one of them, on the first of December
     /// or the twenty-fourth: a quarter with one left to find, more with two or three
     /// (`today_chance`). Likely, never sure: what's missed stays findable, and is
@@ -533,6 +560,17 @@ impl Shared {
         std::mem::take(&mut self.want_limit_help)
     }
 
+    fn tree_landed(&mut self, u: &Unwrap) {
+        if u.item.key == advent::TREE.key && u.new && u.start.is_some() && !self.saved.found.iter().any(|k| k == u.item.key) {
+            self.discover(u.item.key);
+            self.tree_help_in = Some(0.85);
+        }
+    }
+
+    pub fn take_tree_help(&mut self) -> bool {
+        self.tree_help_in.take_if(|delay| *delay <= 0.0).is_some()
+    }
+
     pub fn set_palette(&mut self, p: &[[u8; 3]]) {
         if !p.is_empty() {
             self.palette = p.iter().map(|&c| crate::ink::rgb8(c)).collect();
@@ -541,6 +579,9 @@ impl Shared {
 
     /// Advance the yard's clocks. Returns which window gets the sleigh, if it's time.
     pub fn tick(&mut self, dt: f32, widths: &[f32], busy_sleigh: bool) -> Option<usize> {
+        if let Some(delay) = &mut self.tree_help_in {
+            *delay -= dt;
+        }
         self.date_check -= dt;
         if self.date_check <= 0.0 {
             self.date_check = 60.0;
@@ -1714,7 +1755,8 @@ fn run_admin(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, 
             put(sh, y, rng, item, x);
         }
         Admin::PlaceAll => {
-            let cal = advent::calendar(advent::season_year());
+            let mut cal = advent::calendar(advent::season_year());
+            cal.insert(0, &advent::TREE);
             let n = cal.len() as f32;
             for (i, item) in cal.iter().enumerate() {
                 put(sh, y, rng, item, c.w * (0.04 + 0.92 * (i as f32 + 0.5) / n));
@@ -1972,6 +2014,56 @@ impl Saved {
 mod inventory_tests {
     use super::*;
 
+    #[test]
+    fn tree_help_waits_for_the_first_unboxed_tree_to_settle() {
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
+        let mut u = Unwrap { item: &advent::TREE, seed: 1, from: (0.0, 0.0), to: (1.0, 1.0), t: SHOW_END, new: true, start: None };
+        sh.tree_landed(&u);
+        assert!(sh.saved.found.is_empty());
+        u.start = Some((0.0, 0.0, 1.0));
+        sh.tree_landed(&u);
+        assert_eq!(sh.saved.found, ["tree"]);
+        sh.tick(0.4, &[800.0], true);
+        assert!(!sh.take_tree_help());
+        sh.tick(0.5, &[800.0], true);
+        assert!(sh.take_tree_help());
+        assert!(!sh.take_tree_help());
+        sh.tree_landed(&u);
+        sh.tick(2.0, &[800.0], true);
+        assert!(!sh.take_tree_help());
+    }
+
+    #[test]
+    fn next_present_guarantees_one_tree_across_windows_and_box() {
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
+        let mut rng = Rng(42);
+        let tree = advent::by_key("tree").unwrap();
+        let other = advent::by_key("ornament").unwrap();
+        let a = Win::new();
+        let mut b = Win::new();
+        sh.discover("tree"); // calendar history alone isn't ownership
+        sh.check_trees([&a, &b].into_iter());
+        assert_eq!(sh.open_find(Some(other), &mut rng).key, "tree");
+        assert_ne!(sh.open_find(Some(tree), &mut rng).key, "tree");
+        b.unwraps.push(Unwrap { item: tree, seed: 1, from: (0.0, 0.0), to: (1.0, 1.0), t: 0.0, new: true, start: None });
+        sh.check_trees([&a, &b].into_iter());
+        assert_eq!(sh.open_find(Some(other), &mut rng).key, other.key);
+        b.unwraps.clear();
+        b.things.push(Thing::new(1, Deco::Tree, 2, 300.0));
+        sh.check_trees([&a, &b].into_iter());
+        assert_ne!(sh.open_find(Some(tree), &mut rng).key, "tree");
+        b.things.clear();
+        sh.saved.packed.push(Packed { id: 1, content: Content::Find("tree".into(), 2) });
+        sh.check_trees([&a, &b].into_iter());
+        for _ in 0..100 {
+            assert_ne!(sh.open_find(None, &mut rng).key, "tree");
+        }
+        sh.saved.packed.clear();
+        assert_eq!(sh.open_find(None, &mut rng).key, "tree");
+    }
+
     fn place(sh: &mut Shared, y: &mut Win, sc: f32, width: f32, at: f32, id: u32) -> bool {
         BoxDrag::start(sh, id, sc).is_some_and(|d| d.release(sh, y, width, (at, 100.0)))
     }
@@ -2165,6 +2257,7 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, sc: f32, u: 
             t.place(pile, sc);
             t.wob.kick(1.5);
             y.things.push(t);
+            sh.tree_landed(u);
             // counted straight away, so the next present knows (the save fills in where)
             sh.saved.things.push(SavedThing { id, mon: 0, x: 0.0, kind: d.to_u8(), seed: u.seed, on: None });
         }
@@ -2199,12 +2292,13 @@ fn step_things(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Pu
         let sleigh = y.sleigh.as_ref().map(|s| (s.x, s.y(sc)));
         let env = decor::Env { pile, sc, w: c.w, dt: c.dt, cursor: y.cur, sleigh };
         for t in y.things.iter_mut() {
+            *lively |= t.grow_tree(sh.tree_height, c.w, c.h, sc, c.dt);
             let (land, busy) = t.step(&env, rng);
             if busy {
                 *lively = true;
             }
             if let Some(v) = land {
-                lands.push((t.x, t.kind.size().0 * decor::UNIT * sc, v));
+                lands.push((t.x, t.kind.size().0 * t.unit(sc), v));
             }
         }
     }
@@ -2593,8 +2687,11 @@ fn layers(y: &Win, sc: f32) -> Vec<Layer> {
     let own: std::collections::HashMap<Target, (u8, f32)> = out.iter().map(|(l, k)| (l.what, (*k, area(&l.rect)))).collect();
     let mut keyed: Vec<((u8, f32, u32, u8, f32), Layer)> = out
         .into_iter()
-        .map(|(l, k)| {
+        .map(|(mut l, k)| {
             let (depth, base) = play::pile_of(y, l.what);
+            if depth > 0 {
+                l.rect = play::visible_bounds(y, l.what, l.rect);
+            }
             let (bk, ba) = own.get(&base).copied().unwrap_or((k, area(&l.rect)));
             let tie = match base {
                 Target::Thing(i) | Target::Pet(i) | Target::Man(i) | Target::Gift(i) => i,
@@ -2640,6 +2737,7 @@ fn pick_layer(y: &Win, point: (f32, f32), sc: f32) -> Option<Layer> {
     layers(y, sc).into_iter().rev().find(|layer| {
         let [l, t, r, b] = layer.rect;
         layer.live && x >= l && x < r && y_pos >= t && y_pos < b
+            && play::inside_tree(y, layer.what, point, sc, 3.0)
     })
 }
 
@@ -2663,6 +2761,24 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
     let sc = c.sc;
     let mut hov = y.cur.and_then(|point| pick_layer(y, point, sc)).map(|layer| (layer.what, layer.rect));
     y.hover = hov.map(|h| h.0);
+    let stack = y.drag.is_some() && ctrl_down();
+    if sh.tree_height.is_some() && sh.tree_claimed {
+        let base = y.hover.map(|what| play::pile_of(y, what).1);
+        let snap = play::outlined(y).map(|what| play::pile_of(y, what).1);
+        for i in 0..y.things.len() {
+            let tree = &y.things[i];
+            if tree.kind != Deco::Tree { continue }
+            let target = Target::Thing(tree.id);
+            // A carried model can cover the tree in the normal hover test.
+            let over = base == Some(target) || snap == Some(target) || y.cur.is_some_and(|point| {
+                let [l, t, r, b] = tree.rect(sc);
+                point.0 >= l && point.0 <= r && point.1 >= t && point.1 <= b
+                    && play::inside_tree(y, target, point, sc, 3.0)
+            });
+            let ctrl = stack || (over && y.drag.is_none() && ctrl_down());
+            y.things[i].update_tree_hover(over, ctrl, c.dt);
+        }
+    }
     if let (Some(d), Some((cx, cy))) = (y.drag, y.cur) {
         // carrying something: keep the mouse whatever's under it
         hov = Some((d.target, [cx - 40.0 * sc, cy - 40.0 * sc, cx + 40.0 * sc, cy + 40.0 * sc]));
@@ -2678,7 +2794,6 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
         d.moved = d.moved_to(cp, sc);
     }
     // stacking is on while Ctrl is held (hanging from the lights always is)
-    let stack = ctrl_down();
     let k = 1.0 - (-c.dt * 30.0).exp();
     let cv = y.cv;
     match d.target {
@@ -2774,8 +2889,9 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
             if held && d.moved {
                 if let Some(cp) = c.cursor {
                     let u = t.unit(sc);
-                    let (hw, h) = t.kind.size();
-                    let tx = (cp.0 + d.off.0).clamp(hw * u, c.w - hw * u);
+                    let h = t.kind.size().1;
+                    let margin = t.drag_margin(sc).min(c.w * 0.5);
+                    let tx = (cp.0 + d.off.0).clamp(margin, c.w - margin);
                     let ty = (cp.1 + d.off.1).clamp(h * u, c.h);
                     t.x += (tx - t.x) * k;
                     t.y += (ty - t.y) * k;
@@ -2794,7 +2910,13 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                         t.drop_from_hand((cv.0 * 0.4).clamp(-400.0 * sc, 400.0 * sc), (cv.1 * 0.4).clamp(-400.0 * sc, 400.0 * sc));
                     }
                 } else {
-                    t.poke(sc);
+                    if t.kind == Deco::Tree && sh.tree_height.is_some() && t.on.is_none() {
+                        if !stack {
+                            t.toggle_tree();
+                        }
+                    } else {
+                        t.poke(sc);
+                    }
                 }
                 y.drag = None;
                 sh.save_due = true;
@@ -2927,12 +3049,15 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx, carried_elsewhere
 /// go onto it).
 #[allow(clippy::too_many_arguments)]
 fn draw_one(ink: &mut Ink, gpu: &Gpu, y: &Win, what: Target, sc: f32, line: f32, pal: &[Rgba], candles: u8, shift: (f32, f32)) {
+    ink.figure_transform = play::attachment_transform(y, what);
+    let line = line * ink.figure_transform.map_or(1.0, |xf| xf.a);
     if play::outlined(y) == Some(what) {
         ink.halo = Some((hex(0xffd75e), 2.6 * sc));
         draw_figure(ink, gpu, y, what, sc, line, pal, candles, shift);
         ink.halo = None;
     }
     draw_figure(ink, gpu, y, what, sc, line, pal, candles, shift);
+    ink.figure_transform = None;
     play::draw_grip(ink, gpu, y, what, sc, line, shift);
 }
 

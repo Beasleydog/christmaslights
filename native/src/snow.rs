@@ -1095,6 +1095,7 @@ impl SnowLayer {
         let widths: Vec<f32> = self.wins.iter().map(|w| w.w()).collect();
         let busy = self.wins.iter().any(|w| w.yard.has_sleigh());
         let sleigh = self.yard.tick(dt, &widths, busy);
+        self.yard.check_trees(self.wins.iter().map(|w| &w.yard));
         for wi in 0..self.wins.len() {
             let wind = self.wind(s, 1.0, self.wins[wi].scale());
             let win = &mut self.wins[wi];

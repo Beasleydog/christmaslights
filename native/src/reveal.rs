@@ -130,7 +130,7 @@ fn px_per_unit(f: Find, k: f32, sc: f32) -> f32 {
 /// shadows it needs (off the main thread: they take a moment).
 pub(super) fn start(sh: &mut Shared, y: &mut Win, mut g: Gift, rng: &mut Rng, c: &Ctx) {
     let sc = c.sc;
-    let item = g.find.unwrap_or_else(|| sh.pick_find(rng));
+    let item = sh.open_find(g.find, rng);
     g.find = Some(item);
     let found = sh.saved.found.clone();
     let have = |k: &str| found.iter().any(|f| f == k);
@@ -368,7 +368,9 @@ pub(super) fn step(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: 
     r.flap.step(0.0, 38.0, 0.32, dt);
 
     if crossed(LAND) {
-        if r.item.find != Find::Snowman {
+        // Count the first tree when it lands, so an interrupted reveal can
+        // still introduce the tree when the present is reopened.
+        if r.item.find != Find::Snowman && r.item.key != advent::TREE.key {
             sh.discover(r.item.key);
         }
         sh.save_due = true;

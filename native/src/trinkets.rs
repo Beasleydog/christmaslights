@@ -158,6 +158,7 @@ pub fn size(kind: Deco) -> (f32, f32) {
         Deco::SnowFort => (17.0, 29.0),
         Deco::Train => (15.5, 20.0),
         Deco::MusicBox => (10.0, 32.0),
+        Deco::Countdown => (9.0, 22.0),
         Deco::Fox => (17.0, 21.0),
         Deco::Presents => (12.0, 28.0),
         Deco::Fireplace => (19.5, 30.0),
@@ -214,6 +215,7 @@ pub fn draw(ink: &mut Ink, kind: Deco, p: &Pose, pal: &[Rgba]) {
         Deco::SnowFort => snow_fort(ink, p),
         Deco::Train => train(ink, p),
         Deco::MusicBox => music_box(ink, p),
+        Deco::Countdown => countdown(ink, p),
         Deco::Fox => fox(ink, p),
         Deco::Presents => presents(ink, p),
         Deco::Fireplace => fireplace(ink, p),
@@ -1750,6 +1752,57 @@ fn train(ink: &mut Ink, p: &Pose) {
     ink.circle(8.2, -8.6, 1.0, hex(0xfff1b0));
     ink.details(false);
     ink.glow(9.6, -8.6, 6.0, hex(0xffe08a), 0.5);
+}
+
+/// Ornament-sized alarm clock. On Christmas morning the number becomes a star.
+fn countdown(ink: &mut Ink, p: &Pose) {
+    let days = crate::advent::countdown();
+    let ring = if p.poked < 1.5 { (p.poked * 48.0).sin() * (-2.5 * p.poked).exp() } else { 0.0 };
+    for side in [-1.0, 1.0] {
+        ink.line(side * 4.0, -4.0, side * 5.5, -1.0, 1.8, hex(BRASS));
+        ink.save();
+        ink.translate(side * 5.3, -18.0);
+        ink.rotate(side * 0.65 + ring * 0.55);
+        ink.ell(0.0, 0.0, 4.0, 2.7, hex(GOLD));
+        ink.details(true);
+        ink.line(-1.6, -1.1, 0.0, -1.5, 0.85, hex(0xffedb1));
+        ink.details(false);
+        ink.restore();
+    }
+    ink.circle(0.0, -10.0, 9.0, hex(RED));
+    ink.details(true);
+    ink.circle(0.0, -10.0, 7.25, hex(if days == 0 { 0x154736 } else { 0xfff2d2 }));
+    if days == 0 {
+        let pulse = 0.35 * (p.t * 3.0).sin();
+        chunky_star(ink, 0.0, -9.8, 4.5 + pulse, 2.6, hex(BRASS));
+        ink.circle(-0.8, -10.7, 0.9, hex(0xfff7af));
+    } else {
+        let n = if days >= 100 { 3 } else if days >= 10 { 2 } else { 1 };
+        let width = match n { 3 => 2.6, 2 => 3.9, _ => 5.0 };
+        let height = match n { 3 => 6.0, 2 => 7.5, _ => 9.0 };
+        let spacing = width + if n == 3 { 1.55 } else { 2.1 };
+        for i in 0..n {
+            let digit = (days / 10u32.pow(i) % 10) as usize;
+            let x = ((n - 1) as f32 * 0.5 - i as f32) * spacing;
+            clock_digit(ink, digit, x, width, height);
+        }
+    }
+    ink.details(false);
+}
+
+/// Rounded strokes on a 2 by 4 grid, anchored at the centre of the dial.
+fn clock_digit(ink: &mut Ink, digit: usize, x: f32, w: f32, h: f32) {
+    const PATHS: [&[u8]; 10] = [
+        b"0004242000", b"011014", b"0020210424", b"00202212222404",
+        b"0002222024", b"200002222404", b"200004242202", b"002014",
+        b"00202404000222", b"2420000222",
+    ];
+    let point = |a: u8, b: u8| (x + (a - b'0') as f32 * w * 0.5 - w * 0.5, -10.0 + ((b - b'0') as f32 - 2.0) * h * 0.25);
+    for pair in PATHS[digit].windows(4).step_by(2) {
+        let (ax, ay) = point(pair[0], pair[1]);
+        let (bx, by) = point(pair[2], pair[3]);
+        ink.line(ax, ay, bx, by, h * 0.18, hex(DARK));
+    }
 }
 
 fn music_box(ink: &mut Ink, p: &Pose) {

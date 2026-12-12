@@ -149,7 +149,7 @@ fn man_head(m: &Man) -> ((f32, f32), f32) {
 fn part_frame(y: &Win, t: Target, part: u8, sc: f32) -> Option<Xf> {
     let head = part == HEAD;
     let hand = matches!(part, HAND | HAND2);
-    Some(match t {
+    let frame = match t {
         Target::Thing(id) => {
             let th = y.things.iter().find(|t| t.id == id)?;
             if hand {
@@ -191,7 +191,8 @@ fn part_frame(y: &Win, t: Target, part: u8, sc: f32) -> Option<Xf> {
             let g = y.gifts.iter().find(|g| g.id == id)?;
             at(g.x, g.bottom()).then(&rot(g.rot)).then(&Xf { a: sc, d: sc, ..Xf::ID })
         }
-    })
+    };
+    Some(attachment_transform(y, t).map_or(frame, |xf| xf.then(&frame)))
 }
 
 /// Where a snowman's hand is, from its feet (px, before it leans), the same as its
@@ -340,6 +341,32 @@ fn rect(y: &Win, t: Target, sc: f32) -> Option<[f32; 4]> {
 /// What something sits on, if anything.
 fn under(y: &Win, t: Target) -> Option<Target> {
     host_of(&mount_of(y, t)?)
+}
+
+/// The tree already positions each branch in screen space. Scale each child
+/// once about its own feet, including items riding on other decorations.
+pub fn attachment_transform(y: &Win, t: Target) -> Option<Xf> {
+    if !y.play.scaling_attachments {
+        return None;
+    }
+    let (depth, base) = pile_of(y, t);
+    if depth == 0 {
+        return None;
+    }
+    let Target::Thing(id) = base else { return None };
+    let k = y.things.iter().find(|th| th.id == id)?.branch_scale;
+    if k == 1.0 {
+        return None;
+    }
+    let (x, y) = feet(y, t)?;
+    Some(Xf { a: k, d: k, x: x * (1.0 - k), y: y * (1.0 - k), ..Xf::ID })
+}
+
+pub fn visible_bounds(y: &Win, t: Target, bounds: [f32; 4]) -> [f32; 4] {
+    let Some(xf) = attachment_transform(y, t) else { return bounds };
+    let (l, top) = xf.apply(bounds[0], bounds[1]);
+    let (r, b) = xf.apply(bounds[2], bounds[3]);
+    [l, top, r, b]
 }
 
 /// How many things down a pile something is (0: on the snow, or hanging), and what's
@@ -588,6 +615,19 @@ pub struct Snap {
     pub at: (f32, f32),
 }
 
+/// A big tree's empty corners must let clicks through to the desktop, and
+/// decorations should land on a branch, trunk or tip instead of empty air.
+pub fn inside_tree(y: &Win, target: Target, point: (f32, f32), sc: f32, pad: f32) -> bool {
+    let Target::Thing(id) = target else { return true };
+    let Some(t) = y.things.iter().find(|t| t.id == id && t.large_tree()) else { return true };
+    let (x, y) = inverse(&t.xf(sc, (t.x, t.y))).apply(point.0, point.1);
+    let pad = pad * sc / t.unit(sc);
+    (x.abs() <= 3.5 + pad && y >= -9.0 - pad && y <= pad)
+        || decor::TREE_TIERS.iter().any(|&(left, base, top)| {
+            y >= top - pad && y <= base + pad && x.abs() <= -left * (y - top) / (base - top) + pad
+        })
+}
+
 /// Where carried `t` would go if let go of now, if anywhere: the string of lights if
 /// it's held up to it, else (only while `stack`ing: Ctrl held) whatever its feet are
 /// over, the top of a pile first. Not down at the foot of something, so things can
@@ -627,9 +667,13 @@ pub fn candidate(y: &Win, t: Target, sc: f32, stack: bool) -> Option<Snap> {
             continue;
         }
         let Some(r) = rect(y, h, sc) else { continue };
+        let r = visible_bounds(y, h, r);
         let pad = 6.0 * sc;
         let foot_of = r[3] - ((r[3] - r[1]) * 0.12).max(5.0 * sc);
         if f.0 < r[0] - pad || f.0 > r[2] + pad || f.1 < r[1] - pad || f.1 > foot_of {
+            continue;
+        }
+        if !inside_tree(y, h, f, sc, 8.0) {
             continue;
         }
         let depth = pile_of(y, h).0;
@@ -641,6 +685,113 @@ pub fn candidate(y: &Win, t: Target, sc: f32, stack: bool) -> Option<Snap> {
     }
     let (_, _, h) = best?;
     Some(Snap { to: id_of(h), kind: kind_of(h), spot: FREE, at: f })
+}
+
+#[test]
+fn ctrl_hover_restores_the_whole_tree_stack() {
+    let mut y = Win::new();
+    let mut rng = Rng(5);
+    let mut tree = Thing::new(1, Deco::Tree, 1, 500.0);
+    tree.y = 900.0;
+    let tick = |tree: &mut Thing, dt| tree.grow_tree(Some(0.75), 1600.0, 1000.0, 1.0, dt);
+    tick(&mut tree, 3.0);
+    let full = tree.unit(1.0);
+    y.things.push(tree);
+    for id in [2, 3] {
+        let mut child = Thing::new(id, Deco::CandyCane, id, 0.0);
+        child.on = Some(Mount { to: id - 1, kind: ON_THING, spot: FREE, dx: 0.0, dy: -20.0, to2: 0 });
+        y.things.push(child);
+    }
+    y.things[0].toggle_tree();
+    for dt in [0.05, 3.0] {
+        tick(&mut y.things[0], dt);
+        place_mounts(&mut y, 1.0, &mut rng);
+        let ratio = y.things[0].unit(1.0) / full;
+        assert!(ratio < 1.0);
+        for id in [2, 3] {
+            let t = Target::Thing(id);
+            let xf = attachment_transform(&y, t).unwrap();
+            assert!((xf.unit() - ratio).abs() < 0.001);
+            let r = rect(&y, t, 1.0).unwrap();
+            let small = visible_bounds(&y, t, r);
+            assert!((small[2] - small[0] - (r[2] - r[0]) * ratio).abs() < 0.001);
+        }
+        assert!((y.things[1].y - y.things[2].y - 20.0 * decor::UNIT * ratio).abs() < 0.001);
+    }
+    let tree = &mut y.things[0];
+    tree.update_tree_hover(false, true, 0.01);
+    tick(tree, 3.0);
+    assert!(!tree.large_tree());
+    tree.update_tree_hover(true, true, 0.01);
+    tick(tree, 3.0);
+    assert!((tree.unit(1.0) - full).abs() < 0.001);
+    assert!(attachment_transform(&y, Target::Thing(3)).is_none());
+    let tree = &mut y.things[0];
+    tree.update_tree_hover(false, false, 2.5);
+    tree.update_tree_hover(true, false, 0.1);
+    tree.update_tree_hover(false, true, 2.9);
+    tick(tree, 1.0);
+    assert!(tree.large_tree());
+    tree.update_tree_hover(false, true, 0.2);
+    tick(tree, 3.0);
+    assert!(!tree.large_tree());
+    tree.toggle_tree();
+    tree.update_tree_hover(false, false, 5.0);
+    tick(tree, 3.0);
+    assert!(tree.large_tree());
+}
+
+#[test]
+fn tree_click_temporarily_collapses_and_recovers_the_selected_size() {
+    let mut tree = Thing::new(1, Deco::Tree, 1, 100.0);
+    let tick = |tree: &mut Thing, dt| {
+        tree.grow_tree(Some(0.8), 1920.0, 1080.0, 1.0, dt);
+        tree.unit(1.0) * 74.0
+    };
+    let small = tree.unit(1.0) * 74.0;
+    let big = tick(&mut tree, 3.0);
+    assert!((big - 864.0).abs() < 0.01);
+    tree.toggle_tree();
+    assert!((small..big).contains(&tick(&mut tree, 0.05)));
+    assert!((tick(&mut tree, 3.0) - small).abs() < 0.01);
+    tree.toggle_tree();
+    assert!((small..big).contains(&tick(&mut tree, 0.05)));
+    assert!((tick(&mut tree, 3.0) - big).abs() < 0.01);
+}
+
+#[test]
+fn big_tree_branches_follow_resize_and_leave_corners_clear() {
+    let mut y = Win::new();
+    let mut rng = Rng(17);
+    let mut tree = Thing::new(1, Deco::Tree, 1, 30.0);
+    tree.y = 1000.0;
+    tree.grow_tree(Some(2.0 / 3.0), 1920.0, 1080.0, 1.5, 2.0);
+    assert!((tree.unit(1.5) * 74.0 - 720.0).abs() < 0.01);
+    assert!(tree.drag_margin(1.5) < tree.unit(1.5) * 27.0);
+    assert!(tree.x < tree.unit(1.5) * 27.0);
+    tree.x = 500.0;
+    let branch = tree.xf(1.5, (tree.x, tree.y)).apply(12.0, -37.0);
+    let corner = (tree.x + 180.0, 410.0);
+    y.things.push(tree);
+    assert!(pick_layer(&y, corner, 1.5).is_none());
+    assert!(pick_layer(&y, branch, 1.5).is_some());
+    let mut child = Thing::new(2, Deco::CandyCane, 1, branch.0);
+    child.y = branch.1;
+    y.things.push(child);
+    let target = Target::Thing(2);
+    assert!(candidate(&y, target, 1.5, false).is_none());
+    let snap = candidate(&y, target, 1.5, true).unwrap();
+    assert_eq!(snap.to, 1);
+    attach(&mut y, target, snap, &mut rng, &[hex(0xff0000)], 1.5);
+    for big in [None, Some(0.25), Some(0.9)] {
+        let tree = &mut y.things[0];
+        tree.grow_tree(big, 720.0, 1600.0, 1.0, 2.0);
+        assert!(tree.unit(1.0) * 54.0 <= 720.0);
+        let expected = tree.xf(1.0, (tree.x, tree.y)).apply(12.0, -37.0);
+        place_mounts(&mut y, 1.0, &mut rng);
+        let pos = feet(&y, target).unwrap();
+        assert!((pos.0 - expected.0).hypot(pos.1 - expected.1) < 0.01);
+    }
 }
 
 /// What the thing being carried would go onto, to outline it.
@@ -751,6 +902,9 @@ pub fn attach(y: &mut Win, t: Target, s: Snap, rng: &mut Rng, pal: &[Rgba], sc: 
 /// Keep everything that sits on something (or hangs) where it belongs, piles from the
 /// bottom up; whatever has lost what it sat on drops to the snow.
 fn place_mounts(y: &mut Win, sc: f32, rng: &mut Rng) {
+    // Avoid retracing every stack for bounds, poses and drawing when all
+    // the decorations are at their normal size.
+    y.play.scaling_attachments = y.things.iter().any(|t| t.branch_scale < 1.0);
     let mounted: Vec<(Target, Mount)> = y
         .things
         .iter()
@@ -775,7 +929,8 @@ fn place_mounts(y: &mut Win, sc: f32, rng: &mut Rng) {
                     // held: where you'd hold it is in the hand, upright as the body is
                     Some(g) => {
                         let (s, c) = turn.sin_cos();
-                        let g = (g.0 * face, g.1);
+                        let scale = attachment_transform(y, t).map_or(1.0, |xf| xf.a);
+                        let g = (g.0 * face * scale, g.1 * scale);
                         (fr.x - (g.0 * c - g.1 * s), fr.y - (g.0 * s + g.1 * c))
                     }
                     None => fr.apply(on.dx, on.dy),
@@ -906,6 +1061,7 @@ const MARK_LIFE: f32 = 1.5;
 
 #[derive(Default)]
 pub struct Play {
+    scaling_attachments: bool,
     /// where the thing being carried would go if let go of now
     pub snap: Option<Snap>,
     marks: Vec<Emote>,
@@ -980,6 +1136,8 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, _puffs: &mut Vec<Puff
         if y.drag.is_some() || y.play.swings.iter().any(|s| s.mode != REST || s.ang.x.abs() > 0.004 || s.ang.v.abs() > 0.02) {
             *lively = true;
         }
+    } else {
+        y.play.scaling_attachments = false;
     }
     mark_bulbs(y);
     for e in &mut y.play.marks {

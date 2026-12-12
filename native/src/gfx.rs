@@ -34,6 +34,8 @@ pub struct Gpu {
     /// ellipses and round-capped lines drawn as sprites of pre-drawn discs
     discs: Option<Discs>,
     queue: std::cell::RefCell<Queue>,
+    /// One reusable raster of the bare tree per device, allocated only for big trees.
+    tree: std::cell::RefCell<Option<ID2D1Bitmap1>>,
     /// DirectWrite, made the first time a caption is drawn (dev builds' scene stage)
     text: std::cell::RefCell<Option<(windows::Win32::Graphics::DirectWrite::IDWriteFactory, Vec<(u32, windows::Win32::Graphics::DirectWrite::IDWriteTextFormat)>)>>,
 }
@@ -256,7 +258,7 @@ impl Gpu {
                 Some(d3) if std::env::var_os("HL_NO_DISCS").is_none() => Discs::new(&dc, d3, &brush),
                 _ => None,
             };
-            Ok(Gpu { d3d, factory, dc, dxgi_factory, dcomp, brush, round, dc3, batch, dc1, shapes: Default::default(), discs, queue: Default::default(), text: Default::default() })
+            Ok(Gpu { d3d, factory, dc, dxgi_factory, dcomp, brush, round, dc3, batch, dc1, shapes: Default::default(), discs, queue: Default::default(), tree: Default::default(), text: Default::default() })
         }
     }
 
@@ -615,6 +617,29 @@ impl Gpu {
             let bitmap = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             Ok(Surface { swap, _target: target, _visual: visual, bitmap })
         }
+    }
+
+    /// Keep the raster size independent of the animation and slider so a resize
+    /// never reallocates it. The caller draws the normal vector art on a miss.
+    pub fn draw_tree(&self, transform: Matrix3x2, paint: impl FnOnce(f32)) -> Result<()> {
+        const SCALE: u32 = 12;
+        let mut tree = self.tree.borrow_mut();
+        unsafe {
+            if tree.is_none() {
+                let bmp = self.target_bitmap(58 * SCALE, 78 * SCALE)?;
+                let previous = self.dc.GetTarget()?;
+                self.dc.SetTarget(&bmp);
+                self.dc.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+                paint(SCALE as f32);
+                self.dc.SetTarget(&previous);
+                *tree = Some(bmp);
+            }
+            let dst = D2D_RECT_F { left: -29.0, top: -76.0, right: 29.0, bottom: 2.0 };
+            self.dc.SetTransform(&transform);
+            self.dc.DrawBitmap(tree.as_ref().unwrap(), Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            self.dc.SetTransform(&identity());
+        }
+        Ok(())
     }
 
     /// An offscreen premultiplied bitmap that can be drawn into and then drawn from.

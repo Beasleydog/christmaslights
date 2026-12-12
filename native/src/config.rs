@@ -221,6 +221,8 @@ impl Default for Backdrop {
 #[serde(default)]
 pub struct Yard {
     pub enabled: bool,
+    pub big_tree: bool,
+    pub tree_height: f32,
     /// Presents wait unopened once the yard holds `YARD_LIMIT` things, so it can't
     /// grow until it slows the computer down.
     pub limit: bool,
@@ -233,7 +235,7 @@ pub const YARD_LIMIT: usize = 60;
 
 impl Default for Yard {
     fn default() -> Self {
-        Yard { enabled: true, limit: true, sounds: true }
+        Yard { enabled: true, big_tree: false, tree_height: 2.0 / 3.0, limit: true, sounds: true }
     }
 }
 
@@ -242,6 +244,10 @@ impl Default for Yard {
 /// already or just starting.
 pub fn yard_full_flag() -> PathBuf {
     config_dir().join("yard-full")
+}
+
+pub fn tree_help_flag() -> PathBuf {
+    config_dir().join("tree-help")
 }
 
 impl Default for Settings {
@@ -290,6 +296,7 @@ impl Settings {
     }
 
     pub fn sanitized(mut self) -> Self {
+        self.yard.tree_height = self.yard.tree_height.clamp(0.25, 0.90);
         self.backdrop.minutes = self.backdrop.minutes.clamp(1, 120);
         self.backdrop.opacity = self.backdrop.opacity.clamp(0.0, 1.0);
         self.backdrop.fade_seconds = self.backdrop.fade_seconds.clamp(0.5, 15.0);
@@ -766,7 +773,7 @@ mod settings_tests {
     #[test]
     fn scoped_resets_preserve_other_effects_and_on_off_state() {
         let mut settings = Settings { enabled: false, brightness: 0.25, ..Settings::default() };
-        settings.yard = Yard { enabled: false, limit: false, sounds: false };
+        settings.yard = Yard { enabled: false, big_tree: true, tree_height: 0.5, limit: false, sounds: false };
         settings.snow.amount /= 2.0;
         let customized = settings.clone();
         settings.reset_lights();
@@ -777,6 +784,7 @@ mod settings_tests {
         settings.reset_yard();
         assert!(!settings.yard.enabled);
         assert!(settings.yard.limit && settings.yard.sounds);
+        assert!(!settings.yard.big_tree);
         assert_eq!(settings.snow, customized.snow);
     }
 }

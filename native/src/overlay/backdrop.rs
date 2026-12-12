@@ -2,6 +2,7 @@
 //! the constant alpha, so a static backdrop needs no GPU drawing or presents.
 use super::*;
 use crate::config::Backdrop;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 const CLASS: PCWSTR = w!("HolidayLights.Backdrop");
 
@@ -21,21 +22,21 @@ pub(super) unsafe fn register(hinst: HINSTANCE) {
 
 #[derive(Default)]
 struct Idle {
-    stationary: Option<((i32, i32), Instant)>,
+    last_input: Option<(u32, Instant)>,
     alpha: u8,
     clearing: Option<(Instant, u8)>,
 }
 
 impl Idle {
-    // A missing position also represents fullscreen or an inaccessible desktop.
-    fn sample(&mut self, now: Instant, pos: Option<(i32, i32)>, cfg: &Backdrop) -> u8 {
-        let Some(pos) = pos else {
+    // A missing timestamp also represents fullscreen or an inaccessible desktop.
+    fn sample(&mut self, now: Instant, stamp: Option<u32>, cfg: &Backdrop) -> u8 {
+        let Some(stamp) = stamp else {
             *self = Self::default();
             return 0;
         };
-        let (last, since) = self.stationary.get_or_insert((pos, now));
-        if *last != pos {
-            *last = pos;
+        let (last, since) = self.last_input.get_or_insert((stamp, now));
+        if *last != stamp {
+            *last = stamp;
             *since = now;
             if self.alpha > 0 {
                 self.clearing.get_or_insert((now, self.alpha));
@@ -84,12 +85,12 @@ impl Layer {
         if let Some(next) = self.next.filter(|&at| at > now) {
             return (next, false);
         }
-        let mut pt = POINT::default();
-        let available = unsafe { GetCursorPos(&mut pt).is_ok() } && !foreground_is_fullscreen();
+        // Windows records keyboard and pointer activity even when the cursor
+        // ends up back at the same pixel. Only compare stamps, so rollover is safe.
+        let mut input = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let available = unsafe { GetLastInputInfo(&mut input).as_bool() } && !foreground_is_fullscreen();
         let old = self.idle.alpha;
-        let alpha = self
-            .idle
-            .sample(now, available.then_some((pt.x, pt.y)), &settings.backdrop);
+        let alpha = self.idle.sample(now, available.then_some(input.dwTime), &settings.backdrop);
         let created = alpha > 0 && self.windows.is_empty();
         if alpha == 0 {
             self.clear();
@@ -145,7 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_fade_and_continuous_motion() {
+    fn idle_fade_and_continuous_input() {
         let mut idle = Idle::default();
         let cfg = Backdrop {
             enabled: true,
@@ -154,7 +155,7 @@ mod tests {
             fade_seconds: 2.0,
         };
         let start = Instant::now();
-        let mut sample = |ms, x| idle.sample(start + Duration::from_millis(ms), Some((x, 0)), &cfg);
+        let mut sample = |ms, x| idle.sample(start + Duration::from_millis(ms), Some(x), &cfg);
         assert_eq!(sample(0, 0), 0);
         assert_eq!(sample(59000, 1), 0);
         assert_eq!(sample(119000, 1), 0);
@@ -173,7 +174,7 @@ mod tests {
             ..Default::default()
         };
         let start = Instant::now();
-        let pos = Some((1, 2));
+        let pos = Some(12);
         let mut sample = |s, p| idle.sample(start + Duration::from_secs(s), p, &cfg);
         assert_eq!(sample(0, pos), 0);
         assert!(sample(304, pos) > 0);

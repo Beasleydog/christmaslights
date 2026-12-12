@@ -89,9 +89,10 @@ pub enum Deco {
     GiftSack,
     Kettle,
     Grinch,
+    Countdown,
 }
 
-const ALL: [Deco; 70] = [
+const ALL: [Deco; 71] = [
     Deco::CandyCane,
     Deco::Gingerbread,
     Deco::Lantern,
@@ -162,6 +163,7 @@ const ALL: [Deco; 70] = [
     Deco::GiftSack,
     Deco::Kettle,
     Deco::Grinch,
+    Deco::Countdown,
 ];
 
 /// Everything is drawn a touch bigger than its sketch units.
@@ -213,7 +215,7 @@ impl Deco {
             Deco::SnowGlobe => (14.0, 32.0),
             Deco::RemNote => (26.0, 40.0),
             Deco::Yeti => (15.0, 57.0),
-            Deco::Tree => (27.0, 80.0),
+            Deco::Tree => (27.0, 74.0),
             Deco::Santa => (12.0, 49.0),
             Deco::Menorah => (20.0, 37.0),
             k => crate::trinkets::size(k),
@@ -280,6 +282,11 @@ pub struct Place {
 }
 
 pub struct Thing {
+    // Yard only. Saved mounts are in sketch units, so they follow the tree as it grows.
+    tree_scale: f32,
+    pub branch_scale: f32,
+    collapsed: bool,
+    hover_remaining: f32,
     pub id: u32,
     pub kind: Deco,
     pub seed: u32,
@@ -328,6 +335,10 @@ impl Thing {
     pub fn new(id: u32, kind: Deco, seed: u32, x: f32) -> Thing {
         let dir = if hash(seed, 1) < 0.5 { -1.0 } else { 1.0 };
         Thing {
+            tree_scale: 1.0,
+            branch_scale: 1.0,
+            collapsed: false,
+            hover_remaining: 0.0,
             id,
             kind,
             seed,
@@ -382,7 +393,66 @@ impl Thing {
     }
 
     pub fn unit(&self, sc: f32) -> f32 {
-        sc * UNIT
+        sc * UNIT * self.tree_scale
+    }
+
+    pub fn grow_tree(&mut self, fraction: Option<f32>, w: f32, h: f32, sc: f32, dt: f32) -> bool {
+        if self.kind != Deco::Tree {
+            return false;
+        }
+        let (hw, height) = self.kind.size();
+        if fraction.is_none() {
+            self.collapsed = false;
+            self.hover_remaining = 0.0;
+        }
+        let expanded = if let Some(fraction) = fraction.filter(|_| self.on.is_none()) {
+            ((h * fraction / height).min(w * 0.44 / hw) / (sc * UNIT)).max(1.0)
+        } else {
+            1.0
+        };
+        let target = if self.collapsed && self.hover_remaining <= 0.0 { 1.0 } else { expanded };
+        let delta = target - self.tree_scale;
+        self.tree_scale = if delta.abs() < 0.001 {
+            target
+        } else {
+            self.tree_scale + delta * (1.0 - (-dt * 10.0).exp())
+        };
+        // Only miniaturize the decorations for a temporary collapse. Normal
+        // slider changes still leave the models at their original sizes.
+        let old = self.branch_scale;
+        self.branch_scale = if self.collapsed || old < 1.0 {
+            (self.tree_scale / expanded).min(1.0)
+        } else {
+            1.0
+        };
+        delta != 0.0 || old != self.branch_scale
+    }
+
+    pub fn large_tree(&self) -> bool {
+        self.tree_scale > 1.0
+    }
+
+    pub fn toggle_tree(&mut self) {
+        self.collapsed = !self.collapsed;
+        self.hover_remaining = 0.0;
+    }
+
+    /// Ctrl starts a temporary expansion. Returning to the tree during the
+    /// grace period keeps it open, even after releasing Ctrl.
+    pub fn update_tree_hover(&mut self, over: bool, ctrl: bool, dt: f32) {
+        if !self.collapsed || self.on.is_some() {
+            return;
+        }
+        if over && (ctrl || self.hover_remaining > 0.0) {
+            self.hover_remaining = 3.0;
+        } else if !self.held {
+            self.hover_remaining = (self.hover_remaining - dt).max(0.0);
+        }
+    }
+
+    /// Only the trunk needs to stay on screen when dragging a large tree.
+    pub fn drag_margin(&self, sc: f32) -> f32 {
+        if self.large_tree() { self.legs(sc).half + 4.0 * sc } else { self.kind.size().0 * self.unit(sc) }
     }
 
     /// (left, top, right, bottom) to click or grab it by.
@@ -398,7 +468,7 @@ impl Thing {
         let (hw, h) = self.kind.size();
         let walker = self.kind.walks();
         Legs {
-            half: (hw * u * 0.6).max(4.0 * sc),
+            half: (if self.large_tree() { 4.0 * u } else { hw * u * 0.6 }).max(4.0 * sc),
             step: if walker { (h * u * 0.3).max(6.0 * sc) } else { 4.0 * sc },
             jump: if walker { (h * u * 1.4).max(46.0 * sc) } else { 0.0 },
             sink: 1.5 * sc,
@@ -639,17 +709,20 @@ impl Thing {
     }
 
     pub fn draw(&self, ink: &mut Ink, gpu: &Gpu, sc: f32, line: f32, pal: &[Rgba], t: f32, candles: u8, at: (f32, f32)) {
-        self.draw_with(ink, gpu, sc, line, pal, t, candles, at, false);
-    }
-
-    /// Draw it; `topper` leaves off its own top (the tree's star, when something else
-    /// sits up there).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_with(&self, ink: &mut Ink, gpu: &Gpu, sc: f32, line: f32, pal: &[Rgba], t: f32, candles: u8, at: (f32, f32), topper: bool) {
         let xf = self.xf(sc, at);
         let line = if self.on.is_some() { line * self.place.k.sqrt().clamp(0.6, 1.0) } else { line };
+        if self.large_tree() && xf.unit() >= 3.8 && ink.halo.is_none() && ink.figure_transform.is_none() {
+            if gpu.draw_tree(xf.m(), |k| {
+                let root = Xf { x: 29.0 * k, y: 76.0 * k, a: k, d: k, ..Xf::ID };
+                ink.begin(root, hex(INK), 2.0, 1.0);
+                tree(ink);
+                ink.flush(gpu);
+            }).is_ok() {
+                return;
+            }
+        }
         ink.begin(xf, hex(INK), line, 1.0);
-        let pose = Pose { candles, topper, ..self.pose(sc, t) };
+        let pose = Pose { candles, ..self.pose(sc, t) };
         draw(ink, gpu, self.kind, &pose, pal);
     }
 
@@ -672,7 +745,6 @@ impl Thing {
             blink: self.blink > 0.0,
             candles: 8,
             wave: self.wave.x.clamp(0.0, 1.1),
-            topper: false,
         }
     }
 
@@ -920,8 +992,6 @@ pub struct Pose {
     pub candles: u8,
     /// an arm up waving, 0..1
     pub wave: f32,
-    /// something else sits on its top (the tree leaves off its star)
-    pub topper: bool,
 }
 
 impl Pose {
@@ -961,7 +1031,7 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, kind: Deco, p: &Pose, pal: &[Rgba]) {
         Deco::SnowGlobe => snow_globe(ink, p, pal),
         Deco::RemNote => remnote(ink, p),
         Deco::Yeti => yeti(ink, p),
-        Deco::Tree => tree(ink, p, pal),
+        Deco::Tree => tree(ink),
         Deco::Santa => santa(ink, p),
         Deco::Menorah => menorah(ink, p),
         k => crate::trinkets::draw(ink, k, p, pal),
@@ -1992,77 +2062,68 @@ fn igloo(ink: &mut Ink, p: &Pose) {
     cap(ink, -6.0, -25.5, 10.0, 1.6);
 }
 
-fn tree(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
-    let green = hex(0x2d7348);
-    let burst = if p.poked < 2.0 { 1.0 - p.poked / 2.0 } else { 0.0 };
-    ink.rect(-3.5, -9.0, 7.0, 9.0, 1.0, hex(0x6b4126));
-    let tiers = [(-27.0f32, -8.0f32, -40.0f32), (-22.0, -30.0, -58.0), (-16.0, -50.0, -74.0)];
-    for (i, (hw, base, top)) in tiers.iter().enumerate() {
-        ink.poly(&[(*hw, *base), (0.0, *top), (-*hw, *base)], shade(green, 0.92 + 0.06 * i as f32));
-    }
+// Half-width (left edge), base and tip of each tier, shared with hit testing.
+pub const TREE_TIERS: [(f32, f32, f32); 3] = [(-27.0, -8.0, -40.0), (-22.0, -30.0, -58.0), (-16.0, -50.0, -74.0)];
+
+fn tree(ink: &mut Ink) {
+    let detail = smoothstep(1.6, 3.8, ink.xf.unit());
+    ink.rect(-3.5, -9.0, 7.0, 9.0, 1.0, hex(0x76452d));
     ink.details(true);
-    // snow along each tier's hem
-    for (hw, base, _) in tiers.iter() {
-        let pts: Vec<(f32, f32)> = (0..=8).map(|i| {
-            let k = i as f32 / 8.0;
-            (*hw * (1.0 - 2.0 * k), base - 1.0 + (k * PI * 4.0).sin().abs() * 1.2)
-        }).collect();
-        ink.path(&pts, 2.2, hex(SNOW));
+    if detail > 0.0 {
+        ink.rect(1.0, -8.0, 2.5, 7.9, 0.7, alpha(hex(0x502920), 0.55 * detail));
+        ink.line(-2.2, -7.0, -2.2, -1.3, 0.65, alpha(hex(0xcf8650), 0.52 * detail));
+        ink.line(-0.7, -3.2, -0.7, -1.7, 0.32, alpha(hex(0x512719), detail));
+        ink.rect(-3.5, -8.0, 7.0, 2.6, 0.4, alpha(hex(0x3b2018), 0.52 * detail));
     }
-    // tinsel swags
-    for (hw, base, top) in tiers.iter() {
-        let y0 = base + (top - base) * 0.35;
-        let w = -hw * 0.65;
-        let pts: Vec<(f32, f32)> = (0..=8).map(|i| {
-            let k = i as f32 / 8.0;
-            (-w + 2.0 * w * k, y0 + (k * PI).sin() * 3.5 - k * 3.0)
-        }).collect();
-        ink.path(&pts, 0.9, alpha(hex(GOLD), 0.9));
-    }
-    // baubles
-    for k in 0..9u32 {
-        let tier = (k % 3) as usize;
-        let (hw, base, top) = tiers[tier];
-        let v = 0.2 + 0.6 * hash(p.seed, 60 + k);
-        let y = lerp(base, top, v * 0.85);
-        let span = -hw * (1.0 - (y - base) / (top - base)) * 0.85;
-        let x = (hash(p.seed, 70 + k) * 2.0 - 1.0) * span;
-        ink.circle(x, y, 1.7, pc(pal, k));
-        ink.circle(x - 0.5, y - 0.6, 0.5, alpha(hex(0xffffff), 0.7));
-    }
-    ink.details(false);
-    // twinkling lights
-    for k in 0..16u32 {
-        let tier = (k % 3) as usize;
-        let (hw, base, top) = tiers[tier];
-        let v = 0.1 + 0.75 * hash(p.seed, 80 + k);
-        let y = lerp(base, top, v * 0.9);
-        let span = -hw * (1.0 - (y - base) / (top - base)) * 0.9;
-        let x = (hash(p.seed, 90 + k) * 2.0 - 1.0) * span;
-        let tw = 0.55 + 0.45 * (p.t * (1.3 + hash(p.seed, 100 + k)) + k as f32 * 1.7).sin() + burst * 0.6;
-        let col = pc(pal, k + 1);
-        ink.glow(x, y, 6.0 + 3.0 * burst, col, 0.6 * tw);
-        ink.details(true);
-        ink.circle(x, y, 0.9, mix(col, hex(0xffffff), 0.5));
+    for (i, &(left, base, top)) in TREE_TIERS.iter().enumerate() {
+        let w = -left;
+        let h = base - top;
+        let green = hex([0x236243, 0x286e49, 0x317c52][i]);
         ink.details(false);
-    }
-    // the star on top, unless something else has been put up there
-    if !p.topper {
-        let pulse = 0.8 + 0.2 * (p.t * 1.8).sin() + 0.4 * burst;
-        let mut star = Vec::new();
-        for k in 0..10 {
-            let a = k as f32 * PI / 5.0 - PI / 2.0;
-            let r = if k % 2 == 0 { 5.5 } else { 2.3 };
-            star.push((a.cos() * r, -76.0 + a.sin() * r));
+        ink.poly(&[(left, base), (0.0, top), (w, base)], green);
+        ink.details(true);
+        if detail > 0.0 {
+            // Cool deep green on the right, a lighter spray of needles on the left.
+            let local = |x: f32, y: f32| (w * x, top + h * y);
+            ink.poly(&[local(0., 0.), local(1., 1.), local(0.36, 1.), local(0.20, 0.68),
+                local(0.34, 0.73), local(0.13, 0.39), local(0.19, 0.42)],
+                alpha(hex(0x0c4035), 0.40 * detail));
+            ink.poly(&[local(0., 0.), local(-1., 1.), local(-0.79, 1.), local(-0.46, 0.65),
+                local(-0.58, 0.72), local(-0.26, 0.4), local(-0.33, 0.45)],
+                alpha(hex(0x79bd7b), 0.32 * detail));
+            // Short, sparse needle clusters leave room for the user's decorations.
+            for &(x, y, side) in &[(-0.54, 0.83, -1.), (0.08, 0.67, 1.), (0.57, 0.78, 1.),
+                (-0.23, 0.57, -1.), (0.25, 0.91, 1.), (-0.14, 0.87, -1.), (0.03, 0.31, 1.)] {
+                let (x, y) = local(x, y);
+                let col = if side < 0.0 { hex(0x8ad28d) } else { hex(0x073a2c) };
+                ink.line(x, y, x + side * 1.25, y + 1.4, 0.55, alpha(col, 0.33 * detail));
+                ink.line(x - side * 0.72, y + 0.7, x - side * 0.3, y + 1.75, 0.48, alpha(col, 0.30 * detail));
+            }
+            if let Some(&(_, hem, _)) = TREE_TIERS.get(i + 1) {
+                let edge = w * (hem - top) / h;
+                ink.poly(&[(-edge, hem), (0., top), (edge, hem), (edge + 2.2, hem + 3.0),
+                    (edge * 0.52, hem + 2.1), (0., hem + 3.9), (-edge * 0.6, hem + 2.65),
+                    (-edge - 1.8, hem + 2.45)], alpha(hex(0x092f27), 0.42 * detail));
+            }
         }
-        ink.poly(&star, hex(0xf5c842));
-        ink.glow(0.0, -76.0, 16.0 * pulse, hex(0xffe08a), 0.7 * pulse);
+        // Snow hangs in gentle scallops with a blue-grey lip underneath.
+        let lobes = [6, 5, 4][i];
+        let span = 2.0 * w / lobes as f32;
+        for j in 0..lobes {
+            let x = left + j as f32 * span;
+            let sag = [1.2, 1.65, 1.35][(i + j) % 3];
+            let arc = |drop: f32| -> [(f32, f32); 5] {
+                std::array::from_fn(|k| {
+                    let t = k as f32 * 0.25;
+                    (x + t * span, base - 1.3 + drop + sag * 4.0 * t * (1.0 - t))
+                })
+            };
+            if detail > 0.0 {
+                ink.path(&arc(0.48), 2.15, alpha(hex(0xb2ccdc), detail));
+            }
+            ink.path(&arc(0.0), 2.0, hex(SNOW));
+        }
     }
-    // a present underneath
-    let c = pc(pal, p.seed % 4);
-    ink.rect(7.0, -6.0, 8.0, 6.0, 0.6, c);
-    ink.details(true);
-    ink.rect(10.2, -6.0, 1.6, 6.0, 0.0, hex(0xfffaf0));
     ink.details(false);
 }
 

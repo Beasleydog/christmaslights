@@ -1,5 +1,5 @@
 //! The advent calendar: new things a present can hold for each day of December, up
-//! to Christmas Day, three a day. A day's finds only start turning up in presents
+//! to Christmas Day, up to three a day. A day's finds only start turning up in presents
 //! once that day has come, and they get grander as Christmas gets closer: little
 //! things in the first week, animals and lit-up pieces in the middle, the showpieces
 //! (and the twelve days of Christmas) at the end.
@@ -36,6 +36,9 @@ const fn it(key: &'static str, name: &'static str, find: Find) -> Item {
 /// What's in a present that holds a snowman. Never in the collection.
 pub const SNOWMAN: Item = it("snowman", "Snowman", Find::Snowman);
 
+/// The first present, independent of the December schedule.
+pub const TREE: Item = it("tree", "Tree", Find::Thing(Deco::Tree));
+
 pub const MENORAH: Item = it("menorah", "Menorah", Find::Thing(Deco::Menorah));
 
 /// Everything but the menorah, in calendar order: it fills the days the menorah
@@ -62,7 +65,7 @@ pub const FIXED: [Item; 24] = [
     it("blackdog", "Black dog", Find::Pet(Breed::BlackDog)),
     it("remnote", "RemNote", Find::Thing(Deco::RemNote)),
     it("yeti", "Yeti", Find::Thing(Deco::Yeti)),
-    it("tree", "Christmas tree", Find::Thing(Deco::Tree)),
+    it("countdown", "Christmas countdown", Find::Thing(Deco::Countdown)),
     it("rudolph", "Rudolph", Find::Pet(Breed::Rudolph)),
     it("santa", "Santa", Find::Thing(Deco::Santa)),
 ];
@@ -174,7 +177,7 @@ pub fn tier(day: usize) -> u8 {
 
 /// Every find, whatever day it falls on this year.
 pub fn all() -> impl Iterator<Item = &'static Item> {
-    FIXED.iter().chain(std::iter::once(&MENORAH)).chain(EXTRA.iter().map(|(_, it)| it))
+    FIXED.iter().chain([&TREE, &MENORAH]).chain(EXTRA.iter().map(|(_, it)| it))
 }
 
 pub fn by_key(key: &str) -> Option<&'static Item> {
@@ -205,6 +208,26 @@ pub fn today() -> (i32, u16, u16) {
         0 => (y, m, d),
         p => (if m < 7 { y - 1 } else { y }, 12, p as u16),
     }
+}
+
+/// Count calendar days so Christmas Eve reads 1 all day.
+pub fn countdown() -> u32 {
+    let (year, month, day) = today();
+    remaining(year, month as u32, day as u32)
+}
+
+fn remaining(year: i32, month: u32, day: u32) -> u32 {
+    let target = year + i32::from(month == 12 && day > 25);
+    (days_from_civil(target, 12, 25) - days_from_civil(year, month, day)) as u32
+}
+
+#[test]
+fn countdown_rolls_over_at_local_midnight() {
+    assert_eq!(remaining(2026, 12, 12), 13);
+    assert_eq!(remaining(2026, 12, 24), 1);
+    assert_eq!(remaining(2026, 12, 25), 0);
+    assert_eq!(remaining(2026, 12, 26), 364);
+    assert_eq!(remaining(2027, 12, 26), 365);
 }
 
 /// How many days of the calendar have come (1..=25). In December it's the date; from
@@ -336,9 +359,13 @@ mod tests {
             assert_eq!(d.len(), 25);
             assert_eq!(d[24][0].key, "santa");
             assert!(d.iter().all(|day| day.len() == PER_DAY));
+            assert_eq!(calendar(y).len(), 75);
+            assert!(!calendar(y).iter().any(|it| it.key == TREE.key));
+            assert_eq!(by_key("tree").unwrap().find, Find::Thing(Deco::Tree));
             assert_eq!(calendar(y).iter().filter(|i| i.key == "menorah").count(), 1);
         }
         assert_eq!(days(2026)[3][0].key, "menorah");
+        assert_eq!(days(2026)[22][0].key, "countdown");
     }
 
     #[test]

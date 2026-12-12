@@ -71,7 +71,7 @@ impl Xf {
         (self.a * self.d - self.b * self.c).abs().sqrt().max(1e-4)
     }
 
-    fn m(&self) -> Matrix3x2 {
+    pub(crate) fn m(&self) -> Matrix3x2 {
         Matrix3x2 { M11: self.a, M12: self.b, M21: self.c, M22: self.d, M31: self.x, M32: self.y }
     }
 }
@@ -93,6 +93,8 @@ struct Shape {
 }
 
 pub struct Ink {
+    /// Optional transform shared by every drawing pass of one yard figure.
+    pub figure_transform: Option<Xf>,
     shapes: Vec<Shape>,
     stack: Vec<Xf>,
     pub xf: Xf,
@@ -110,14 +112,14 @@ pub struct Ink {
 
 impl Ink {
     pub fn new() -> Ink {
-        Ink { shapes: Vec::new(), stack: Vec::new(), xf: Xf::ID, line: 1.0, ink: hex(0x24170f), fade: 1.0, detail: false, geos: Vec::new(), halo: None }
+        Ink { figure_transform: None, shapes: Vec::new(), stack: Vec::new(), xf: Xf::ID, line: 1.0, ink: hex(0x24170f), fade: 1.0, detail: false, geos: Vec::new(), halo: None }
     }
 
     /// Start a new figure.
     pub fn begin(&mut self, xf: Xf, ink: Rgba, line: f32, fade: f32) {
         self.shapes.clear();
         self.stack.clear();
-        self.xf = xf;
+        self.xf = self.figure_transform.map_or(xf, |outer| outer.then(&xf));
         self.ink = ink;
         self.line = line;
         self.fade = fade;

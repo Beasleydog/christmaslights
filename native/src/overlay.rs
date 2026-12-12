@@ -1093,6 +1093,7 @@ impl App {
         self.snow.set_yard(new.yard.enabled);
         self.snow.apply(&new.snow_layer());
         self.snow.yard.set_limit(new.yard.limit);
+        self.snow.yard.tree_height = new.yard.big_tree.then_some(new.yard.tree_height);
         self.snow.yard.set_sounds(new.yard.sounds);
         self.snow.yard.set_palette(&new.palette.colors(&new.custom_colors));
         if layout {
@@ -1451,6 +1452,7 @@ pub fn run() {
         app.snow.yard.set_palette(&pal);
         app.snow.set_yard(app.settings.yard.enabled);
         app.snow.yard.set_limit(app.settings.yard.limit);
+        app.snow.yard.tree_height = app.settings.yard.big_tree.then_some(app.settings.yard.tree_height);
         app.snow.yard.set_sounds(app.settings.yard.sounds);
         app.publish_active_effects();
         app.add_tray();
@@ -1517,6 +1519,12 @@ pub fn run() {
                 if !app.handle(ev) {
                     app.snow.save_yard();
                     break 'main;
+                }
+            }
+            if app.snow.yard.take_tree_help() {
+                let _ = std::fs::create_dir_all(config::config_dir());
+                if std::fs::write(config::tree_help_flag(), b"").is_ok() {
+                    app.show_settings();
                 }
             }
             if app.snow.yard.take_limit_help() {
