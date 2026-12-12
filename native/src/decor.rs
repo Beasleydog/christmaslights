@@ -12,6 +12,7 @@ use crate::ground::{Event, Feet, Legs};
 use crate::gfx::Gpu;
 use crate::ink::{alpha, hex, lerp, mix, shade, smoothstep, Ink, Rgba, Spring, Xf};
 use crate::snow::{Pile, Rng};
+use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -249,6 +250,35 @@ struct Fly {
     dur: f32,
 }
 
+/// Where a thing sits on something else: a hat on a head, a present on a present, a
+/// rider on the sled, an ornament on the string of lights. `to` is the other one's id,
+/// `kind` what it is (0 a thing, 1 an animal, 2 a snowman, 3 a present, 4 the string
+/// of lights), `spot` which of its spots (`play`), and (`dx`, `dy`) where on it, for
+/// spots that take a position (ornaments on branches; along the string, `dx` is the
+/// share of the screen's width). A garland strung between two things keeps the second
+/// one in `to2`.
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mount {
+    pub to: u32,
+    pub kind: u8,
+    pub spot: u8,
+    pub dx: f32,
+    pub dy: f32,
+    pub to2: u32,
+}
+
+/// How a mounted thing is drawn this frame: its feet at (`x`, `y`), `k` times its own
+/// size, turned `rot` and facing `flip` (+1 right).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Place {
+    pub x: f32,
+    pub y: f32,
+    pub k: f32,
+    pub rot: f32,
+    pub flip: f32,
+}
+
 pub struct Thing {
     pub id: u32,
     pub kind: Deco,
@@ -274,8 +304,13 @@ pub struct Thing {
     hops: u8,
     phase: f32,
     fly: Option<Fly>,
-    age: f32,
+    pub age: f32,
     blink: f32,
+    /// sitting on something else; `place` says where, each frame (`play`)
+    pub on: Option<Mount>,
+    pub place: Place,
+    /// hanging from the lights and kicking its legs, 0 still .. 1 hard (`play`)
+    pub dangle: f32,
 }
 
 /// What a thing sees this frame.
@@ -314,7 +349,36 @@ impl Thing {
             fly: None,
             age: hash(seed, 4) * 100.0,
             blink: 0.0,
+            on: None,
+            place: Place { x: 0.0, y: 0.0, k: 1.0, rot: 0.0, flip: 1.0 },
+            dangle: 0.0,
         }
+    }
+
+    pub fn squash(&mut self, v: f32) {
+        self.squash.kick(v);
+    }
+
+    /// Where it's drawn from: its feet at `at`, wobbling, turned to face its way, and
+    /// (on something) placed by `place`.
+    pub fn xf(&self, sc: f32, at: (f32, f32)) -> Xf {
+        let mounted = self.on.is_some();
+        let u = self.unit(sc) * if mounted { self.place.k } else { 1.0 };
+        let tx = self.turn.x;
+        let flip = if mounted {
+            self.place.flip
+        } else if self.kind.moves() {
+            if tx.abs() < 0.12 {
+                0.12 * tx.signum()
+            } else {
+                tx
+            }
+        } else {
+            1.0
+        };
+        let sq = self.squash.x.clamp(-8.0, 8.0) * 0.02;
+        let lean = if mounted { self.place.rot } else { 0.0 };
+        Xf { x: at.0, y: at.1, ..Xf::ID }.then(&rot(lean + self.wob.x.clamp(-0.6, 0.6) * 0.18)).then(&Xf { a: flip * u * (1.0 - sq * 0.5), d: u * (1.0 + sq), ..Xf::ID })
     }
 
     pub fn unit(&self, sc: f32) -> f32 {
@@ -323,7 +387,7 @@ impl Thing {
 
     /// (left, top, right, bottom) to click or grab it by.
     pub fn rect(&self, sc: f32) -> [f32; 4] {
-        let u = self.unit(sc);
+        let u = self.unit(sc) * if self.on.is_some() { self.place.k.max(0.35) } else { 1.0 };
         let (hw, h) = self.kind.size();
         let pad = 4.0 * sc;
         [self.x - hw * u - pad, self.y - h * u - pad, self.x + hw * u + pad, self.y + 2.0 * sc]
@@ -410,6 +474,23 @@ impl Thing {
                 self.fly = Some(f);
             }
             return (None, true);
+        }
+
+        // sitting on something: `play` keeps it where it belongs
+        if self.on.is_some() {
+            self.vx = 0.0;
+            self.turn.step(self.dir, 14.0, 1.0, dt);
+            self.wob.step(0.0, 11.0, 0.18, dt);
+            self.squash.step(0.0, 18.0, 0.3, dt);
+            self.look.step(0.25 * (self.age * 0.37 + hash(self.seed, 7) * 9.0).sin(), 6.0, 0.9, dt);
+            if self.dangle > 0.01 {
+                self.phase += dt * (0.6 + 1.6 * self.dangle);
+                busy = true;
+            }
+            if self.wob.x.abs() > 0.002 || self.squash.x.abs() > 0.01 || self.look.v.abs() > 0.01 || (self.turn.x - self.dir).abs() > 0.01 {
+                busy = true;
+            }
+            return (None, busy);
         }
 
         self.timer -= dt;
@@ -558,35 +639,34 @@ impl Thing {
     }
 
     pub fn draw(&self, ink: &mut Ink, gpu: &Gpu, sc: f32, line: f32, pal: &[Rgba], t: f32, candles: u8, at: (f32, f32)) {
-        let u = self.unit(sc);
-        let tx = self.turn.x;
-        let flip = if self.kind.moves() {
-            if tx.abs() < 0.12 {
-                0.12 * tx.signum()
-            } else {
-                tx
-            }
-        } else {
-            1.0
-        };
-        let sq = self.squash.x.clamp(-8.0, 8.0) * 0.02;
-        let xf = Xf { x: at.0, y: at.1, ..Xf::ID }.then(&rot(self.wob.x.clamp(-0.6, 0.6) * 0.18)).then(&Xf { a: flip * u * (1.0 - sq * 0.5), d: u * (1.0 + sq), ..Xf::ID });
+        self.draw_with(ink, gpu, sc, line, pal, t, candles, at, false);
+    }
+
+    /// Draw it; `topper` leaves off its own top (the tree's star, when something else
+    /// sits up there).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with(&self, ink: &mut Ink, gpu: &Gpu, sc: f32, line: f32, pal: &[Rgba], t: f32, candles: u8, at: (f32, f32), topper: bool) {
+        let u = self.unit(sc) * if self.on.is_some() { self.place.k } else { 1.0 };
+        let xf = self.xf(sc, at);
+        let flip = xf.a.signum();
+        let line = if self.on.is_some() { line * self.place.k.sqrt().clamp(0.6, 1.0) } else { line };
         ink.begin(xf, hex(INK), line, 1.0);
         let (_, stride) = gait(self.kind);
         let pose = Pose {
             t: t + self.age,
             seed: self.seed,
             poked: self.poked,
-            look: self.look.x * flip.signum(),
+            look: self.look.x * flip,
             phase: self.phase,
-            air: self.feet.in_air() || self.fly.is_some() || self.held,
+            air: self.feet.in_air() || self.fly.is_some() || self.held || self.on.is_some_and(|m| m.kind == 4),
             flying: self.fly.is_some() || (self.held && self.kind == Deco::Cardinal),
             climb: if self.fly.is_some() { 0.0 } else { (-self.feet.vy() / (400.0 * sc)).clamp(-1.0, 1.0) },
             crouch: self.feet.crouch,
-            moving: if self.held { 0.6 } else { smoothstep(0.0, stride * 0.4 * u, self.vx.abs()) },
+            moving: if self.held { 0.6 } else if self.on.is_some() { self.dangle.max(0.0) } else { smoothstep(0.0, stride * 0.4 * u, self.vx.abs()) },
             blink: self.blink > 0.0,
             candles,
             wave: self.wave.x.clamp(0.0, 1.1),
+            topper,
         };
         draw(ink, gpu, self.kind, &pose, pal);
     }
@@ -620,6 +700,8 @@ pub struct Pose {
     pub candles: u8,
     /// an arm up waving, 0..1
     pub wave: f32,
+    /// something else sits on its top (the tree leaves off its star)
+    pub topper: bool,
 }
 
 impl Pose {
@@ -1744,16 +1826,18 @@ fn tree(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
         ink.circle(x, y, 0.9, mix(col, hex(0xffffff), 0.5));
         ink.details(false);
     }
-    // the star on top
-    let pulse = 0.8 + 0.2 * (p.t * 1.8).sin() + 0.4 * burst;
-    let mut star = Vec::new();
-    for k in 0..10 {
-        let a = k as f32 * PI / 5.0 - PI / 2.0;
-        let r = if k % 2 == 0 { 5.5 } else { 2.3 };
-        star.push((a.cos() * r, -76.0 + a.sin() * r));
+    // the star on top, unless something else has been put up there
+    if !p.topper {
+        let pulse = 0.8 + 0.2 * (p.t * 1.8).sin() + 0.4 * burst;
+        let mut star = Vec::new();
+        for k in 0..10 {
+            let a = k as f32 * PI / 5.0 - PI / 2.0;
+            let r = if k % 2 == 0 { 5.5 } else { 2.3 };
+            star.push((a.cos() * r, -76.0 + a.sin() * r));
+        }
+        ink.poly(&star, hex(0xf5c842));
+        ink.glow(0.0, -76.0, 16.0 * pulse, hex(0xffe08a), 0.7 * pulse);
     }
-    ink.poly(&star, hex(0xf5c842));
-    ink.glow(0.0, -76.0, 16.0 * pulse, hex(0xffe08a), 0.7 * pulse);
     // a present underneath
     let c = pc(pal, p.seed % 4);
     ink.rect(7.0, -6.0, 8.0, 6.0, 0.6, c);

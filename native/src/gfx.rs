@@ -34,6 +34,8 @@ pub struct Gpu {
     /// ellipses and round-capped lines drawn as sprites of pre-drawn discs
     discs: Option<Discs>,
     queue: std::cell::RefCell<Queue>,
+    /// DirectWrite, made the first time a caption is drawn (dev builds' scene stage)
+    text: std::cell::RefCell<Option<(windows::Win32::Graphics::DirectWrite::IDWriteFactory, Vec<(u32, windows::Win32::Graphics::DirectWrite::IDWriteTextFormat)>)>>,
 }
 
 /// Anti-aliased white ellipses drawn once: radii a factor of √2 apart, each as a
@@ -254,7 +256,44 @@ impl Gpu {
                 Some(d3) if std::env::var_os("HL_NO_DISCS").is_none() => Discs::new(&dc, d3, &brush),
                 _ => None,
             };
-            Ok(Gpu { d3d, factory, dc, dxgi_factory, dcomp, brush, round, dc3, batch, dc1, shapes: Default::default(), discs, queue: Default::default() })
+            Ok(Gpu { d3d, factory, dc, dxgi_factory, dcomp, brush, round, dc3, batch, dc1, shapes: Default::default(), discs, queue: Default::default(), text: Default::default() })
+        }
+    }
+
+    /// A caption centred on `x` with its top at `y` (px), on a dark rounded backing so
+    /// it reads on any wallpaper. Only the dev builds' scene stage uses this.
+    pub fn caption(&self, x: f32, y: f32, s: &str, size: f32) {
+        use windows::Win32::Graphics::DirectWrite::*;
+        unsafe {
+            let mut t = self.text.borrow_mut();
+            if t.is_none() {
+                let Ok(f) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else { return };
+                *t = Some((f, Vec::new()));
+            }
+            let Some((factory, formats)) = t.as_mut() else { return };
+            let key = size.round() as u32;
+            let fmt = match formats.iter().find(|(k, _)| *k == key) {
+                Some((_, f)) => f.clone(),
+                None => {
+                    let Ok(f) = factory.CreateTextFormat(windows::core::w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, key as f32, windows::core::w!("en-us")) else { return };
+                    formats.push((key, f.clone()));
+                    f
+                }
+            };
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            let Ok(layout) = factory.CreateTextLayout(&wide, &fmt, 4000.0, 400.0) else { return };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_err() {
+                return;
+            }
+            let (w, h) = (m.width, m.height);
+            let pad = size * 0.55;
+            self.dc.SetTransform(&Matrix3x2::identity());
+            self.brush.SetColor(&D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.13, a: 0.82 });
+            let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x - w * 0.5 - pad, top: y, right: x + w * 0.5 + pad, bottom: y + h + pad * 0.8 }, radiusX: h * 0.5, radiusY: h * 0.5 };
+            self.dc.FillRoundedRectangle(&rr, &self.brush);
+            self.brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 0.97, b: 0.9, a: 1.0 });
+            self.dc.DrawTextLayout(D2D_POINT_2F { x: x - w * 0.5, y: y + pad * 0.4 }, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
     }
 

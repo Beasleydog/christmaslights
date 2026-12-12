@@ -214,6 +214,7 @@ struct Strip {
 
 impl Drop for Strip {
     fn drop(&mut self) {
+        crate::physics::forget_wire(self.hwnd.0 as isize);
         self.surface = None;
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -616,6 +617,13 @@ impl App {
             a.push(side.to_win(w, pu + nu * o, pv + nv * o));
             b.push(side.to_win(w, pu - nu * o, pv - nv * o));
             u += step;
+        }
+        // the yard hangs things from the top string
+        if side == Side::Top {
+            let sample = 4.0 * scale;
+            let n = (strip.len / sample).ceil() as usize + 1;
+            let ys = (0..n).map(|i| sim.wire_at(i as f32 * sample).1).collect();
+            crate::physics::publish_wire(strip.hwnd.0 as isize, strip.x as f32, strip.y as f32, sample, ys);
         }
         let gpu = self.gpu.as_ref().unwrap();
         strip.wire = [a, b].iter().filter_map(|pts| gpu.polyline(pts).ok()).collect();

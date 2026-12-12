@@ -233,6 +233,7 @@ struct YardView {
     gift_seed: u32,
     /// the admin panel (dev builds): which find is picked, and the day being pretended
     admin_pick: usize,
+    stage_pick: usize,
     admin_day: u8,
     read_at: Instant,
     stamp: Option<std::time::SystemTime>,
@@ -254,6 +255,7 @@ impl YardView {
             gift_start: Instant::now(),
             gift_seed,
             admin_pick: 0,
+            stage_pick: 0,
             admin_day: crate::advent::pretend_day(),
             zoom: None,
             read_at: Instant::now(),
@@ -1742,6 +1744,30 @@ impl SettingsApp {
                     }
                     if ui.button("Put it down").clicked() {
                         send(format!("place {key}"));
+                    }
+                });
+
+                // the scene stage: every interaction, one after another, with captions
+                let scenes = crate::yard::stage_scenes();
+                view.stage_pick = view.stage_pick.min(scenes.len() - 1);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Combos").size(13.0));
+                    egui::ComboBox::from_id_salt("admin-stage").width(260.0).selected_text(scenes[view.stage_pick].1).show_ui(ui, |ui| {
+                        for (i, (_, cap)) in scenes.iter().enumerate() {
+                            ui.selectable_value(&mut view.stage_pick, i, *cap);
+                        }
+                    });
+                    if ui.button("Stage it").on_hover_text("Hides the yard and shows this one with its own little cast, over and over").clicked() {
+                        send(format!("stage {}", scenes[view.stage_pick].0));
+                    }
+                    if ui.button("Play all").on_hover_text("Every way of putting things together, in turn, with captions").clicked() {
+                        send("stage all".into());
+                    }
+                    if ui.button("Skip").clicked() {
+                        send("stage next".into());
+                    }
+                    if ui.button("Stop").clicked() {
+                        send("stage stop".into());
                     }
                 });
 

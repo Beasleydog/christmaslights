@@ -103,11 +103,14 @@ pub struct Ink {
     pub fade: f32,
     detail: bool,
     geos: Vec<Option<ID2D1PathGeometry>>,
+    /// draw only a silhouette this much wider than the outline, in this colour (a
+    /// highlight drawn under a figure); kept across `begin`
+    pub halo: Option<(Rgba, f32)>,
 }
 
 impl Ink {
     pub fn new() -> Ink {
-        Ink { shapes: Vec::new(), stack: Vec::new(), xf: Xf::ID, line: 1.0, ink: hex(0x24170f), fade: 1.0, detail: false, geos: Vec::new() }
+        Ink { shapes: Vec::new(), stack: Vec::new(), xf: Xf::ID, line: 1.0, ink: hex(0x24170f), fade: 1.0, detail: false, geos: Vec::new(), halo: None }
     }
 
     /// Start a new figure.
@@ -257,7 +260,11 @@ impl Ink {
                 _ => None,
             });
         }
-        let o = self.line;
+        let (o, ink) = match self.halo {
+            Some((col, w)) => (self.line + w, col),
+            None => (self.line, self.ink),
+        };
+        let halo = self.halo.is_some();
         unsafe {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             #[cfg(test)]
@@ -273,7 +280,7 @@ impl Ink {
                 if !s.ol || s.add {
                     continue;
                 }
-                let c = gfx::color(self.ink[0], self.ink[1], self.ink[2], self.ink[3] * s.col[3]);
+                let c = gfx::color(ink[0], ink[1], ink[2], ink[3] * s.col[3].min(1.0).max(if halo { 1.0 } else { 0.0 }));
                 let queued = match &s.kind {
                     Kind::Ell { m, rx, ry, k } => gpu.queue_ellipse(m, *rx + o * k, *ry + o * k, c),
                     Kind::Line { a, b, w } => gpu.queue_line(*a, *b, w + 2.0 * o, c),
@@ -291,7 +298,7 @@ impl Ink {
             // fills keep their order: anything that isn't a sprite splits the run
             let mut slow_fill = Vec::new();
             for (i, s) in self.shapes.iter().enumerate() {
-                if s.add {
+                if s.add || halo {
                     continue;
                 }
                 let c = gfx::color(s.col[0], s.col[1], s.col[2], s.col[3]);
@@ -305,7 +312,7 @@ impl Ink {
             let lit = gpu.queued();
             let mut slow_glow = Vec::new();
             for (i, s) in self.shapes.iter().enumerate() {
-                if s.add {
+                if s.add && !halo {
                     let c = gfx::color(s.col[0], s.col[1], s.col[2], s.col[3] * 0.55);
                     if !queue(gpu, &s.kind, c) {
                         slow_glow.push((i, c));

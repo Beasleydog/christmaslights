@@ -254,6 +254,29 @@ fn body_frame(b: Breed, p: &Pose) -> Xf {
     xf.then(&Xf { x: center.0 - pivot.0, y: center.1 - pivot.1, ..Xf::ID })
 }
 
+/// Where the head is and how it's turned, in the root's units: for putting a hat on
+/// it, or lights in its antlers. Origin at the middle of the head, +x towards the nose.
+pub fn head_xf(b: Breed, p: &Pose) -> Xf {
+    let dog = b.is_dog();
+    let bf = body_frame(b, p);
+    let (head_up, head_down) = if dog { ((12.0, -7.5), (15.5, 7.5)) } else { ((18.0, -14.5), (24.0, 15.5)) };
+    let nod = p.amp * (if dog { 0.6 } else { 1.0 }) * (p.phase * TAU * 2.0 + 0.8).sin() * lerp(1.0, 0.4, p.run);
+    let g = p.graze;
+    let hx = lerp(head_up.0, head_down.0, g);
+    let hy = lerp(head_up.1, head_down.1, g) + nod;
+    let head_rot = lerp(if dog { 0.0 } else { 0.22 }, if dog { 0.75 } else { 1.15 }, g) + p.look + p.run * p.amp * 0.12;
+    let head = bf.apply(hx, hy);
+    let (s, c) = head_rot.sin_cos();
+    Xf { x: head.0, y: head.1, ..Xf::ID }.then(&Xf { a: c, b: s, c: -s, d: c, x: 0.0, y: 0.0 })
+}
+
+/// The middle of the back, where something could ride, in the root's units.
+pub fn back_xf(b: Breed, p: &Pose) -> Xf {
+    let bf = body_frame(b, p);
+    let at = if b.is_dog() { (-1.0, -7.5) } else if b == Breed::Moose { (-3.0, -9.0) } else { (-2.0, -8.4) };
+    bf.then(&Xf { x: at.0, y: at.1, ..Xf::ID })
+}
+
 /// Draw one animal into `ink`, whose transform already places its root
 /// (ground under the middle of the body, facing +x, one local unit per DIP).
 pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool) {

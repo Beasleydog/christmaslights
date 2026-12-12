@@ -451,3 +451,44 @@ mod tests {
         assert!(sim.nodes.iter().any(|n| n.ou.abs() > 0.08));
     }
 }
+
+// ---- the top string's shape, for the yard ------------------------------------------------
+
+/// Where the top light string runs on screen, so the yard can hang things from it.
+struct WireShape {
+    key: isize,
+    /// screen px of the first sample, and the spacing between samples
+    left: f32,
+    top: f32,
+    step: f32,
+    /// the wire's height (screen px) at each sample
+    ys: Vec<f32>,
+}
+
+static WIRES: std::sync::Mutex<Vec<WireShape>> = std::sync::Mutex::new(Vec::new());
+
+/// A top strip's wire as it is now: heights (px below the strip's top) every `step`
+/// px from the strip's left edge, which is at (`left`, `top`) on screen.
+pub fn publish_wire(key: isize, left: f32, top: f32, step: f32, ys: Vec<f32>) {
+    let Ok(mut w) = WIRES.lock() else { return };
+    w.retain(|s| s.key != key);
+    w.push(WireShape { key, left, top, step, ys });
+}
+
+pub fn forget_wire(key: isize) {
+    if let Ok(mut w) = WIRES.lock() {
+        w.retain(|s| s.key != key);
+    }
+}
+
+/// The wire's height on screen at screen x `sx`, for a string along the top of a
+/// monitor whose top edge is between `top0` and `top1`.
+pub fn wire_y(sx: f32, top0: f32, top1: f32) -> Option<f32> {
+    let w = WIRES.lock().ok()?;
+    let s = w.iter().find(|s| s.top >= top0 && s.top < top1 && sx >= s.left && sx <= s.left + s.step * (s.ys.len().max(1) - 1) as f32)?;
+    let f = ((sx - s.left) / s.step).max(0.0);
+    let i = (f.floor() as usize).min(s.ys.len().saturating_sub(1));
+    let j = (i + 1).min(s.ys.len() - 1);
+    let k = f - i as f32;
+    Some(s.top + s.ys[i] + (s.ys[j] - s.ys[i]) * k)
+}
