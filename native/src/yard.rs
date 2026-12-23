@@ -100,9 +100,116 @@ struct GymVisit {
     mon: usize,
     #[serde(default)]
     at: (f32, f32),
+    /// what they were wearing, holding or carrying: put by till they come out
+    #[serde(default)]
+    kit: Kit,
+}
+
+/// Everything that was on somebody, and on that in turn, each still knowing its place.
+/// (Places on a snowman are in DIPs here, for whichever monitor they come out on.)
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Kit {
+    things: Vec<SavedThing>,
+    pets: Vec<SavedPet>,
+    men: Vec<SavedMan>,
+    /// presents, and their ids
+    gifts: Vec<(u32, SavedGift)>,
+}
+
+impl Kit {
+    /// How many of these count towards the yard's limit.
+    fn count(&self) -> usize {
+        self.things.iter().filter(|t| t.piece.is_none()).count() + self.pets.len() + self.men.len()
+    }
+
+    /// Take what's on `host` out of the yard. `host` has just left it, `swell` times
+    /// the size it stood at, and is `now` from here on; `food` went in with it.
+    fn take(sh: &mut Shared, y: &mut Win, host: Target, swell: f32, now: u32, food: &[SavedThing], sc: f32) -> Kit {
+        let mut on = vec![host];
+        on.extend(food.iter().map(|f| Target::Thing(f.id)));
+        let mut i = 0;
+        while i < on.len() {
+            on.extend(play::riders(y, on[i]).filter(|t| !on.contains(t)).collect::<Vec<_>>());
+            i += 1;
+        }
+        let riding = |t: Target| on[1 + food.len()..].contains(&t);
+        let swells: Vec<(u32, f32)> = y.men.iter().map(|m| (m.id, m.swell)).collect();
+        let place = |m: Option<decor::Mount>| m.map(|mut m| {
+            let to = play::host_of(&m);
+            if let Some(Target::Man(id)) = to {
+                let k = if to == Some(host) { swell } else { swells.iter().find(|s| s.0 == id).map_or(1.0, |s| s.1) } / sc;
+                (m.dx, m.dy) = (m.dx * k, m.dy * k);
+            }
+            if to == Some(host) {
+                m.to = now;
+            }
+            m
+        });
+        let mut kit = Kit::default();
+        for t in y.things.iter().filter(|t| riding(Target::Thing(t.id))) {
+            let (kind, piece) = save_kind(t.kind);
+            kit.things.push(SavedThing { id: t.id, kind, piece, seed: t.seed, taken: t.taken, size: t.size, on: place(t.on), ..Default::default() });
+        }
+        for p in y.pets.iter().filter(|p| riding(Target::Pet(p.id))) {
+            kit.pets.push(SavedPet { id: p.id, breed: p.breed.to_u8(), seed: p.seed, sit: place(p.on), size: p.size });
+        }
+        for m in y.men.iter().filter(|m| riding(Target::Man(m.id)) && !m.melting) {
+            kit.men.push(SavedMan { id: m.id, r: m.r.map(|r| r * m.swell / sc), parts: m.parts, sit: place(m.on), ..Default::default() });
+        }
+        for g in y.gifts.iter().filter(|g| riding(Target::Gift(g.id))) {
+            kit.gifts.push((g.id, SavedGift { find: g.find.map(|i| i.key.to_string()).unwrap_or_default(), rarity: g.rarity, seed: g.seed, w: g.w / sc, cap: g.cap, sit: place(g.on), ..Default::default() }));
+        }
+        for &t in &on[1 + food.len()..] {
+            if !matches!(t, Target::Man(id) if y.men.iter().any(|m| m.id == id && m.melting)) {
+                remove_target(sh, y, t);
+            }
+        }
+        kit
+    }
+
+    /// Back in the yard, on whoever had them. `slim`: a snowman's come out this many
+    /// times the size it went in.
+    fn put_back(self, sh: &mut Shared, y: &mut Win, host: u32, slim: f32, at: (f32, f32), sc: f32) {
+        let place = |m: Option<decor::Mount>| m.map(|mut m| {
+            if let Some(Target::Man(id)) = play::host_of(&m) {
+                let k = if id == host { slim } else { 1.0 } * sc;
+                (m.dx, m.dy) = (m.dx * k, m.dy * k);
+            }
+            m
+        });
+        let mut back = Vec::new();
+        for t in &self.things {
+            let mut thing = t.live(at.0);
+            (thing.y, thing.on) = (at.1, place(t.on));
+            back.push(Target::Thing(t.id));
+            y.things.push(thing);
+        }
+        for p in self.pets {
+            let mut pet = p.live(at.0, &mut sh.rng);
+            (pet.y, pet.on) = (at.1, place(p.sit));
+            y.pets.push(pet);
+            sh.saved.critters.push(p);
+        }
+        for m in &self.men {
+            let mut man = m.live(at.0, sc, &mut sh.rng);
+            (man.y, man.placed, man.on) = (at.1, true, place(m.sit));
+            y.men.push(man);
+        }
+        for (id, g) in &self.gifts {
+            let mut gift = g.live(*id, at.0, sc);
+            (gift.y, gift.on) = (at.1, place(g.sit));
+            y.gifts.push(gift);
+        }
+        play::fit_at_once(y, &back, sc);
+    }
 }
 
 impl GymVisit {
+    /// How many this counts for towards the yard's limit.
+    fn count(&self) -> usize {
+        1 + self.kit.count()
+    }
     fn guest(&self) -> Option<GymGuest> {
         let (name, who) = match &self.packed.content {
             Content::Snowman(r, parts) => ("Snowman", gym::Who::Man(*r, *parts)),
@@ -168,6 +275,39 @@ struct SavedThing {
 impl SavedThing {
     fn deco(&self) -> Deco {
         Deco::from_u8(self.piece.unwrap_or(self.kind))
+    }
+}
+
+// Back from how they're saved, at `x` px. (What they're on is for the caller.)
+impl SavedThing {
+    fn live(&self, x: f32) -> Thing {
+        let mut t = Thing::new(self.id, self.deco(), self.seed, x);
+        t.taken = self.taken;
+        t.set_size(sized(self.size));
+        t
+    }
+}
+impl SavedPet {
+    fn live(&self, x: f32, rng: &mut Rng) -> Pet {
+        let mut p = Pet::new(self.id, Breed::from_u8(self.breed), self.seed, x, rng);
+        p.set_size(sized(self.size));
+        p
+    }
+}
+impl SavedMan {
+    fn live(&self, x: f32, sc: f32, rng: &mut Rng) -> Man {
+        let mut m = Man::new(self.id, x, self.r.map(|r| r * sc), self.parts, rng);
+        (m.born, m.age) = (1.0, 1.0);
+        m
+    }
+}
+impl SavedGift {
+    fn live(&self, id: u32, x: f32, sc: f32) -> Gift {
+        let mut g = new_gift(id, x, 0.0, self.rarity, self.seed, self.w.max(30.0) * sc);
+        g.find = advent::by_key(&self.find);
+        g.state = GState::Land;
+        g.cap = self.cap;
+        g
     }
 }
 
@@ -435,7 +575,10 @@ impl Saved {
             .chain(self.critters.iter().map(|p| p.id))
             .chain(self.snowmen.iter().map(|m| m.id))
             .chain(self.packed.iter().map(|p| p.id))
-            .chain(self.gym.iter().map(|g| g.packed.id))
+            .chain(self.gym.iter().flat_map(|g| {
+                let k = &g.kit;
+                std::iter::once(g.packed.id).chain(k.things.iter().map(|t| t.id)).chain(k.pets.iter().map(|p| p.id)).chain(k.men.iter().map(|m| m.id)).chain(k.gifts.iter().map(|g| g.0))
+            }))
             .max().unwrap_or(0).max(self.next_id);
         let ids = self.things.iter_mut().map(|t| &mut t.id)
             .chain(self.critters.iter_mut().map(|p| &mut p.id))
@@ -675,7 +818,8 @@ impl Shared {
     /// Outstanding gifts (including boxed ones) may have been rolled before
     /// the first tree was earned. Reserve it only when a gift is actually opened.
     fn open_find(&mut self, rolled: Option<&'static Item>, rng: &mut Rng) -> &'static Item {
-        if !self.tree_claimed && !self.saved.packed.iter().any(|p| matches!(&p.content, Content::Find(k, _) if k == "tree")) {
+        if !self.tree_claimed && !self.saved.packed.iter().any(|p| matches!(&p.content, Content::Find(k, _) if k == "tree"))
+            && !self.saved.gym.iter().any(|g| g.kit.things.iter().any(|t| t.deco() == Deco::Tree)) {
             self.tree_claimed = true;
             return &advent::TREE;
         }
@@ -758,7 +902,7 @@ impl Shared {
     fn full(&self) -> bool {
         let s = &self.saved;
         // (loose bits of food don't count: they were there already)
-        self.limit && s.things.iter().filter(|t| t.piece.is_none()).count() + s.critters.len() + s.snowmen.len() + s.gym.is_some() as usize >= crate::config::YARD_LIMIT
+        self.limit && s.things.iter().filter(|t| t.piece.is_none()).count() + s.critters.len() + s.snowmen.len() + s.gym.as_ref().map_or(0, GymVisit::count) >= crate::config::YARD_LIMIT
     }
 
     /// True once after the yard limit blocked an addition.
@@ -1330,10 +1474,7 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     for m in &saved.snowmen {
         let wi = m.mon.min(last);
         let (w, sc) = dims[wi];
-        let mut man = Man::new(m.id, (m.x * w).clamp(30.0 * sc, w - 30.0 * sc), [m.r[0] * sc, m.r[1] * sc, m.r[2] * sc], m.parts, &mut sh.rng);
-        man.born = 1.0;
-        man.age = 1.0;
-        yards[wi].men.push(man);
+        yards[wi].men.push(m.live((m.x * w).clamp(30.0 * sc, w - 30.0 * sc), sc, &mut sh.rng));
     }
     let mut gift_ids = Vec::new();
     for g in &saved.gifts {
@@ -1341,11 +1482,7 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
         let (w, sc) = dims[wi];
         let id = sh.id();
         gift_ids.push((wi, id));
-        let mut gift = new_gift(id, (g.x * w).clamp(30.0 * sc, w - 30.0 * sc), 0.0, g.rarity, g.seed, g.w.max(30.0) * sc);
-        gift.find = advent::by_key(&g.find);
-        gift.state = GState::Land;
-        gift.cap = g.cap;
-        yards[wi].gifts.push(gift);
+        yards[wi].gifts.push(g.live(id, (g.x * w).clamp(30.0 * sc, w - 30.0 * sc), sc));
     }
     // what everything sits on or hangs from; presents get new ids, so one sitting on
     // a present remembers it by its place in the saved list
@@ -1375,9 +1512,7 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     for t in &saved.things {
         let wi = t.mon.min(last);
         let (w, sc) = dims[wi];
-        let mut thing = Thing::new(t.id, t.deco(), t.seed, (t.x * w).clamp(30.0 * sc, w - 30.0 * sc));
-        thing.taken = t.taken;
-        thing.set_size(sized(t.size));
+        let mut thing = t.live((t.x * w).clamp(30.0 * sc, w - 30.0 * sc));
         thing.on = back(t.on, wi);
         yards[wi].things.push(thing);
     }
@@ -1385,8 +1520,7 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     let (w, sc) = dims[pw];
     for p in &saved.critters {
         let x = (0.1 + 0.8 * sh.rng.next()) * w;
-        let mut pet = Pet::new(p.id, Breed::from_u8(p.breed), p.seed, x.max(40.0 * sc), &mut sh.rng);
-        pet.set_size(sized(p.size));
+        let mut pet = p.live(x.max(40.0 * sc), &mut sh.rng);
         pet.on = back(p.sit, pw);
         yards[pw].pets.push(pet);
     }
@@ -1410,6 +1544,10 @@ pub fn snapshot(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
             let mut m = m?;
             if m.kind == 3 {
                 m.to = (first + kept.iter().position(|k| k.id == m.to)?) as u32;
+            } else if let Some(Target::Man(id)) = play::host_of(&m) {
+                // (it's saved as big as it's going to get)
+                let k = y.men.iter().find(|x| x.id == id).map_or(1.0, |x| x.swell);
+                (m.dx, m.dy) = (m.dx * k, m.dy * k);
             }
             Some(m)
         };
@@ -1712,6 +1850,7 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
     let mut started_wave: Vec<f32> = Vec::new();
     let mut thumps: Vec<(f32, f32, f32)> = Vec::new();
     let mut fed: Vec<u32> = Vec::new();
+    let mut grew: Vec<(u32, f32)> = Vec::new();
     for m in y.men.iter_mut() {
         m.age += dt;
         m.sc = sc;
@@ -1733,6 +1872,7 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
             *lively = true;
             let k = if (m.swell - 1.0).abs() < 0.002 { m.swell } else { m.swell.powf(1.0 - (-dt * 7.0).exp()) };
             m.r = m.r.map(|r| r * k);
+            grew.push((m.id, k));
             m.swell = if k == m.swell { 1.0 } else { m.swell / k };
         }
         let surf = pile.support_y(m.x - m.r[0] * 0.5, m.x + m.r[0] * 0.5);
@@ -1911,6 +2051,10 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
                 pile.heap(m.x, vol * (m.melt - before), m.r[0] * 1.4, c.s.pile_depth * sc * 1.2);
             }
         }
+    }
+    // (places on a snowman are in px, so they spread out with it)
+    for (id, k) in grew {
+        play::spread(y, Target::Man(id), k);
     }
     for id in fed {
         swallowed(sh, y, Target::Man(id), rng, sc);
@@ -2168,7 +2312,10 @@ pub fn send_to_gym(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32, wor
     if gym_answer(sh, y) != Some(GymAnswer::Welcome) {
         return false;
     }
+    let Some(host) = y.drag.map(|d| d.target) else { return false };
+    let swell = y.men.iter().find(|m| Target::Man(m.id) == host).map_or(1.0, |m| m.swell);
     let Some(mut packed) = pack_dragged(sh, y, point, sc) else { return false };
+    let kit = Kit::take(sh, y, host, swell, packed.id, &packed.food, sc);
     let from = match &mut packed.content {
         Content::Snowman(r, _) => {
             let from = man_size(r[0]);
@@ -2182,7 +2329,7 @@ pub fn send_to_gym(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32, wor
             from
         }
     };
-    sh.saved.gym = Some(GymVisit { packed, work: work as u8, since: gym::now(), from, mon, at });
+    sh.saved.gym = Some(GymVisit { packed, work: work as u8, since: gym::now(), from, mon, at, kit });
     sh.save_due = true;
     true
 }
@@ -2198,7 +2345,13 @@ pub fn leave_gym(sh: &mut Shared, y: &mut Win, width: f32, sc: f32, point: (f32,
     let Some(visit) = sh.saved.gym.take() else { return };
     let Some(d) = BoxDrag::of(sh, &visit.packed, sc) else { return };
     let side = if point.0 > width * 0.5 { -1.0 } else { 1.0 };
+    let id = visit.packed.id;
+    let slim = match &visit.packed.content {
+        Content::Snowman(r, _) if visit.from > 0.05 => man_size(r[0]) / visit.from,
+        _ => 1.0,
+    };
     d.settle(sh, y, width, point, visit.packed, (side * 150.0 * sc, -430.0 * sc));
+    visit.kit.put_back(sh, y, id, slim, point, sc);
     let mut rng = Rng(sh.rng.0);
     sparkle(&mut y.bits, &mut rng, point.0, point.1, 16, 16.0 * sc, &sh.palette, sc);
     sh.rng = rng;
@@ -2421,10 +2574,11 @@ impl BoxDrag {
         if let (Some(host), false) = (host, packed.food.is_empty()) {
             for f in packed.food {
                 let Some(on) = f.on else { continue };
-                let mut t = Thing::new(sh.id(), f.deco(), f.seed, pointer.0);
+                let mut t = f.live(pointer.0);
                 t.y = bottom;
-                t.taken = f.taken;
-                t.set_size(sized(f.size));
+                if t.id == 0 {
+                    t.id = sh.id();
+                }
                 t.on = Some(decor::Mount { to: host, ..on });
                 y.things.push(t);
             }
@@ -2456,7 +2610,7 @@ pub fn inventory() -> Option<Inventory> {
 
 impl Saved {
     fn into_inventory(self) -> Inventory {
-        let total = self.things.iter().filter(|t| t.piece.is_none()).count() + self.critters.len() + self.snowmen.len() + self.gym.is_some() as usize;
+        let total = self.things.iter().filter(|t| t.piece.is_none()).count() + self.critters.len() + self.snowmen.len() + self.gym.as_ref().map_or(0, GymVisit::count);
         // (or was, by a version from before that was written down)
         let grown = gym::can_slim;
         let gym_open = self.fed || self.gym.is_some()
@@ -2933,6 +3087,142 @@ mod inventory_tests {
     }
 
     #[test]
+    fn everything_on_them_waits_and_goes_back_on_after_the_gym() {
+        let on = |kind: u8, to: u32, spot: u8, dx: f32, dy: f32| Some(decor::Mount { to, kind, spot, dx, dy, to2: 0 });
+        // a fox and a reindeer, dressed and loaded up, and a snowman
+        for who in 0..3 {
+            let mut sh = Shared::new();
+            sh.saved = Saved { next_id: 50, ..Saved::default() };
+            sh.set_limit(true);
+            let mut y = Win::new();
+            let mut rng = Rng(3);
+            let bystander = Thing::new(9, Deco::Drum, 3, 1200.0);
+            y.things.push(bystander);
+            match who {
+                0 => {
+                    let mut t = Thing::new(1, Deco::Fox, 3, 300.0);
+                    t.y = 900.0;
+                    t.set_size(1.6);
+                    y.things.push(t);
+                }
+                1 => {
+                    let mut p = Pet::new(1, Breed::Reindeer, 3, 300.0, &mut rng);
+                    p.y = 900.0;
+                    p.set_size(1.6);
+                    sh.saved.critters.push(SavedPet { id: 1, breed: p.breed.to_u8(), seed: 3, sit: None, size: 1.6 });
+                    y.pets.push(p);
+                }
+                _ => {
+                    let mut m = Man::new(1, 300.0, [27.2, 20.0, 15.0], snowman::Parts::random(4), &mut rng);
+                    (m.y, m.placed, m.born) = (900.0, true, 1.0);
+                    y.men.push(m);
+                }
+            }
+            // a hat; a present on its back; a cookie plate on that, missing a cookie with a
+            // pear put there instead; a puppy on the plate; a little snowman, in a hat too
+            let mut hat = Thing::new(2, Deco::SantaHat, 5, 300.0);
+            hat.on = on(who, 1, play::HEAD, 0.0, -8.0);
+            let mut gift = new_gift(3, 300.0, 800.0, 1, 77, 40.0);
+            (gift.state, gift.on, gift.find) = (GState::Land, on(who, 1, play::FREE, 2.0, -20.0), advent::by_key("teddy"));
+            let mut plate = Thing::new(4, Deco::CookiePlate, 5, 300.0);
+            (plate.on, plate.taken) = (on(3, 3, play::FREE, 0.0, -30.0), 0b10);
+            let mut pear = Thing::new(5, Deco::Pear, 1, 300.0);
+            pear.on = on(0, 4, play::SLOT + 1, 0.0, 0.0);
+            let mut pup = Pet::new(6, Breed::ConePup, 8, 300.0, &mut rng);
+            (pup.on, pup.size) = (on(0, 4, play::FREE, 1.0, -5.0), 1.2);
+            sh.saved.critters.push(SavedPet { id: 6, breed: pup.breed.to_u8(), seed: 8, sit: None, size: 1.2 });
+            let mut man = Man::new(7, 300.0, [12.0, 9.0, 7.0], snowman::Parts::random(9), &mut rng);
+            (man.on, man.born) = (on(1, 6, play::FREE, 0.0, -9.0), 1.0);
+            let mut cap = Thing::new(8, Deco::ElfHat, 5, 300.0);
+            cap.on = on(2, 7, play::HEAD, 0.0, -4.0);
+            y.things.extend([hat, plate, pear, cap]);
+            y.gifts.push(gift);
+            y.pets.push(pup);
+            y.men.push(man);
+            for _ in 0..60 {
+                play::settle_for_test(&mut y, &mut rng);
+            }
+            // who's on what, how far the hat is from the head it's on (over the scale and
+            // their size), and everything about them that ought to last
+            let look = |y: &Win, sc: f32, size: f32| {
+                let host = [Target::Thing(1), Target::Pet(1), Target::Man(1)][who as usize];
+                let of = |m: &Option<decor::Mount>| m.map(|m| (m.kind, m.spot));
+                let host = if play::riders(y, host).next().is_some() { host } else {
+                    match who {
+                        0 => Target::Thing(y.things.iter().find(|t| t.kind == Deco::Fox).unwrap().id),
+                        1 => Target::Pet(y.pets.iter().find(|p| p.breed == Breed::Reindeer).unwrap().id),
+                        _ => Target::Man(y.men.iter().find(|m| m.id != 7).unwrap().id),
+                    }
+                };
+                let mut on_host: Vec<u32> = play::riders(y, host).map(|t| match t { Target::Thing(i) | Target::Pet(i) | Target::Man(i) | Target::Gift(i) => i }).collect();
+                on_host.sort();
+                assert_eq!(on_host, [2, 3]);
+                let hat = y.things.iter().find(|t| t.id == 2).unwrap();
+                let head = play::part_frame(y, host, play::HEAD, sc).unwrap();
+                let hat_up = (head.x - hat.x).hypot(head.y - hat.y) / sc / size;
+                let mut things: Vec<_> = y.things.iter().filter(|t| t.id != 9 && t.kind != Deco::Fox).map(|t| (t.id, t.kind, t.seed, t.taken, of(&t.on))).collect();
+                things.sort_by_key(|t| t.0);
+                let g = &y.gifts[0];
+                let pup = y.pets.iter().find(|p| p.id == 6).unwrap();
+                let man = y.men.iter().find(|m| m.id == 7).unwrap();
+                ((things, (g.id, g.seed, g.find.map(|f| f.key), of(&g.on)), (pup.size, of(&pup.on)), man.parts.seed, of(&man.on)), hat_up, man.r[0] / sc, g.w / sc)
+            };
+            let before = look(&y, 1.0, 1.6);
+            let total = |sh: &Shared| sh.saved.clone().into_inventory().total;
+            snapshot(&mut sh, &[&y], &[(1600.0, 1.0)]);
+            let had = total(&sh);
+            y.drag = Some(Drag { target: [Target::Thing(1), Target::Pet(1), Target::Man(1)][who as usize], off: (0.0, 0.0), from: (300.0, 890.0), moved: true, part: None });
+            assert!(send_to_gym(&mut sh, &mut y, (500.0, 400.0), 1.0, gym::Workout::Rope, 0, (0.5, 0.4)));
+            // nothing's left behind but the drum, and it's all still counted, and saved
+            assert!(y.things.len() == 1 && y.pets.is_empty() && y.men.is_empty() && y.gifts.is_empty());
+            snapshot(&mut sh, &[&y], &[(1600.0, 1.0)]);
+            assert_eq!(total(&sh), had);
+            sh.saved = serde_json::from_str(&serde_json::to_string(&sh.saved).unwrap()).unwrap();
+            sh.saved.upgrade();
+            // out again on a monitor at another scale
+            leave_gym(&mut sh, &mut y, 1600.0, 1.5, (400.0, 500.0));
+            let hat = y.things.iter().find(|t| t.id == 2).unwrap();
+            assert!(hat.place.k > 0.0 && hat.on.is_some());
+            let k0 = hat.place.k;
+            play::settle_at(&mut y, 1.5, &mut rng);
+            let k1 = y.things.iter().find(|t| t.id == 2).unwrap().place.k;
+            assert!((k0 - k1).abs() < 0.02, "the hat doesn't jump: {k0} {k1}");
+            let after = look(&y, 1.5, gym::slimmer(1.6));
+            assert_eq!(before.0, after.0);
+            assert!((before.1 - after.1).abs() < before.1 * 0.02, "hat on the head: {} {}", before.1, after.1);
+            assert!((before.2 - after.2).abs() < 0.01 && (before.3 - after.3).abs() < 0.01);
+            snapshot(&mut sh, &[&y], &[(1600.0, 1.5)]);
+            assert_eq!((total(&sh), sh.saved.critters.len()), (had, 1 + (who == 1) as usize));
+            assert!(sh.saved.critters.iter().all(|p| p.id != 6 || p.sit.is_some()));
+        }
+    }
+
+    #[test]
+    fn a_snowmans_hat_goes_up_as_it_grows() {
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
+        let mut y = Win::new();
+        let mut m = Man::new(1, 300.0, [17.0, 13.0, 10.0], snowman::Parts::random(4), &mut Rng(3));
+        (m.placed, m.born, m.swell) = (true, 1.0, 1.5);
+        y.men.push(m);
+        let mut hat = Thing::new(2, Deco::SantaHat, 5, 300.0);
+        hat.on = Some(decor::Mount { to: 1, kind: 2, spot: play::HEAD, dx: 0.0, dy: -5.5, to2: 0 });
+        y.things.push(hat);
+        // saved half way, it's where it'll end up
+        snapshot(&mut sh, &[&y], &[(900.0, 1.0)]);
+        assert!((sh.saved.things[0].on.unwrap().dy + 8.25).abs() < 0.01);
+        let s = Snow::default();
+        let mut pile = Pile::for_test(900.0, 600.0, 1.0);
+        for _ in 0..90 {
+            let c = Ctx { s: &s, dt: 0.033, w: 900.0, h: 600.0, sc: 1.0, cursor: None, hwnd: 0, origin: (0, 0), wind: 0.0 };
+            sh.sleigh_in = 999.0;
+            step(&mut sh, &mut y, &mut pile, &mut Vec::new(), &c, false);
+        }
+        assert!((y.men[0].r[2] - 15.0).abs() < 0.05);
+        assert!((y.things[0].on.unwrap().dy + 8.25).abs() < 0.05);
+    }
+
+    #[test]
     fn only_the_creature_grows() {
         for k in [Deco::Partridge, Deco::Owl, Deco::JackInBox, Deco::Goose] {
             let mut t = Thing::new(1, k, 5, 300.0);
@@ -2982,7 +3272,7 @@ mod inventory_tests {
     fn a_yard_full_of_food_survives_anything() {
         let runs = std::env::var("HL_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(2u32);
         let first = std::env::var("HL_FUZZ_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0u32);
-        let (mut fed, mut pulled, mut back, mut boxed, mut eaten, mut trained) = (0, 0, 0, 0, 0, 0);
+        let (mut fed, mut pulled, mut back, mut boxed, mut eaten, mut trained, mut carried) = (0, 0, 0, 0, 0, 0, 0);
         for run in first..first + runs {
             let mut rng = Rng(run * 7919 + 17);
             let mut sh = Shared::new();
@@ -3016,6 +3306,8 @@ mod inventory_tests {
             let s = Snow::default();
             let mut puffs = Vec::new();
             let mut cur = (400.0, 400.0);
+            // how many went in to the gym, and how many were worn or carried in
+            let mut away = 0;
             let was_lost = std::cell::RefCell::new(Vec::<u32>::new());
             let frame = |sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, cur: (f32, f32), keys: (bool, bool), held: bool| {
                 TEST_KEYS.set(Some(keys));
@@ -3075,6 +3367,11 @@ mod inventory_tests {
                     let crowd = |y: &Win| y.things.len() + y.pets.len() + y.men.len();
                     let n1 = crowd(&y);
                     if gym_answer(&sh, &y) == Some(GymAnswer::Welcome) && pick(3) == 0 && send_to_gym(&mut sh, &mut y, cur, sc, gym::Workout::ALL[pick(5)], 0, (0.5, 0.5)) {
+                        away = n1 - crowd(&y);
+                        let visit = sh.saved.gym.as_ref().unwrap();
+                        let kit = visit.kit.things.len() + visit.kit.pets.len() + visit.kit.men.len();
+                        assert_eq!(away, 1 + kit + visit.packed.food.len());
+                        carried += kit;
                         trained += 1;
                     } else if pick(9) == 0 && trash_dragged(&mut sh, &mut y, cur, sc, 0) {
                         boxed += 1;
@@ -3099,7 +3396,7 @@ mod inventory_tests {
                 if pick(4) == 0 && sh.saved.gym.is_some() {
                     let n = y.things.len() + y.pets.len() + y.men.len();
                     leave_gym(&mut sh, &mut y, w, sc, (200.0 + pick(1200) as f32, 400.0));
-                    assert!(y.things.len() + y.pets.len() + y.men.len() > n && sh.saved.gym.is_none());
+                    assert!(y.things.len() + y.pets.len() + y.men.len() == n + away && sh.saved.gym.is_none());
                 }
                 if pick(10) == 0 {
                     // quit and come back
@@ -3117,7 +3414,7 @@ mod inventory_tests {
         }
         TEST_KEYS.set(None);
         TEST_HELD.set(None);
-        println!("fed {fed}, pulled off {pulled}, put back {back}, boxed {boxed}, eaten {eaten}, trained {trained}");
+        println!("fed {fed}, pulled off {pulled}, put back {back}, boxed {boxed}, eaten {eaten}, trained {trained}, carried in {carried}");
         assert!(first > 0 || (fed > 5 && pulled > 20 && back > 0 && boxed > 2 && eaten + trained > 0));
     }
 

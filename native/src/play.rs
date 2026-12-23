@@ -93,6 +93,37 @@ fn mount_of(y: &Win, t: Target) -> Option<Mount> {
     }
 }
 
+/// Everything sitting right on `host`, or worn or held by it.
+pub fn riders(y: &Win, host: Target) -> impl Iterator<Item = Target> + '_ {
+    let on = move |m: &Option<Mount>| m.as_ref().and_then(host_of) == Some(host);
+    y.things.iter().filter(move |t| on(&t.on)).map(|t| Target::Thing(t.id))
+        .chain(y.pets.iter().filter(move |p| on(&p.on)).map(|p| Target::Pet(p.id)))
+        .chain(y.men.iter().filter(move |m| on(&m.on)).map(|m| Target::Man(m.id)))
+        .chain(y.gifts.iter().filter(move |g| on(&g.on)).map(|g| Target::Gift(g.id)))
+}
+
+/// Move everything on `host` `k` times as far out.
+pub fn spread(y: &mut Win, host: Target, k: f32) {
+    let mounts = y.things.iter_mut().map(|t| &mut t.on).chain(y.pets.iter_mut().map(|p| &mut p.on)).chain(y.men.iter_mut().map(|m| &mut m.on)).chain(y.gifts.iter_mut().map(|g| &mut g.on));
+    for m in mounts.flatten().filter(|m| host_of(m) == Some(host)) {
+        (m.dx, m.dy) = (m.dx * k, m.dy * k);
+    }
+}
+
+/// Draw these the size that fits where they are straight away, not shrinking down to it.
+pub fn fit_at_once(y: &mut Win, who: &[Target], sc: f32) {
+    let mut order: Vec<(u8, Target)> = who.iter().map(|&t| (pile_of(y, t).0, t)).collect();
+    order.sort_by_key(|o| o.0);
+    for (_, t) in order {
+        let (Target::Thing(id), Some(m)) = (t, mount_of(y, t)) else { continue };
+        let Some(host) = host_of(&m) else { continue };
+        let k = fit(y, t, host, m.spot, sc);
+        if let Some(t) = y.things.iter_mut().find(|t| t.id == id) {
+            t.place.k = k;
+        }
+    }
+}
+
 fn held(y: &Win, t: Target) -> bool {
     match t {
         Target::Thing(id) => y.things.iter().any(|t| t.id == id && t.held),
@@ -158,7 +189,7 @@ fn man_head(m: &Man) -> ((f32, f32), f32) {
 
 /// A part of something on screen, for what sits on it to move with: its body (whatever
 /// its upper body does as it walks, rocks, bobs or turns), or its head.
-fn part_frame(y: &Win, t: Target, part: u8, sc: f32) -> Option<Xf> {
+pub fn part_frame(y: &Win, t: Target, part: u8, sc: f32) -> Option<Xf> {
     let head = part == HEAD;
     let hand = matches!(part, HAND | HAND2);
     let frame = match t {
@@ -1152,9 +1183,13 @@ fn place_mounts(y: &mut Win, sc: f32, rng: &mut Rng) {
 /// A frame of just the stacking.
 #[cfg(test)]
 pub fn settle_for_test(y: &mut Win, rng: &mut Rng) {
+    settle_at(y, 1.0, rng);
+}
+#[cfg(test)]
+pub fn settle_at(y: &mut Win, sc: f32, rng: &mut Rng) {
     y.play.dt = 0.03;
-    place_mounts(y, 1.0, rng);
-    settle_food(y, 1.0);
+    place_mounts(y, sc, rng);
+    settle_food(y, sc);
 }
 
 /// Put something at `at` (its feet), tipped `rot`, facing `turn` if that's given.
