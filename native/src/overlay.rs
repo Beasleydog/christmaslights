@@ -373,6 +373,8 @@ pub struct App {
     snow: SnowLayer,
     yard_trash: Option<YardTrash>,
     yard_trash_feedback: usize,
+    gym: Option<YardTrash>,
+    gym_feedback: usize,
     /// the "yard isn't being saved" notification is showing
     save_warned: bool,
 }
@@ -1284,12 +1286,20 @@ impl App {
                     self.yard_trash = trash;
                 }
             }
+            Ev::Copy(COPY_GYM, bytes) => {
+                if let Ok(gym) = serde_json::from_slice(&bytes) {
+                    self.gym = gym;
+                }
+            }
             Ev::YardPress(hwnd, point) => self.snow.begin_yard_drag(hwnd, point),
             Ev::YardDrop(hwnd, point) => {
                 if let Some(trash) = self.yard_trash {
                     if self.snow.drop_on_trash(hwnd, point, trash) {
                         self.update_trash_feedback(true);
                     }
+                }
+                if let Some(gym) = self.gym {
+                    self.snow.drop_on_gym(hwnd, point, gym);
                 }
             }
             Ev::Copy(COPY_ADMIN, bytes) => self.snow.yard_admin(&String::from_utf8_lossy(&bytes)),
@@ -1329,6 +1339,16 @@ impl App {
         if feedback != self.yard_trash_feedback {
             self.yard_trash_feedback = feedback;
             platform::set_yard_trash_feedback(self.controller, feedback);
+        }
+        let over = self.gym.filter(|_| crate::yard::HELD.load(Ordering::Relaxed)).and_then(|gym| {
+            let mut cursor = POINT::default();
+            unsafe { GetCursorPos(&mut cursor).ok()? };
+            self.snow.trash_is_armed(gym, cursor).then(|| gym.machine(cursor))
+        });
+        let answer = over.and_then(|m| Some(self.snow.gym_answer()? as usize | (m as usize) << 8)).unwrap_or(0);
+        if answer != self.gym_feedback {
+            self.gym_feedback = answer;
+            platform::set_gym_feedback(self.controller, answer);
         }
     }
 }
@@ -1449,6 +1469,8 @@ pub fn run() {
             snow: SnowLayer::new(),
             yard_trash: None,
             yard_trash_feedback: 0,
+            gym: None,
+            gym_feedback: 0,
             save_warned: false,
         };
         AUTO_UPDATE.store(app.settings.auto_update, Ordering::Relaxed);
@@ -1652,6 +1674,7 @@ pub fn run() {
                     {
                         let _t = crate::timing::span("snow.step");
                         app.snow.track_box_drag(app.yard_trash, cursor, dt);
+                        app.snow.step_gym(app.gym);
                         app.snow.step(&snow_settings, dt, cursor);
                     }
                     app.render_snow();

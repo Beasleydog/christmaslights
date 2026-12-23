@@ -12,6 +12,7 @@
 //! Everything here lives in the snow windows and shares their frame clock: it costs
 //! nothing while the yard is off, and next to nothing while it's quiet.
 
+use crate::gym;
 use crate::advent::{self, Find, Item};
 use crate::anim::hash;
 use crate::config::Snow;
@@ -74,6 +75,75 @@ struct Saved {
     found_colors: std::collections::BTreeMap<String, Vec<u32>>,
     next_id: u32,
     packed: Vec<Packed>,
+    /// somebody has been fed (which opens the gym)
+    fed: bool,
+    /// who's in the gym
+    gym: Option<GymVisit>,
+}
+
+/// Someone working out. They're already saved at the size they'll come out at, so
+/// nothing that happens meanwhile can lose them or the visit.
+#[derive(Clone, Serialize, Deserialize)]
+struct GymVisit {
+    packed: Packed,
+    /// which machine (`gym::Workout`)
+    #[serde(default)]
+    work: u8,
+    /// when they went in (ms since 1970), and their size then
+    #[serde(default)]
+    since: u64,
+    #[serde(default)]
+    from: f32,
+    /// where they were dropped, to come out there if the gym's gone from the screen:
+    /// the monitor, and how far across and down it, 0..1
+    #[serde(default)]
+    mon: usize,
+    #[serde(default)]
+    at: (f32, f32),
+}
+
+impl GymVisit {
+    fn guest(&self) -> Option<GymGuest> {
+        let (name, who) = match &self.packed.content {
+            Content::Snowman(r, parts) => ("Snowman", gym::Who::Man(*r, *parts)),
+            Content::Find(_, seed) => {
+                let item = self.packed.item()?;
+                let filled = self.packed.food.iter().filter_map(|f| f.on?.spot.checked_sub(play::SLOT)).fold(0, |m, b| m | (1u16 << b.min(15)));
+                (item.name, match item.find {
+                    Find::Thing(d) => gym::Who::Thing(d, *seed, self.packed.taken, filled),
+                    Find::Pet(b) => gym::Who::Pet(b, *seed),
+                    Find::Snowman => return None,
+                })
+            }
+            Content::Present(_) => return None,
+        };
+        let to = match &self.packed.content {
+            Content::Snowman(r, _) => man_size(r[0]),
+            _ => sized(self.packed.size),
+        };
+        Some(GymGuest { id: self.packed.id, name, who, work: gym::Workout::from_u8(self.work), since: self.since, from: if self.from > 0.05 { self.from } else { to }, to })
+    }
+    /// Seconds in; past the end if the clock's been put back.
+    fn t(&self) -> f32 {
+        gym::elapsed(self.since)
+    }
+}
+
+/// Who the gym on the Yard page shows.
+#[derive(Clone, Copy)]
+pub struct GymGuest {
+    pub id: u32,
+    pub name: &'static str,
+    pub who: gym::Who,
+    pub work: gym::Workout,
+    pub since: u64,
+    pub from: f32,
+    pub to: f32,
+}
+
+/// A snowman's size, going by the bottom ball (DIPs): 1 is what presents bring.
+fn man_size(r: f32) -> f32 {
+    r / 17.0
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -365,6 +435,7 @@ impl Saved {
             .chain(self.critters.iter().map(|p| p.id))
             .chain(self.snowmen.iter().map(|m| m.id))
             .chain(self.packed.iter().map(|p| p.id))
+            .chain(self.gym.iter().map(|g| g.packed.id))
             .max().unwrap_or(0).max(self.next_id);
         let ids = self.things.iter_mut().map(|t| &mut t.id)
             .chain(self.critters.iter_mut().map(|p| &mut p.id))
@@ -687,7 +758,7 @@ impl Shared {
     fn full(&self) -> bool {
         let s = &self.saved;
         // (loose bits of food don't count: they were there already)
-        self.limit && s.things.iter().filter(|t| t.piece.is_none()).count() + s.critters.len() + s.snowmen.len() >= crate::config::YARD_LIMIT
+        self.limit && s.things.iter().filter(|t| t.piece.is_none()).count() + s.critters.len() + s.snowmen.len() + s.gym.is_some() as usize >= crate::config::YARD_LIMIT
     }
 
     /// True once after the yard limit blocked an addition.
@@ -1452,6 +1523,7 @@ pub fn clear_all(sh: &mut Shared, yards: &mut [&mut Win], hwnds: &[isize]) {
     sh.saved.snowmen.clear();
     sh.saved.gifts.clear();
     sh.saved.things.clear();
+    sh.saved.gym = None;
     write_saved(sh);
 }
 
@@ -2059,7 +2131,82 @@ fn remove_target(sh: &mut Shared, y: &mut Win, target: Target) {
 }
 
 pub fn trash_dragged(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32, slot: usize) -> bool {
-    let Some(mut drag) = y.drag.filter(|drag| drag.moved_to(point, sc)) else { return false };
+    let Some(packed) = pack_dragged(sh, y, point, sc) else { return false };
+    sh.saved.packed.insert(slot.min(sh.saved.packed.len()), packed);
+    true
+}
+
+/// What dropping what's being dragged on the gym would do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GymAnswer {
+    Welcome = 1,
+    /// it isn't an animal or a friend
+    NotForThat = 2,
+    /// one at a time
+    Busy = 3,
+    /// already down to their usual size
+    Small = 4,
+}
+
+pub fn gym_answer(sh: &Shared, y: &Win) -> Option<GymAnswer> {
+    let drag = y.drag?;
+    // how big they are, if they're somebody
+    let size = match drag.target {
+        _ if drag.part.is_some() => None,
+        Target::Pet(id) => y.pets.iter().find(|c| c.id == id).map(|c| c.size),
+        Target::Man(id) => y.men.iter().find(|m| m.id == id && m.alive()).map(|m| man_size(m.r[0])),
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id && feast::eats(t.kind)).map(|t| t.size),
+        Target::Gift(_) => None,
+    };
+    let Some(size) = size else { return Some(GymAnswer::NotForThat) };
+    Some(if !gym::can_slim(size) { GymAnswer::Small } else if sh.saved.gym.is_some() { GymAnswer::Busy } else { GymAnswer::Welcome })
+}
+
+/// Put what's being dragged on one of the gym's machines. `mon` and `at` say where it
+/// was dropped.
+pub fn send_to_gym(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32, work: gym::Workout, mon: usize, at: (f32, f32)) -> bool {
+    if gym_answer(sh, y) != Some(GymAnswer::Welcome) {
+        return false;
+    }
+    let Some(mut packed) = pack_dragged(sh, y, point, sc) else { return false };
+    let from = match &mut packed.content {
+        Content::Snowman(r, _) => {
+            let from = man_size(r[0]);
+            let k = gym::slimmer(from) / from;
+            *r = r.map(|v| v * k);
+            from
+        }
+        _ => {
+            let from = sized(packed.size);
+            packed.size = gym::slimmer(from);
+            from
+        }
+    };
+    sh.saved.gym = Some(GymVisit { packed, work: work as u8, since: gym::now(), from, mon, at });
+    sh.save_due = true;
+    true
+}
+
+/// The machine someone in the gym has finished on, and where they come out if it isn't
+/// on the screen: the monitor, and how far across and down it. `None` while they're still at it.
+pub fn gym_done(sh: &Shared) -> Option<(gym::Workout, usize, (f32, f32))> {
+    sh.saved.gym.as_ref().filter(|g| g.t() >= gym::LEN).map(|g| (gym::Workout::from_u8(g.work), g.mon, g.at))
+}
+
+/// Hop out of the gym into the yard at `point`.
+pub fn leave_gym(sh: &mut Shared, y: &mut Win, width: f32, sc: f32, point: (f32, f32)) {
+    let Some(visit) = sh.saved.gym.take() else { return };
+    let Some(d) = BoxDrag::of(sh, &visit.packed, sc) else { return };
+    let side = if point.0 > width * 0.5 { -1.0 } else { 1.0 };
+    d.settle(sh, y, width, point, visit.packed, (side * 150.0 * sc, -430.0 * sc));
+    let mut rng = Rng(sh.rng.0);
+    sparkle(&mut y.bits, &mut rng, point.0, point.1, 16, 16.0 * sc, &sh.palette, sc);
+    sh.rng = rng;
+}
+
+/// Take what's being dragged out of the yard, as it's kept in the box or the gym.
+fn pack_dragged(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32) -> Option<Packed> {
+    let mut drag = y.drag.filter(|drag| drag.moved_to(point, sc))?;
     if drag.part.is_some() {
         let mut rng = Rng(sh.rng.0);
         pull_off(sh, y, &mut drag, &mut rng, sc);
@@ -2083,7 +2230,7 @@ pub fn trash_dragged(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32, s
             seed: g.seed, w: g.w / sc, cap: g.cap, ..Default::default()
         })),
     };
-    let Some(content) = content else { return false };
+    let content = content?;
     let mut food = Vec::new();
     if let Target::Thing(host) = drag.target {
         y.things.retain(|t| {
@@ -2094,10 +2241,9 @@ pub fn trash_dragged(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32, s
         });
     }
     let id = sh.id();
-    sh.saved.packed.insert(slot.min(sh.saved.packed.len()), Packed { taken, size, piece, food, ..Packed::new(id, content) });
     remove_target(sh, y, drag.target);
     y.hover = None;
-    true
+    Some(Packed { taken, size, piece, food, ..Packed::new(id, content) })
 }
 
 /// Settings starts a drag, but the actual figure travels on the desktop layer.
@@ -2133,7 +2279,11 @@ impl Shared {
 
 impl BoxDrag {
     pub fn start(sh: &Shared, id: u32, scale: f32) -> Option<Self> {
-        let packed = sh.saved.packed.iter().find(|p| p.id == id)?;
+        Self::of(sh, sh.saved.packed.iter().find(|p| p.id == id)?, scale)
+    }
+
+    fn of(sh: &Shared, packed: &Packed, scale: f32) -> Option<Self> {
+        let id = packed.id;
         let mut rng = Rng(sh.rng.0);
         let (figure, height) = match &packed.content {
             Content::Find(_, seed) => {
@@ -2218,6 +2368,13 @@ impl BoxDrag {
             sh.want_limit_help = true;
             return false;
         }
+        let packed = sh.saved.packed.remove(i);
+        self.settle(sh, y, width, pointer, packed, (0.0, 0.0));
+        true
+    }
+
+    /// Put it in the yard, thrown at `v` px/s.
+    fn settle(self, sh: &mut Shared, y: &mut Win, width: f32, pointer: (f32, f32), packed: Packed, v: (f32, f32)) {
         let sc = self.scale;
         let bottom = pointer.1 + self.half_height;
         let x = |half: f32| {
@@ -2232,14 +2389,18 @@ impl BoxDrag {
             Figure::Thing(mut t) => {
                 t.x = x(t.kind.size().0 * t.unit(sc));
                 t.y = bottom;
-                t.drop_from_hand(0.0, 0.0);
+                t.drop_from_hand(v.0, v.1);
                 y.things.push(t);
             }
             Figure::Pet(mut p) => {
                 p.x = x(p.breed.half_len() * sc * p.size());
                 p.y = bottom;
                 p.held = false;
-                p.feet.launch(&mut p.vx, 0.0, 0.0);
+                if v.0 != 0.0 {
+                    p.dir = v.0.signum();
+                    p.turn = Spring::new(p.dir);
+                }
+                p.feet.launch(&mut p.vx, v.0, v.1);
                 sh.saved.critters.push(SavedPet { id: p.id, breed: p.breed.to_u8(), seed: p.seed, sit: None, size: p.size });
                 y.pets.push(p);
             }
@@ -2247,6 +2408,7 @@ impl BoxDrag {
                 m.x = x(m.r[0]);
                 m.y = bottom;
                 m.air = true;
+                m.vy = v.1;
                 y.men.push(m);
             }
             Figure::Gift(mut g) => {
@@ -2255,7 +2417,6 @@ impl BoxDrag {
                 y.gifts.push(g);
             }
         }
-        let packed = sh.saved.packed.remove(i);
         // and whatever was put in the places of its own food, back in them
         if let (Some(host), false) = (host, packed.food.is_empty()) {
             for f in packed.food {
@@ -2269,7 +2430,6 @@ impl BoxDrag {
             }
         }
         sh.save_due = true;
-        true
     }
 }
 
@@ -2284,6 +2444,9 @@ pub struct Inventory {
     pub colors: std::collections::BTreeMap<String, Vec<u32>>,
     pub total: usize,
     pub packed: Vec<BoxTile>,
+    /// somebody's been fed: there's a gym now
+    pub gym_open: bool,
+    pub gym: Option<GymGuest>,
 }
 
 /// The collection and individual items from the same saved snapshot.
@@ -2293,9 +2456,20 @@ pub fn inventory() -> Option<Inventory> {
 
 impl Saved {
     fn into_inventory(self) -> Inventory {
-        let total = self.things.iter().filter(|t| t.piece.is_none()).count() + self.critters.len() + self.snowmen.len();
+        let total = self.things.iter().filter(|t| t.piece.is_none()).count() + self.critters.len() + self.snowmen.len() + self.gym.is_some() as usize;
+        // (or was, by a version from before that was written down)
+        let grown = gym::can_slim;
+        let gym_open = self.fed || self.gym.is_some()
+            || self.critters.iter().any(|p| grown(p.size))
+            || self.things.iter().any(|t| t.piece.is_none() && grown(t.size) && feast::eats(t.deco()))
+            || self.packed.iter().any(|p| p.piece.is_none() && grown(p.size) && p.item().is_some_and(|i| match i.find {
+                Find::Thing(d) => feast::eats(d),
+                Find::Pet(_) => true,
+                Find::Snowman => false,
+            }));
+        let gym = self.gym.as_ref().and_then(GymVisit::guest);
         let packed = self.packed.iter().filter_map(Packed::tile).collect();
-        Inventory { found: self.found, colors: self.found_colors, total, packed }
+        Inventory { found: self.found, colors: self.found_colors, total, packed, gym_open, gym }
     }
 }
 
@@ -2597,6 +2771,8 @@ mod inventory_tests {
 
     #[test]
     fn everyone_can_be_fed_and_grows() {
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
         let mut y = Win::new();
         let mut rng = Rng(9);
         for (i, k) in feast::EATERS.into_iter().enumerate() {
@@ -2619,7 +2795,7 @@ mod inventory_tests {
             let snap = play::feed_candidate(&y, Target::Thing(500), 1.0).unwrap();
             assert_eq!(play::host_of(&decor::Mount { to: snap.to, kind: snap.kind, ..Default::default() }), Some(t));
             assert!(snap.at.0 > r[0] - 20.0 && snap.at.0 < r[2] + 20.0 && snap.at.1 > r[1] - 20.0 && snap.at.1 < r[3], "{t:?} {snap:?} {r:?}");
-            feed(&mut y, 500, snap);
+            feed(&mut sh, &mut y, Target::Thing(500), snap, 1.0);
             let size = match t {
                 Target::Thing(id) => y.things.iter().find(|t| t.id == id).unwrap().size,
                 Target::Pet(id) => y.pets.iter().find(|p| p.id == id).unwrap().size,
@@ -2636,6 +2812,124 @@ mod inventory_tests {
             assert!(play::feed_candidate(&y, Target::Thing(501), 1.0).is_none());
             y.things.pop();
         }
+    }
+
+    /// Fed `what` to `to`, as a drop on its mouth would.
+    fn feed_to(sh: &mut Shared, y: &mut Win, what: Target, to: Target) -> f32 {
+        let r = layers(y, 1.0).into_iter().find(|l| l.what == to).unwrap().rect;
+        let mid = ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5);
+        for t in y.things.iter_mut().filter(|t| Target::Thing(t.id) == what) {
+            (t.x, t.y) = (mid.0, mid.1 + t.kind.size().1 * t.unit(1.0) * 0.5);
+        }
+        for p in y.pets.iter_mut().filter(|p| Target::Pet(p.id) == what) {
+            (p.x, p.y) = (mid.0, mid.1 + p.breed.height() * p.size() * 0.5);
+        }
+        for m in y.men.iter_mut().filter(|m| Target::Man(m.id) == what) {
+            (m.x, m.y) = (mid.0, mid.1 + 40.0);
+        }
+        let snap = play::feed_candidate(y, what, 1.0).unwrap();
+        assert_eq!(play::host_of(&decor::Mount { to: snap.to, kind: snap.kind, ..Default::default() }), Some(to));
+        feed(sh, y, what, snap, 1.0);
+        assert!(target_position(y, what).is_none(), "still there");
+        match to {
+            Target::Thing(id) => y.things.iter().find(|t| t.id == id).unwrap().size,
+            Target::Pet(id) => y.pets.iter().find(|p| p.id == id).unwrap().size,
+            Target::Man(id) => y.men.iter().find(|m| m.id == id).unwrap().swell,
+            _ => 0.0,
+        }
+    }
+
+    #[test]
+    fn anyone_can_be_fed_to_anyone_and_counts_for_their_size() {
+        let mut rng = Rng(9);
+        let mut meal = |prey: Deco, size: f32, eater: Deco| {
+            let (mut sh, mut y) = (Shared::new(), Win::new());
+            sh.saved = Saved::default();
+            for (id, k, x) in [(1, prey, 300.0), (2, eater, 900.0)] {
+                let mut t = Thing::new(id, k, 3, x);
+                t.y = 900.0;
+                y.things.push(t);
+            }
+            y.things[0].set_size(size);
+            let was = (y.things[0].size, y.things[1].size);
+            assert_eq!(was, (size, 1.0));
+            feed_to(&mut sh, &mut y, Target::Thing(1), Target::Thing(2))
+        };
+        let (small, fat, huge) = (meal(Deco::Bunny, 1.0, Deco::Yeti), meal(Deco::Bunny, 2.4, Deco::Yeti), meal(Deco::Yeti, 1.0, Deco::Bunny));
+        println!("bunny to yeti {small}, big bunny to yeti {fat}, yeti to bunny {huge}");
+        assert!(small > 1.03 && small < 1.2 && fat > small + 0.2 && huge > 2.0 && huge <= feast::BIGGEST);
+        for prey in feast::EATERS {
+            for eater in feast::EATERS {
+                let g = meal(prey, 1.0, eater);
+                assert!(g > 1.02 && g <= feast::BIGGEST, "{prey:?} {eater:?} {g}");
+            }
+        }
+        // animals and snowmen, both ways
+        let (mut sh, mut y) = (Shared::new(), Win::new());
+        sh.saved = Saved::default();
+        for (id, b, x) in [(1, Breed::Moose, 300.0), (2, Breed::BlackDog, 700.0), (3, Breed::Reindeer, 1100.0)] {
+            let mut p = Pet::new(id, b, 3, x, &mut rng);
+            p.y = 900.0;
+            y.pets.push(p);
+        }
+        for (id, x) in [(4, 1500.0), (5, 1900.0)] {
+            let (r, parts) = snowman::from_gift(7);
+            let mut m = Man::new(id, x, r, parts, &mut rng);
+            (m.y, m.born, m.assemble) = (900.0, 1.0, 1.0);
+            y.men.push(m);
+        }
+        assert!(feed_to(&mut sh, &mut y, Target::Pet(1), Target::Pet(2)) > 1.8);
+        assert!(feed_to(&mut sh, &mut y, Target::Man(4), Target::Pet(3)) > 1.05);
+        assert!(feed_to(&mut sh, &mut y, Target::Pet(2), Target::Man(5)) > 1.05);
+        assert_eq!((y.pets.len(), y.men.len()), (1, 1));
+        // nobody eats themselves, or whoever they're riding on
+        assert!(play::feed_candidate(&y, Target::Pet(3), 1.0).is_none());
+    }
+
+    #[test]
+    fn the_gym_takes_off_one_step_and_lets_them_go() {
+        let mut sh = Shared::new();
+        sh.saved = Saved { next_id: 50, ..Saved::default() };
+        let mut y = Win::new();
+        for (id, k) in [(1, Deco::Bunny), (2, Deco::Drum), (3, Deco::Partridge)] {
+            let mut t = Thing::new(id, k, 3, 300.0 * id as f32);
+            t.y = 900.0;
+            y.things.push(t);
+        }
+        y.things[0].set_size(1.6);
+        y.things[2].taken = 0b10;
+        y.things[2].set_size(1.1);
+        let go = |sh: &mut Shared, y: &mut Win, x: f32| {
+            begin_drag(y, (x, 895.0), 1.0);
+            assert!(y.drag.is_some());
+            let ok = send_to_gym(sh, y, (x + 90.0, 700.0), 1.0, gym::Workout::Rope, 0, (0.5, 0.4));
+            y.drag = None;
+            ok
+        };
+        assert!(!go(&mut sh, &mut y, 600.0), "a drum doesn't work out");
+        assert!(go(&mut sh, &mut y, 300.0));
+        assert!(!go(&mut sh, &mut y, 900.0), "one at a time");
+        assert_eq!(y.things.len(), 2);
+        assert!(gym_done(&sh).is_none());
+        // closed and opened again half way: still in there
+        let json = serde_json::to_string(&sh.saved).unwrap();
+        sh.saved = serde_json::from_str(&json).unwrap();
+        sh.saved.gym.as_mut().unwrap().since -= 60_000;
+        assert_eq!(gym_done(&sh).unwrap().0, gym::Workout::Rope);
+        leave_gym(&mut sh, &mut y, 1600.0, 1.0, (400.0, 500.0));
+        assert!(sh.saved.gym.is_none() && y.things.len() == 3);
+        let bunny = y.things.iter().find(|t| t.kind == Deco::Bunny).unwrap();
+        assert!((bunny.size - gym::slimmer(1.6)).abs() < 0.001 && bunny.size < 1.6 && bunny.size > 1.0, "{}", bunny.size);
+        assert!(go(&mut sh, &mut y, 900.0));
+        assert_eq!(sh.saved.gym.as_ref().unwrap().packed.taken, 0b10);
+        // down to their usual size, and there's nothing left to take off
+        sh.saved.gym.as_mut().unwrap().since -= 60_000;
+        leave_gym(&mut sh, &mut y, 1600.0, 1.0, (1200.0, 500.0));
+        let bird = y.things.iter_mut().find(|t| t.kind == Deco::Partridge).unwrap();
+        assert_eq!(bird.size, 1.0);
+        (bird.x, bird.y) = (900.0, 900.0);
+        assert!(!go(&mut sh, &mut y, 900.0), "small enough already");
+        assert!(sh.saved.gym.is_none() && y.things.len() == 3);
     }
 
     #[test]
@@ -2688,7 +2982,7 @@ mod inventory_tests {
     fn a_yard_full_of_food_survives_anything() {
         let runs = std::env::var("HL_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(2u32);
         let first = std::env::var("HL_FUZZ_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0u32);
-        let (mut fed, mut pulled, mut back, mut boxed) = (0, 0, 0, 0);
+        let (mut fed, mut pulled, mut back, mut boxed, mut eaten, mut trained) = (0, 0, 0, 0, 0, 0);
         for run in first..first + runs {
             let mut rng = Rng(run * 7919 + 17);
             let mut sh = Shared::new();
@@ -2753,7 +3047,8 @@ mod inventory_tests {
                 // go to something: often right to a bit of food on it, or a loose bit
                 let bits: Vec<(f32, f32)> = y.things.iter().flat_map(|t| feast::parts(t.kind, t.seed, t.taken, t.filled).into_iter().map(move |p| t.xf(sc, (t.x, t.y)).apply(p.x, p.y))).collect();
                 let loose: Vec<(f32, f32)> = y.things.iter().filter(|t| t.portion().is_some()).map(|t| (t.x, t.y - t.kind.size().1 * t.unit(sc) * 0.5 * t.place.k)).collect();
-                let aim = match pick(4) { 0 | 1 if !bits.is_empty() => bits[pick(bits.len())], 2 | 3 if !loose.is_empty() => loose[pick(loose.len())], _ => (pick(1600) as f32, 500.0 + pick(400) as f32) };
+                let folk: Vec<(f32, f32)> = layers(&y, sc).iter().filter(|l| play::edible(&y, l.what)).map(|l| ((l.rect[0] + l.rect[2]) * 0.5, (l.rect[1] + l.rect[3]) * 0.5)).collect();
+                let aim = match pick(5) { 4 if !folk.is_empty() => folk[pick(folk.len())], 0 | 1 if !bits.is_empty() => bits[pick(bits.len())], 2 | 3 if !loose.is_empty() => loose[pick(loose.len())], _ => (pick(1600) as f32, 500.0 + pick(400) as f32) };
                 let keys = [(false, true), (true, false), (false, false), (true, true)][pick(4)];
                 frame(&mut sh, &mut y, &mut pile, &mut puffs, aim, (false, false), false);
                 // (a click on a present opens it, with a sound)
@@ -2772,11 +3067,20 @@ mod inventory_tests {
                     }
                     pulled += (y.things.len() > n0) as u32;
                     let will_feed = play::feeding(&y);
-                    if pick(9) == 0 && trash_dragged(&mut sh, &mut y, cur, sc, 0) {
+                    let creature = as_prey(&y, y.drag.map_or(Target::Gift(0), |d| d.target), sc).is_some();
+                    let crowd = |y: &Win| y.things.len() + y.pets.len() + y.men.len();
+                    let n1 = crowd(&y);
+                    if pick(7) == 0 && send_to_gym(&mut sh, &mut y, cur, sc, gym::Workout::ALL[pick(5)], 0, (0.5, 0.5)) {
+                        trained += 1;
+                    } else if pick(9) == 0 && trash_dragged(&mut sh, &mut y, cur, sc, 0) {
                         boxed += 1;
                     } else {
                         frame(&mut sh, &mut y, &mut pile, &mut puffs, cur, keys, false);
                         fed += will_feed as u32;
+                        if will_feed && creature {
+                            assert!(crowd(&y) < n1);
+                            eaten += 1;
+                        }
                     }
                     assert!(y.drag.is_none() && y.things.iter().all(|t| !t.held));
                     for _ in 0..pick(50) {
@@ -2787,6 +3091,11 @@ mod inventory_tests {
                 if pick(12) == 0 && !sh.saved.packed.is_empty() {
                     let id = sh.saved.packed[pick(sh.saved.packed.len())].id;
                     place(&mut sh, &mut y, sc, 200.0 + pick(1200) as f32, 400.0, id);
+                }
+                if pick(4) == 0 && sh.saved.gym.is_some() {
+                    let n = y.things.len() + y.pets.len() + y.men.len();
+                    leave_gym(&mut sh, &mut y, w, sc, (200.0 + pick(1200) as f32, 400.0));
+                    assert!(y.things.len() + y.pets.len() + y.men.len() > n && sh.saved.gym.is_none());
                 }
                 if pick(10) == 0 {
                     // quit and come back
@@ -2804,8 +3113,8 @@ mod inventory_tests {
         }
         TEST_KEYS.set(None);
         TEST_HELD.set(None);
-        println!("fed {fed}, pulled off {pulled}, put back {back}, boxed {boxed}");
-        assert!(first > 0 || (fed > 5 && pulled > 20 && back > 0 && boxed > 2));
+        println!("fed {fed}, pulled off {pulled}, put back {back}, boxed {boxed}, eaten {eaten}, trained {trained}");
+        assert!(first > 0 || (fed > 5 && pulled > 20 && back > 0 && boxed > 2 && eaten > 0 && trained > 0));
     }
 
     #[test]
@@ -2968,6 +3277,7 @@ fn swallowed(sh: &mut Shared, y: &mut Win, t: Target, rng: &mut Rng, sc: f32) {
     let half = (r[3] - r[1]) * 0.5;
     sparkle(&mut y.bits, rng, (r[0] + r[2]) * 0.5, r[1] + half, 14, half, &sh.palette, sc);
     y.play.mark(t, play::Mark::Heart);
+    sh.saved.fed = true;
     sh.save_due = true;
 }
 
@@ -3529,20 +3839,56 @@ fn pull_off(sh: &mut Shared, y: &mut Win, d: &mut Drag, rng: &mut Rng, sc: f32) 
     sh.save_due = true;
 }
 
-/// Food let go of at someone's mouth: they eat it.
-fn feed(y: &mut Win, food: u32, snap: play::Snap) {
-    let Some(i) = y.things.iter().position(|t| t.id == food) else { return };
-    let eater = play::host_of(&decor::Mount { to: snap.to, kind: snap.kind, ..Default::default() });
-    let f = y.things.remove(i);
-    let Some(portion) = f.portion() else { return };
-    let meal = feast::Meal { t: 0.0, food: f.kind, seed: f.seed, taken: f.taken };
+/// How much of someone there is, and what they'd be as a meal.
+fn as_prey(y: &Win, what: Target, sc: f32) -> Option<(f32, feast::Flesh)> {
+    match what {
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id && feast::eats(t.kind)).map(|t| (feast::bulk(t.kind, t.size), feast::Flesh::Thing)),
+        Target::Pet(id) => y.pets.iter().find(|p| p.id == id).map(|p| (feast::bulk_pet(p.breed, Pet::size_of(p.breed) * p.size), feast::Flesh::Pet(p.breed))),
+        Target::Man(id) => y.men.iter().find(|m| m.id == id).map(|m| {
+            let r = m.r.map(|r| r * m.swell / sc);
+            (feast::bulk_man(r), feast::Flesh::Man(r, m.parts))
+        }),
+        Target::Gift(_) => None,
+    }
+}
+
+/// Food, or someone, let go of at someone's mouth: they eat it, and there's no getting
+/// it back.
+fn feed(sh: &mut Shared, y: &mut Win, what: Target, snap: play::Snap, sc: f32) {
+    let Some(eater) = play::host_of(&decor::Mount { to: snap.to, kind: snap.kind, ..Default::default() }) else { return };
+    // how filling someone is goes by how big they are, next to the eater at its usual size
+    let usual = match eater {
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id).map(|t| feast::bulk(t.kind, 1.0)),
+        Target::Pet(id) => y.pets.iter().find(|p| p.id == id).map(|p| feast::bulk_pet(p.breed, Pet::size_of(p.breed))),
+        Target::Man(id) => y.men.iter().find(|m| m.id == id).map(|m| feast::bulk_man(m.r.map(|r| r * 17.0 / m.r[0].max(0.1)))),
+        Target::Gift(_) => None,
+    };
+    let Some(usual) = usual else { return };
+    let now = as_prey(y, eater, sc).map_or(usual, |e| e.0);
+    let someone = as_prey(y, what, sc);
+    let prey = someone.map(|(b, who)| feast::Prey { who, bulk: (b / now.max(1.0)).sqrt() });
+    let (meal, plain) = match what {
+        Target::Thing(id) => {
+            let Some(f) = y.things.iter().find(|t| t.id == id) else { return };
+            (feast::Meal { t: 0.0, food: f.kind, seed: f.seed, taken: f.taken, prey }, f.portion())
+        }
+        Target::Pet(id) => {
+            let Some(p) = y.pets.iter().find(|p| p.id == id) else { return };
+            (feast::Meal { t: 0.0, food: Deco::Bunny, seed: p.seed, taken: 0, prey }, None)
+        }
+        Target::Man(_) => (feast::Meal { t: 0.0, food: Deco::Bunny, seed: 0, taken: 0, prey }, None),
+        Target::Gift(_) => return,
+    };
+    let Some(portion) = someone.map(|(b, _)| feast::portion_of(b, usual)).or(plain) else { return };
+    let Some((fx, _)) = target_position(y, what) else { return };
+    remove_target(sh, y, what);
     match eater {
-        Some(Target::Thing(id)) => {
+        Target::Thing(id) => {
             if let Some(t) = y.things.iter_mut().find(|t| t.id == id) {
-                t.eat(meal, f.x - t.x);
+                t.eat(meal, portion, fx - t.x);
             }
         }
-        Some(Target::Pet(id)) => {
+        Target::Pet(id) => {
             if let Some(p) = y.pets.iter_mut().find(|p| p.id == id) {
                 p.size = feast::fed_size(p.size, portion);
                 p.meal = Some(meal);
@@ -3550,11 +3896,11 @@ fn feed(y: &mut Win, food: u32, snap: play::Snap) {
                 p.vx = 0.0;
                 p.state = PState::Idle;
                 if p.on.is_none() {
-                    p.dir = if f.x < p.x { -1.0 } else { 1.0 };
+                    p.dir = if fx < p.x { -1.0 } else { 1.0 };
                 }
             }
         }
-        Some(Target::Man(id)) => {
+        Target::Man(id) => {
             if let Some(m) = y.men.iter_mut().find(|m| m.id == id) {
                 // the size a present's snowman comes at counts as its usual one
                 let size = m.r[0] * m.swell / (17.0 * m.sc.max(0.1));
@@ -3563,8 +3909,9 @@ fn feed(y: &mut Win, food: u32, snap: play::Snap) {
                 m.offered = false;
             }
         }
-        _ => {}
+        Target::Gift(_) => {}
     }
+    sh.save_due = true;
 }
 
 fn target_position(y: &Win, what: Target) -> Option<(f32, f32)> {
@@ -3632,8 +3979,8 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
     if held && d.moved {
         pull_off(sh, y, &mut d, rng, sc);
     }
-    // food, with Alt held: it's for feeding
-    let feeding = matches!(d.target, Target::Thing(id) if y.things.iter().any(|t| t.id == id && t.portion().is_some())) && alt_down();
+    // food (or anyone), with Alt held: it's for feeding
+    let feeding = play::edible(y, d.target) && alt_down();
     if feeding && !y.alt_seen {
         y.alt_seen = true;
         hush_alt();
@@ -3641,6 +3988,15 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
     // stacking is on while Ctrl is held (hanging from the lights always is)
     let k = 1.0 - (-c.dt * 30.0).exp();
     let cv = y.cv;
+    if !held && d.moved {
+        if let Some(snap) = y.play.snap.filter(|s| s.spot == play::FEED) {
+            y.play.snap = None;
+            feed(sh, y, d.target, snap, sc);
+            y.hover = None;
+            y.drag = None;
+            return;
+        }
+    }
     match d.target {
         Target::Man(id) => {
             let Some(m) = y.men.iter_mut().find(|m| m.id == id) else {
@@ -3659,7 +4015,7 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 m.on = None;
                 // it swings as it's carried
                 m.lean.step((-cv.0 / (sc * 900.0)).clamp(-0.5, 0.5), 9.0, 0.45, c.dt);
-                y.play.snap = play::candidate(y, Target::Man(id), sc, stack);
+                y.play.snap = aim(y, Target::Man(id), sc, stack, feeding);
             } else if !held {
                 if d.moved {
                     m.held = false;
@@ -3700,7 +4056,7 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 p.happy = 1.0;
                 p.vx = 0.0;
                 p.phase += c.dt * 2.2;
-                y.play.snap = play::candidate(y, Target::Pet(id), sc, stack);
+                y.play.snap = aim(y, Target::Pet(id), sc, stack, feeding);
             } else if !held {
                 if d.moved && y.play.snap.is_some() {
                     p.held = false;
@@ -3745,21 +4101,11 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 play::unmount(t);
                 // it swings as it's carried
                 t.wob.x = (-cv.0 / (sc * 300.0)).clamp(-2.5, 2.5) * 0.3 + t.wob.x * 0.7;
-                y.play.snap = if feeding { play::feed_candidate(y, Target::Thing(id), sc) } else { play::candidate(y, Target::Thing(id), sc, stack) };
-                if let Some(s) = y.play.snap.filter(|s| s.spot == play::FEED) {
-                    offer(y, s);
-                }
+                y.play.snap = aim(y, Target::Thing(id), sc, stack, feeding);
             } else if !held {
                 if d.moved {
                     if let Some(snap) = y.play.snap.take() {
                         t.held = false;
-                        if snap.spot == play::FEED {
-                            feed(y, id, snap);
-                            y.hover = None;
-                            y.drag = None;
-                            sh.save_due = true;
-                            return;
-                        }
                         play::attach(y, Target::Thing(id), snap, rng, &sh.palette, sc);
                     } else {
                         t.drop_from_hand((cv.0 * 0.4).clamp(-400.0 * sc, 400.0 * sc), (cv.1 * 0.4).clamp(-400.0 * sc, 400.0 * sc));
@@ -3833,6 +4179,16 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
 thread_local! {
     static TEST_KEYS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
     static TEST_HELD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where what's being carried would go if let go of now.
+fn aim(y: &mut Win, t: Target, sc: f32, stack: bool, feeding: bool) -> Option<play::Snap> {
+    if !feeding {
+        return play::candidate(y, t, sc, stack);
+    }
+    let snap = play::feed_candidate(y, t, sc)?;
+    offer(y, snap);
+    Some(snap)
 }
 
 /// Food's being held up to someone: they open wide.

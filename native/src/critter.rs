@@ -478,7 +478,7 @@ pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool)
     if p.act.on {
         let outer = ink.figure_transform.take();
         ink.begin(root, lk.ink, line * 0.85, fade);
-        crate::feast::garnish_pet(ink, b, p, &[]);
+        crate::feast::garnish_pet(ink, gpu, b, p, &[]);
         ink.flush(gpu);
         ink.figure_transform = outer;
     }

@@ -10,6 +10,8 @@
 
 use crate::anim::hash;
 use crate::critter::{self, Breed};
+use crate::gfx::Gpu;
+use crate::snowman;
 use crate::decor::{self, pc, Deco, Pose};
 use crate::ink::{alpha, hex, lerp, mix, shade, smoothstep, Ink, Rgba, Xf};
 use std::f32::consts::{PI, TAU};
@@ -25,6 +27,54 @@ pub struct Meal {
     pub food: Deco,
     pub seed: u32,
     pub taken: u16,
+    /// it's one of the others being eaten, not food
+    pub prey: Option<Prey>,
+}
+
+/// Someone being eaten.
+#[derive(Clone, Copy, Debug)]
+pub struct Prey {
+    pub who: Flesh,
+    /// how big they are next to whoever's eating them (across)
+    pub bulk: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Flesh {
+    /// the meal's `food`
+    Thing,
+    Pet(Breed),
+    Man([f32; 3], snowman::Parts),
+}
+
+/// How much of someone there is: their bulk at `size` times their usual one, in square
+/// sketch units of the yard's things. Only the creature itself: not its tree or its post.
+pub fn bulk(kind: Deco, size: f32) -> f32 {
+    let (hw, h) = crate::gym::just_them(kind).map_or(kind.size(), |(_, hw, h)| (hw, h));
+    2.0 * hw * h * (decor::UNIT * size).powi(2)
+}
+
+pub fn bulk_pet(b: Breed, size: f32) -> f32 {
+    // (a good part of the height is legs and antlers)
+    2.0 * b.half_len() * b.height() * 0.65 * size * size
+}
+
+/// `r` in pixels at a scale of 1.
+pub fn bulk_man(r: [f32; 3]) -> f32 {
+    r.iter().map(|r| 3.2 * r * r).sum()
+}
+
+/// How filling someone is, by how big they are next to whoever eats them (`bulk`s): a
+/// bunny's hardly a snack to a yeti, but a yeti's a feast for a bunny.
+pub fn portion_of(prey: f32, eater: f32) -> f32 {
+    (3.5 * prey / eater.max(1.0)).clamp(0.3, 22.0)
+}
+
+impl Meal {
+    /// (a gingerbread man's still a biscuit)
+    fn bleeds(&self) -> bool {
+        self.prey.is_some_and(|p| !matches!(p.who, Flesh::Thing) || self.food != Deco::Gingerbread)
+    }
 }
 
 impl Meal {
@@ -57,9 +107,9 @@ fn drink(kind: Deco) -> bool {
     matches!(kind, Deco::Cocoa | Deco::Milk)
 }
 
-/// Would `eater` eat `food`? (No gingerbread man eats gingerbread.)
+/// Would `eater` eat `food`? (No gingerbread man eats plain gingerbread.)
 pub fn likes(eater: Deco, food: Deco) -> bool {
-    eats(eater) && !(eater == Deco::Gingerbread && matches!(food, Deco::Gingerbread | Deco::GingerStar | Deco::GingerTree))
+    eats(eater) && !(eater == Deco::Gingerbread && matches!(food, Deco::GingerStar | Deco::GingerTree))
 }
 
 /// The ones that eat.
@@ -219,6 +269,8 @@ pub struct Act {
     pub on: bool,
     pub t: f32,
     pub meal: Option<(Deco, u32, u16)>,
+    pub prey: Option<Prey>,
+    pub bleeds: bool,
     /// how much of the food is left, 0..1
     pub left: f32,
     /// where the food is, from the mouth; or from its feet as it stood, if `loose`
@@ -252,6 +304,10 @@ pub struct Act {
     /// its own special bit (see each)
     pub ext: f32,
     pub air: bool,
+    /// in the gym, which draws what they lift with itself: no arms
+    pub bare: bool,
+    /// of those that come with a tree, a post or an egg: 1 just them, 2 just that
+    pub part: u8,
 }
 
 fn rot(a: f32) -> Xf {
@@ -289,7 +345,7 @@ impl Act {
     }
     /// Move a head drawn about (`cx`, `cy`).
     pub fn nod(&self, ink: &mut Ink, cx: f32, cy: f32) {
-        if self.on {
+        if self.on || self.bare {
             ink.translate(cx + self.hx, cy + self.hy);
             ink.rotate(self.hr);
             ink.translate(-cx, -cy);
@@ -664,7 +720,7 @@ pub fn act(kind: Deco, m: &Meal) -> Act {
 
 fn base(m: &Meal) -> Act {
     let t = m.t;
-    let mut a = Act { on: true, t, meal: Some((m.food, m.seed, m.taken)), ..Act::default() };
+    let mut a = Act { on: true, t, meal: Some((m.food, m.seed, m.taken)), prey: m.prey, bleeds: m.bleeds(), ..Act::default() };
     a.left = bites(t, 4.0, 0.45, 1.5);
     let e = during(t, 0.05, 0.3, 1.4, 1.55);
     a.open = e * (0.35 + 0.65 * (t * 13.0).sin().abs());
@@ -925,7 +981,10 @@ fn crumb_col(food: Deco, seed: u32, pal: &[Rgba]) -> Rgba {
 pub const GUMDROPS: [u32; 6] = [0xd8232f, 0x2f9a55, 0xf08a24, 0xf2c838, 0x8a4fc8, 0xe8559a];
 
 /// The food, `want` across, its middle at the origin.
-fn snack(ink: &mut Ink, a: &Act, want: f32, pal: &[Rgba]) {
+fn snack(ink: &mut Ink, gpu: &Gpu, a: &Act, want: f32, pal: &[Rgba]) {
+    if a.prey.is_some() {
+        return victim(ink, gpu, a, want, pal);
+    }
     let Some((food, seed, taken)) = a.meal.filter(|_| a.left > 0.02) else { return };
     let (hw, h) = food.size();
     let small = match food {
@@ -945,9 +1004,150 @@ fn snack(ink: &mut Ink, a: &Act, want: f32, pal: &[Rgba]) {
     ink.restore();
 }
 
+/// How much bigger than a bit of food someone looks in its mouth.
+fn mouthful(a: &Act) -> f32 {
+    a.prey.map_or(1.0, |p| (1.7 * p.bulk).clamp(1.35, 2.7))
+}
+
+/// Someone being eaten, kicking, their middle at the origin.
+fn victim(ink: &mut Ink, gpu: &Gpu, a: &Act, want: f32, pal: &[Rgba]) {
+    let (Some((food, seed, taken)), Some(p)) = (a.meal.filter(|_| a.left > 0.02), a.prey) else { return };
+    let want = want * mouthful(a) * (0.35 + 0.65 * a.left);
+    let t = 40.0 + a.t;
+    let (root, col, line, fade) = (ink.xf, ink.ink, ink.line, ink.fade);
+    ink.save();
+    ink.rotate(a.tilt + 0.22 * (a.t * 23.0).sin());
+    match p.who {
+        Flesh::Thing => {
+            let ((fx, fy), hw, h) = crate::gym::just_them(food).unwrap_or(((0.0, 0.0), food.size().0, food.size().1));
+            let k = want / (hw * 2.0).max(h);
+            ink.scale(k, k);
+            ink.translate(-fx, h * 0.5 - fy);
+            let act = Act { part: 1, ..Act::default() };
+            decor::paint(ink, food, &Pose { t, taken, moving: 1.0, phase: a.t * 3.0, act, ..Pose::still(seed) }, pal);
+            ink.restore();
+        }
+        // (these draw themselves in several goes)
+        Flesh::Pet(b) => {
+            let k = want / b.height().max(b.half_len() * 2.0);
+            ink.scale(k, k);
+            ink.translate(0.0, b.height() * 0.45);
+            let xf = ink.xf;
+            ink.xf = root;
+            ink.flush(gpu);
+            ink.begin(xf, col, line, fade);
+            critter::draw(ink, gpu, b, &critter::Pose { t, seed, amp: 1.0, run: 0.5, phase: a.t * 3.0, ..Default::default() }, false);
+            ink.begin(root, col, line, fade);
+        }
+        Flesh::Man(r, parts) => {
+            let h = snowman::height(r, &parts);
+            let k = want / h.max(r[0] * 2.0);
+            ink.scale(k, k);
+            ink.translate(0.0, h * 0.5);
+            let xf = ink.xf;
+            ink.xf = root;
+            ink.flush(gpu);
+            ink.begin(xf, hex(snowman::INK), line, fade);
+            snowman::draw(ink, gpu, r, &parts, &snowman::Pose { t, born: 1.0, twinkle: 1.0, wave: 1.0, oh: 1.0, ..Default::default() }, pal);
+            ink.begin(root, col, line, fade);
+        }
+    }
+}
+
+const BLOOD: u32 = 0xd3141f;
+const BLOOD_DARK: u32 = 0x9e0c18;
+
+/// Blood, the cartoon kind: a splat and a spray with every bite, more and more of it round
+/// the `mouth`, dribbling down, and a puddle where it's standing. All of
+/// it's licked up by the end. The bites are at the origin (that's not the mouth, for what's
+/// caught in the air or pounced on). `k`: how big; `floor`: where it's standing.
+fn gore(ink: &mut Ink, a: &Act, k: f32, mouth: Option<&Xf>, floor: &Xf) {
+    if !a.bleeds {
+        return;
+    }
+    let (t, bitten, blood, dark) = (a.t, ink.xf, hex(BLOOD), hex(BLOOD_DARK));
+    // (those have to get hold of it first)
+    let first = if a.loose { 0.86 } else { 0.48 };
+    let every = (1.56 - first) / 4.0;
+    let clean = 1.0 - smoothstep(3.0, 3.7, t);
+    // the puddle, spreading, with a few splashes round it
+    let pool = smoothstep(first + 0.27, 1.9, t) * (1.0 - smoothstep(3.3, 4.1, t));
+    if pool > 0.02 {
+        ink.xf = *floor;
+        ink.details(true);
+        for (i, &(x, w)) in [(5.0f32, 8.0f32), (-3.0, 5.0), (13.0, 3.6)].iter().enumerate() {
+            let w = w * k * pool;
+            ink.ell(x * k, -0.3 - 0.1 * i as f32, w, w * 0.2, dark);
+            ink.ell(x * k, -0.6 - 0.1 * i as f32, w * 0.92, w * 0.16, blood);
+        }
+        ink.ell(3.6 * k, -0.9, 2.2 * k * pool, 0.4 * k * pool, hex(0xf4606a));
+        ink.details(false);
+    }
+    ink.xf = mouth.copied().unwrap_or(bitten);
+    let bites = ((t - first + 0.03) / every).clamp(0.0, 4.0);
+    // smeared round its mouth, a bit more each bite
+    if mouth.is_some() && bites > 0.0 && clean > 0.02 {
+        ink.details(true);
+        for i in 0..8u32 {
+            let on = ((bites - i as f32 * 0.5) * 3.0).clamp(0.0, 1.0) * clean;
+            if on > 0.02 {
+                let g = i as f32 * 2.4 + 0.4;
+                let d = (1.1 + 1.3 * hash(i, 61)) * k;
+                ink.circle(g.cos() * d * 1.25, g.sin().abs() * d * 0.9 + 0.2 * k, (0.5 + 0.5 * hash(i, 62)) * k * on, blood);
+            }
+        }
+        // dribbling down
+        for i in 0..3u32 {
+            let len = ((t - first - 0.27 - i as f32 * 0.25) * 2.6).clamp(0.0, 2.2 + 2.6 * hash(i, 63)) * k * clean;
+            if len > 0.1 {
+                let x = (i as f32 - 1.0) * 1.25 * k;
+                ink.line(x, 0.7 * k, x, 0.7 * k + len, 0.62 * k, blood);
+                ink.circle(x, 0.9 * k + len, 0.55 * k, blood);
+            }
+        }
+        ink.details(false);
+    }
+    ink.xf = bitten;
+    for b in 0..4u32 {
+        let u = t - first - b as f32 * every;
+        if u < 0.0 {
+            break;
+        }
+        // a splat
+        if u < 0.2 {
+            let s = (u / 0.07).min(1.0) * (1.0 - smoothstep(0.1, 0.2, u)) * 3.4 * k;
+            let v: Vec<(f32, f32)> = (0..18).map(|j| {
+                let g = j as f32 * TAU / 18.0 + b as f32;
+                let d = s * if j % 2 == 0 { 1.0 + 0.7 * hash(j, 64 + b) } else { 0.62 };
+                (g.cos() * d, g.sin() * d)
+            }).collect();
+            if s > 0.3 {
+                ink.poly(&v, blood);
+            }
+        }
+        // and drops flying off it
+        for i in 0..9u32 {
+            let (h1, h2, h3) = (hash(i, 65 + b), hash(i, 71 + b), hash(i, 77 + b));
+            let life = 0.55 + 0.3 * h3;
+            let v = u / life;
+            if v < 1.0 {
+                let g = -PI * (0.02 + 0.96 * h1);
+                let speed = (17.0 + 19.0 * h2) * k;
+                let (vx, vy) = (g.cos() * speed, g.sin() * speed + 62.0 * k * u);
+                let (x, y) = (g.cos() * speed * u, g.sin() * speed * u + 31.0 * k * u * u);
+                let s = (0.55 + 0.75 * h3) * k * (1.0 - v * v * v);
+                let n = vx.hypot(vy).max(0.1);
+                // a tail behind it, the way it came
+                ink.line(x, y, x - vx / n * s * 2.0, y - vy / n * s * 2.0, s * 0.9, blood);
+                ink.circle(x, y, s, blood);
+            }
+        }
+    }
+}
+
 /// Crumbs flying from the origin with every bite.
 fn crumbs(ink: &mut Ink, a: &Act, k: f32, col: Rgba) {
-    if a.t > 2.1 || a.meal.is_some_and(|m| drink(m.0)) {
+    if a.bleeds || a.t > 2.1 || a.meal.is_some_and(|m| drink(m.0)) {
         return;
     }
     ink.details(true);
@@ -1011,13 +1211,13 @@ const RAINBOW: [u32; 6] = [0xe8404a, 0xf08a24, 0xf2c838, 0x3fae62, 0x3a86d8, 0xa
 
 /// Everything that goes over a thing that's eating. `ink` is in its sketch units, and
 /// moved with it.
-pub fn garnish(ink: &mut Ink, kind: Deco, p: &Pose, pal: &[Rgba]) {
+pub fn garnish(ink: &mut Ink, gpu: &Gpu, kind: Deco, p: &Pose, pal: &[Rgba]) {
     let a = &p.act;
     let Some((m, r)) = mouth_xf(kind, p) else { return };
     let t = a.t;
     let base = ink.xf;
     let still = base.then(&inverse(&a.root()));
-    let col = a.meal.map_or(hex(0xffffff), |(f, s, _)| crumb_col(f, s, pal));
+    let col = if a.bleeds { hex(BLOOD) } else { a.meal.map_or(hex(0xffffff), |(f, s, _)| crumb_col(f, s, pal)) };
     // birds open their beaks, and the nutcracker his jaw, in their own drawings
     let beak = matches!(kind, Deco::Cardinal | Deco::Penguin | Deco::Owl | Deco::Goose | Deco::Swan | Deco::Partridge | Deco::Doves | Deco::Nutcracker);
     ink.xf = base.then(&m);
@@ -1072,14 +1272,18 @@ pub fn garnish(ink: &mut Ink, kind: Deco, p: &Pose, pal: &[Rgba]) {
     if !a.loose {
         // held out from the mouth a little, so there's a face to see
         let out = if matches!(kind, Deco::Owl | Deco::Teddy | Deco::Gingerbread | Deco::Angel | Deco::Nutcracker | Deco::Drummer | Deco::JackInBox) { (0.0, want * 0.34 * a.left) } else { (want * 0.38 * a.left, want * 0.12) };
-        ink.translate(out.0, out.1);
+        let k = mouthful(a);
+        ink.translate(out.0 * k, out.1 * k);
     }
-    snack(ink, a, want, pal);
+    snack(ink, gpu, a, want, pal);
     ink.xf = if a.loose { still.then(&at(a.at.0, a.at.1)) } else { base.then(&m) };
     let gulped_whole = matches!(kind, Deco::Penguin | Deco::Owl | Deco::JackInBox);
     if !gulped_whole {
         crumbs(ink, a, head / 5.0, col);
     }
+    // (nobody's to see it while he's down in his box)
+    let face = base.then(&m);
+    gore(ink, a, head / 4.2, Some(&face).filter(|_| kind != Deco::JackInBox || t > 1.65), &still);
     ink.xf = base;
     let part = |a0: f32, a1: f32| ((t - a0) / (a1 - a0)).clamp(0.0, 1.0);
     match kind {
@@ -1354,7 +1558,7 @@ fn notes(ink: &mut Ink, still: &Xf, t: f32, t0: f32, t1: f32, from: (f32, f32), 
 }
 
 /// The same for an animal.
-pub fn garnish_pet(ink: &mut Ink, b: Breed, p: &critter::Pose, pal: &[Rgba]) {
+pub fn garnish_pet(ink: &mut Ink, gpu: &Gpu, b: Breed, p: &critter::Pose, pal: &[Rgba]) {
     let a = &p.act;
     let (m, r) = pet_mouth(b, p);
     let t = a.t;
@@ -1369,9 +1573,11 @@ pub fn garnish_pet(ink: &mut Ink, b: Breed, p: &critter::Pose, pal: &[Rgba]) {
     ink.xf = if a.loose { still } else { base.then(&m) };
     ink.translate(a.at.0, a.at.1);
     if !a.loose && b != Breed::ConePup {
-        ink.translate(want * 0.3 * a.left, want * 0.1);
+        ink.translate(want * 0.3 * a.left * mouthful(a), want * 0.1);
     }
-    snack(ink, a, want, pal);
+    snack(ink, gpu, a, want, pal);
+    ink.xf = if a.loose { still.then(&at(a.at.0, a.at.1)) } else { base.then(&m) };
+    gore(ink, a, if b.is_dog() { 1.4 } else { 1.7 }, Some(&base.then(&m)), &still);
     ink.xf = base.then(&m);
     if b != Breed::BlackDog {
         crumbs(ink, a, 1.1, crumb_col(food, seed, pal));
@@ -1458,7 +1664,7 @@ pub fn garnish_pet(ink: &mut Ink, b: Breed, p: &critter::Pose, pal: &[Rgba]) {
                 for i in 0..9u32 {
                     let g = (hash(i, 111) - 0.6) * 2.0;
                     let d = 10.0 + 20.0 * u * (0.5 + hash(i, 112));
-                    ink.circle(d * g.cos(), d * g.sin() + 14.0 * u * u, 0.8 * (1.0 - u), crumb_col(food, seed, pal));
+                    ink.circle(d * g.cos(), d * g.sin() + 14.0 * u * u, 0.8 * (1.0 - u), if a.bleeds { hex(BLOOD) } else { crumb_col(food, seed, pal) });
                 }
                 ink.details(false);
             }
@@ -1468,7 +1674,7 @@ pub fn garnish_pet(ink: &mut Ink, b: Breed, p: &critter::Pose, pal: &[Rgba]) {
 }
 
 /// The same for a snowman, his head's middle at the origin and `r` its radius (px).
-pub fn garnish_man(ink: &mut Ink, a: &Act, r: f32, pal: &[Rgba]) {
+pub fn garnish_man(ink: &mut Ink, gpu: &Gpu, a: &Act, r: f32, feet: &Xf, pal: &[Rgba]) {
     let Some((food, seed, _)) = a.meal else { return };
     let base = ink.xf;
     ink.details(true);
@@ -1477,11 +1683,14 @@ pub fn garnish_man(ink: &mut Ink, a: &Act, r: f32, pal: &[Rgba]) {
         ink.ell(x * r, r * 0.2, r * 0.2 * k, r * 0.14 * k, alpha(hex(0xf08a9a), 0.6));
     }
     ink.details(false);
-    ink.translate(0.0, r * 0.42 + r * 0.42 * a.left);
-    snack(ink, a, r * 1.15, pal);
+    ink.translate(0.0, r * 0.42 + r * 0.42 * a.left * mouthful(a));
+    snack(ink, gpu, a, r * 1.15, pal);
     ink.xf = base;
     ink.translate(0.0, r * 0.42);
     crumbs(ink, a, r / 6.0, crumb_col(food, seed, pal));
+    let floor = Xf { x: ink.xf.x, y: feet.y, ..ink.xf };
+    let mouth = ink.xf;
+    gore(ink, a, r / 5.0, Some(&mouth), &floor);
     ink.xf = base;
     // bits of snow shaken off by all the jiggling
     let s = during(a.t, 2.1, 2.3, 3.2, 3.8);

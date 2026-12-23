@@ -56,9 +56,9 @@ const TOP: [u32; 3] = [0xd29a5c, SET_RED, 0x2d6fd0];
 const SLED: [u32; 2] = [SET_RED, SET_BLUE];
 const SKATE: [u32; 2] = [0xf6f2ec, 0x34343a];
 const SCOOP: [u32; 3] = [0x2f6fb8, SET_RED, 0x2f9a55];
-const PIPER: [(u32, u32); 3] = [(SET_GREEN, 0xe3b34c), (SET_RED, SET_CREAM), (SET_BLUE, SET_RED)];
+pub(crate) const PIPER: [(u32, u32); 3] = [(SET_GREEN, 0xe3b34c), (SET_RED, SET_CREAM), (SET_BLUE, SET_RED)];
 const PEAR: [u32; 3] = [0xc9c24a, 0x9cc443, 0xd0703a];
-const COAT: [u32; 2] = [0xc0262d, 0x2d4fa8];
+pub(crate) const COAT: [u32; 2] = [0xc0262d, 0x2d4fa8];
 const TRAIN: [u32; 3] = [SET_RED, SET_GREEN, SET_BLUE];
 const MUSIC_BOX: [u32; 3] = [0x9a6438, 0xb8302b, SET_BLUE];
 const WRAPS: [[u32; 4]; 3] = [[SET_RED, SET_GREEN, 0xe3b34c, SET_CREAM], [SET_BLUE, SET_CREAM, SET_RED, 0xe3b34c], [SET_PURPLE, 0xe3b34c, 0x2f9a55, SET_CREAM]];
@@ -1148,7 +1148,7 @@ fn angel(ink: &mut Ink, p: &Pose) {
     ink.path(&[(-7.4, -1.6), (-3.8, -0.6), (0.0, -0.4), (3.8, -0.6), (7.4, -1.6)], 0.9, hex(GOLD));
     ink.line(-2.6, -17.8, 2.6, -17.8, 0.8, hex(GOLD));
     ink.details(false);
-    for s in [-1.0f32, 1.0] {
+    for s in if p.act.bare { &[][..] } else { &[-1.0f32, 1.0][..] } {
         // hands together, or up to its mouth, or thrown wide
         let (hx, hy) = (lerp(lerp(0.9, 1.3, p.act.arm), 8.0, p.act.ext), lerp(lerp(-13.8, -18.6, p.act.arm), -22.0, p.act.ext));
         ink.line(s * 2.6, -18.4, s * hx, hy, 2.4, gown);
@@ -1156,7 +1156,7 @@ fn angel(ink: &mut Ink, p: &Pose) {
             ink.circle(s * hx, hy, 1.1, hex(SKIN));
         }
     }
-    if !p.act.on {
+    if !p.act.on && !p.act.bare {
         ink.circle(0.0, -13.4, 1.3, hex(SKIN));
     }
     ink.ell(0.0, -24.4, 4.2, 3.4, hair);
@@ -1193,7 +1193,7 @@ fn nutcracker(ink: &mut Ink, p: &Pose) {
     }
     ink.translate(0.0, walk_bob(p, 1.0));
     for (s, st) in [(-1.0f32, fb), (1.0, fa)] {
-        if s > 0.0 && p.act.arm.max(p.act.up) > 0.0 {
+        if p.act.bare || s > 0.0 && p.act.arm.max(p.act.up) > 0.0 {
             continue;
         }
         let hand = (s * 6.7 + st * 1.8, -12.0);
@@ -1244,7 +1244,7 @@ fn nutcracker(ink: &mut Ink, p: &Pose) {
     ink.details(false);
     ink.restore();
     // his right arm: feeding himself, or a smart salute
-    if p.act.arm.max(p.act.up) > 0.0 {
+    if p.act.arm.max(p.act.up) > 0.0 && !p.act.bare {
         if let Some(h) = crate::decor::hand_xf(Deco::Nutcracker, p, false) {
             let (x, y) = (h.x, h.y - walk_bob(p, 1.0));
             feast::bent(ink, (6.2, -19.8), (x, y), 9.0, -1.0, 2.6, red);
@@ -1517,28 +1517,33 @@ fn partridge(ink: &mut Ink, p: &Pose) {
     let g1 = hex(0x2f7a4a);
     let fruit = hex(0xd8c64a);
     let bark = hex(0x7a4a2a);
-    ink.rotate(sway(p, 0.02, 0.8));
-    ink.line(0.0, 0.0, 0.0, -21.0, 3.2, bark);
-    ink.line(0.0, -13.0, -5.0, -17.6, 1.5, bark);
-    for (k, (x, y, r)) in [(0.0f32, -29.0f32, 9.0f32), (-6.6, -25.0, 6.0), (6.6, -25.0, 6.0), (-3.8, -34.0, 5.4), (3.8, -34.0, 5.4)].iter().enumerate() {
-        ink.circle(*x, *y, *r, if k % 2 == 0 { g0 } else { g1 });
-    }
-    ink.details(true);
-    for (x, y) in [(-6.0f32, -27.0f32), (5.0, -33.0), (-2.6, -35.4), (1.0, -26.0)] {
-        ink.ell_rot(x, y, 1.6, 0.8, 0.5, shade(g0, 0.8));
-    }
-    ink.details(false);
-    // big pears hanging below the leaves, swinging a little
-    let swing = 0.07 * (p.t * 1.2).sin() + 0.15 * jiggle(p, 2.0, 7.0);
-    for (k, (x, y, s)) in feast::PEARS.iter().enumerate() {
-        if gone(p.taken, k) {
-            continue;
+    if p.act.part != 1 {
+        ink.rotate(sway(p, 0.02, 0.8));
+        ink.line(0.0, 0.0, 0.0, -21.0, 3.2, bark);
+        ink.line(0.0, -13.0, -5.0, -17.6, 1.5, bark);
+        for (k, (x, y, r)) in [(0.0f32, -29.0f32, 9.0f32), (-6.6, -25.0, 6.0), (6.6, -25.0, 6.0), (-3.8, -34.0, 5.4), (3.8, -34.0, 5.4)].iter().enumerate() {
+            ink.circle(*x, *y, *r, if k % 2 == 0 { g0 } else { g1 });
         }
-        ink.save();
-        ink.translate(*x, *y);
-        ink.rotate(if k == 1 { -swing } else { swing });
-        pear(ink, 0.0, 11.0 * s, *s, fruit);
-        ink.restore();
+        ink.details(true);
+        for (x, y) in [(-6.0f32, -27.0f32), (5.0, -33.0), (-2.6, -35.4), (1.0, -26.0)] {
+            ink.ell_rot(x, y, 1.6, 0.8, 0.5, shade(g0, 0.8));
+        }
+        ink.details(false);
+        // big pears hanging below the leaves, swinging a little
+        let swing = 0.07 * (p.t * 1.2).sin() + 0.15 * jiggle(p, 2.0, 7.0);
+        for (k, (x, y, s)) in feast::PEARS.iter().enumerate() {
+            if gone(p.taken, k) {
+                continue;
+            }
+            ink.save();
+            ink.translate(*x, *y);
+            ink.rotate(if k == 1 { -swing } else { swing });
+            pear(ink, 0.0, 11.0 * s, *s, fruit);
+            ink.restore();
+        }
+    }
+    if p.act.part == 2 {
+        return;
     }
     // the partridge, round and perched on top, bobbing and blinking
     ink.xf = ink.xf.then(&crate::decor::grown(Deco::Partridge, p));
@@ -1680,6 +1685,10 @@ fn goose(ink: &mut Ink, p: &Pose) {
     let dip = if p.act.on { 0.0 } else { every(p.t, 6.5, 1.6, p.seed) + jiggle(p, 1.6, 8.0).abs() };
     // a waddle: feet slap along, the body rocks from side to side
     let (fa, fb) = strides(p);
+    if p.act.part == 2 {
+        golden_egg(ink, p, egg, dip);
+        return;
+    }
     ink.save();
     ink.xf = ink.xf.then(&crate::decor::grown(Deco::Goose, p));
     for (x, st) in [(-6.0f32, fa), (-2.2, fb)] {
@@ -1727,7 +1736,14 @@ fn goose(ink: &mut Ink, p: &Pose) {
     ink.details(false);
     // the golden egg, glowing (it's the goose that grows, not the egg)
     ink.restore();
+    if p.act.part == 1 {
+        return;
+    }
     ink.xf = ink.xf.then(&crate::decor::goose_rock(p));
+    golden_egg(ink, p, egg, dip);
+}
+
+fn golden_egg(ink: &mut Ink, p: &Pose, egg: Rgba, dip: f32) {
     ink.ell(9.6, -7.0, 5.0, 6.6, egg);
     ink.details(true);
     ink.ell_rot(7.8, -10.0, 1.4, 2.6, 0.3, alpha(hex(WHITE), 0.7));
@@ -1816,6 +1832,9 @@ fn piper(ink: &mut Ink, p: &Pose) {
     ink.circle(-2.4, -21.8, 0.9, alpha(hex(0xf08a8a), 0.6));
     ink.circle(1.9, -21.6, 1.3, alpha(hex(0xf08a8a), 0.6));
     ink.details(false);
+    if p.act.bare {
+        return;
+    }
     // the pipe at the lips, both hands on it
     // (hanging down in one of them, while he eats out of the other)
     let down = p.act.ext;
@@ -1901,6 +1920,9 @@ fn drummer(ink: &mut Ink, p: &Pose) {
     let zig: Vec<(f32, f32)> = (0..=6).map(|i| (-6.0 + 12.0 * i as f32 / 6.0, if i % 2 == 0 { -13.4 } else { -9.8 })).collect();
     ink.path(&zig, 0.6, red);
     ink.details(false);
+    if p.act.bare {
+        return;
+    }
     // arms and sticks, beating in turn
     for (s, lift) in [(-1.0f32, lift_l), (1.0, lift_r)] {
         let (hx, hy) = (s * 3.4, -17.6 - lift * 2.4);
@@ -2342,13 +2364,15 @@ fn grinch(ink: &mut Ink, p: &Pose) {
     ink.rotate(0.06 * p.moving + 0.03 * (p.t * 1.1).sin());
     // skinny arms; standing, he rubs his hands together
     let rub = (p.t * 6.0).sin() * (1.0 - p.moving) * every(p.t, 7.0, 2.0, p.seed);
-    ink.line(-3.0, -20.0, 1.6, -15.6, 1.4, green);
-    if p.act.arm <= 0.0 {
+    if !p.act.bare {
+        ink.line(-3.0, -20.0, 1.6, -15.6, 1.4, green);
+    }
+    if p.act.arm <= 0.0 && !p.act.bare {
         ink.line(3.0, -20.0, 3.6 + rub, -15.4, 1.4, green);
     }
     ink.ell(0.0, -14.0, 6.6, 7.0, green);
     ink.ell(0.4, -20.0, 3.6, 3.0, green);
-    if p.act.arm <= 0.0 {
+    if p.act.arm <= 0.0 && !p.act.bare {
         ink.circle(2.4 + rub * 0.5, -15.2, 1.2, green);
     }
     ink.details(true);

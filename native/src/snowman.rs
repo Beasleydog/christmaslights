@@ -171,13 +171,14 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
     let s = r[1] / 14.0;
     // parts appear one after another as it comes alive, and fall off as it melts
     let at = |start: f32| pop(((p.born * 1.7) - start) / 0.32) * (1.0 - crate::ink::smoothstep(0.15, 0.6, m));
+    let feet = ink.xf;
     ink.rotate(p.lean);
 
     let (b1x, b1y) = cs[1];
     let (hx, hy) = (cs[2].0, cs[2].1 - p.head_pop);
 
     // arms behind the body
-    let arm_k = at(0.55);
+    let arm_k = if p.act.bare { 0.0 } else { at(0.55) };
     let arm = |ink: &mut Ink, side: f32, ang: f32, len: f32| -> (f32, f32) {
         let bx = b1x + side * r[1] * 0.8;
         let by = b1y - r[1] * 0.12;
@@ -207,7 +208,7 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
     }
 
     // broom leaning on the left hand
-    if parts.extra == 3 {
+    if parts.extra == 3 && !p.act.bare {
         let k = at(1.15);
         if k > 0.01 {
             let (ex, ey) = hands[0];
@@ -421,7 +422,7 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
     if p.act.on {
         let outer = ink.figure_transform.take();
         ink.begin(face, ink.ink, ink.line, ink.fade);
-        crate::feast::garnish_man(ink, &p.act, rh, palette);
+        crate::feast::garnish_man(ink, gpu, &p.act, rh, &feet, palette);
         ink.flush(gpu);
         ink.figure_transform = outer;
     }

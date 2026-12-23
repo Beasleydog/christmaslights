@@ -8,6 +8,7 @@ use crate::decor;
 #[cfg(test)]
 use crate::{critter::Breed, decor::Deco};
 use crate::gfx::{self, Gpu};
+use crate::gym;
 use crate::ink::{hex, Ink, Rgba, Xf};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -131,9 +132,34 @@ impl Painter {
         })
     }
 
+    /// The gym's room, `w` pixels wide, without what's being used in it. Comes with its height.
+    pub fn gym_room(&mut self, w: u32, busy: Option<gym::Workout>, tilt: Option<(gym::Workout, f32)>) -> Option<(u32, Vec<u8>)> {
+        let k = w as f32 / gym::ROOM.0;
+        let h = gym_height(w);
+        let pal = self.palette.clone();
+        let root = Xf { x: w as f32 * 0.5, y: h as f32 - gym::FLOOR * k, a: k, d: k, ..Xf::ID };
+        self.draw_in(w, h, |ink, gpu| gym::room(ink, gpu, root, busy, tilt, &pal)).map(|p| (h, p))
+    }
+
+    /// Whoever's in it, `t` seconds in: a picture the room's height and `gym_stage`
+    /// wide, to go over the room about the workout's place.
+    pub fn gym_stage(&mut self, w: u32, guest: &crate::yard::GymGuest, t: f32) -> Option<([u32; 2], Vec<u8>)> {
+        let k = w as f32 / gym::ROOM.0;
+        let (sw, h) = ((gym::STAGE * k).round() as u32, gym_height(w));
+        let pal = std::mem::take(&mut self.palette);
+        let root = Xf { x: sw as f32 * 0.5, y: h as f32 - gym::FLOOR * k, a: k, d: k, ..Xf::ID };
+        let out = self.draw_in(sw, h, |ink, gpu| gym::stage(ink, gpu, root, &guest.who, guest.work, t, guest.from, guest.to, &pal));
+        self.palette = pal;
+        out.map(|p| ([sw, h], p))
+    }
+
     fn draw(&mut self, size: u32, f: impl FnOnce(&mut Ink, &Gpu)) -> Option<Pic> {
+        self.draw_in(size, size, f).map(|rgba| Pic { size, rgba })
+    }
+
+    fn draw_in(&mut self, w: u32, h: u32, f: impl FnOnce(&mut Ink, &Gpu)) -> Option<Vec<u8>> {
         let gpu = &self.gpu;
-        let target = gpu.target_bitmap(size, size).ok()?;
+        let target = gpu.target_bitmap(w, h).ok()?;
         unsafe {
             gpu.dc.SetTarget(&target);
             gpu.dc.BeginDraw();
@@ -150,22 +176,24 @@ impl Painter {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
-            let read = gpu.dc.CreateBitmap(D2D_SIZE_U { width: size, height: size }, None, 0, &props).ok()?;
+            let read = gpu.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props).ok()?;
             read.CopyFromBitmap(None, &target, None).ok()?;
             let map = read.Map(D2D1_MAP_OPTIONS_READ).ok()?;
-            let mut rgba = vec![0u8; (size * size * 4) as usize];
-            for y in 0..size as usize {
-                let row = std::slice::from_raw_parts(map.bits.add(y * map.pitch as usize), size as usize * 4);
-                for x in 0..size as usize {
-                    let (b, g, r, a) = (row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]);
-                    let o = (y * size as usize + x) * 4;
-                    rgba[o..o + 4].copy_from_slice(&[r, g, b, a]);
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for (y, out) in rgba.chunks_exact_mut(w as usize * 4).enumerate() {
+                let row = std::slice::from_raw_parts(map.bits.add(y * map.pitch as usize), w as usize * 4);
+                for (o, i) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                    o.copy_from_slice(&[i[2], i[1], i[0], i[3]]);
                 }
             }
             let _ = read.Unmap();
-            Some(Pic { size, rgba })
+            Some(rgba)
         }
     }
+}
+
+fn gym_height(w: u32) -> u32 {
+    (w as f32 * gym::ROOM.1 / gym::ROOM.0).round() as u32
 }
 
 /// A find drawn with its feet at `root`'s origin, `k` px to the sketch unit.
@@ -451,6 +479,72 @@ mod tests {
 {}", keys.join(" "))).unwrap();
     }
 
+    /// HL_GYM=path: everyone at the gym, a row each. `HL_GYM_WORK` picks the workout (by
+    /// its place in `Workout::ALL`), `HL_GYM_ONLY` who (from,to), `HL_GYM_SIZE` how big.
+    #[test]
+    fn render_the_gym() {
+        let Some(path) = std::env::var_os("HL_GYM") else { return };
+        let num = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let mut p = Painter::new(&[[230, 60, 60], [60, 180, 90], [240, 190, 70], [70, 120, 230]]).expect("a Direct2D device");
+        let mut all: Vec<gym::Who> = crate::feast::EATERS.into_iter().map(|d| gym::Who::Thing(d, 17, 0, 0)).collect();
+        all.extend([Breed::Reindeer, Breed::Rudolph, Breed::Moose, Breed::BlackDog, Breed::ConePup].map(|b| gym::Who::Pet(b, 11)));
+        let (r, parts) = crate::snowman::from_gift(7);
+        all.push(gym::Who::Man(r, parts));
+        let w = num("HL_GYM_W", 720.0) as u32;
+        let work = num("HL_GYM_WORK", 0.0) as usize;
+        let from = num("HL_GYM_SIZE", 1.5);
+        let times: Vec<f32> = std::env::var("HL_GYM_T").ok().map_or(vec![0.3, 1.0, 1.55, 2.0, 2.5, 3.7, 4.95, 5.5, 6.1, 6.45], |v| v.split(',').map(|t| t.parse().unwrap()).collect());
+        let (a, b) = (num("HL_GYM_A", 0.0) as usize, num("HL_GYM_B", 27.0) as usize);
+        let mut rows: Vec<Vec<(Vec<u8>, Vec<u8>, usize, usize)>> = Vec::new();
+        for who in all.into_iter().skip(a).take(b - a) {
+            let work = gym::Workout::ALL[work];
+            let (h, room) = p.gym_room(w, Some(work), None).unwrap();
+            let guest = crate::yard::GymGuest { id: 1, name: "", who, work, since: 0, from, to: gym::slimmer(from) };
+            rows.push(times.iter().map(|&t| {
+                let ([sw, _], s) = p.gym_stage(w, &guest, t).unwrap();
+                let x0 = ((gym::ROOM.0 * 0.5 + work.x() - gym::STAGE * 0.5) * w as f32 / gym::ROOM.0).round() as i32;
+                let mut back = Vec::new();
+                for y in 0..h as usize {
+                    for x in x0..x0 + sw as i32 {
+                        let i = (y * w as usize + x.max(0) as usize) * 4;
+                        back.extend_from_slice(if x < 0 || x >= w as i32 { &[40, 40, 40, 255] } else { &room[i..i + 4] });
+                    }
+                }
+                (back, s, sw as usize, h as usize)
+            }).collect());
+        }
+        let (cw, ch) = (rows[0][0].2, rows[0][0].3);
+        let (ow, oh) = (cw * times.len(), ch * rows.len());
+        let mut out = vec![0u8; ow * oh * 4];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, (back, s, ..)) in row.iter().enumerate() {
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let i = (y * cw + x) * 4;
+                        let o = ((r * ch + y) * ow + c * cw + x) * 4;
+                        for q in 0..3 {
+                            out[o + q] = (s[i + q] as u32 + back[i + q] as u32 * (255 - s[i + 3] as u32) / 255).min(255) as u8;
+                        }
+                        out[o + 3] = 255;
+                    }
+                }
+            }
+        }
+        std::fs::write(&path, &out).unwrap();
+        std::fs::write(std::path::Path::new(&path).with_extension("txt"), format!("{ow} {oh}")).unwrap();
+        let (h, room) = p.gym_room(1080, None, None).unwrap();
+        std::fs::write(std::path::Path::new(&path).with_extension("room"), &room).unwrap();
+        std::fs::write(std::path::Path::new(&path).with_extension("room.txt"), format!("1080 {h}")).unwrap();
+        let who = gym::Who::Thing(Deco::Teddy, 17, 0, 0);
+        let guest = crate::yard::GymGuest { id: 1, name: "", who, work: gym::Workout::Squats, since: 0, from, to: 1.0 };
+        let n = 200;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            p.gym_stage(w, &guest, i as f32 / n as f32 * gym::LEN).unwrap();
+        }
+        println!("a frame {:.2} ms", t0.elapsed().as_secs_f32() * 1000.0 / n as f32);
+    }
+
     /// HL_FEAST=path: everyone eating, a row each, `HL_FEAST_ONLY` (kinds by name) to
     /// see some closer (raw RGBA over grey-blue, `path.txt` its width and height).
     #[test]
@@ -464,7 +558,16 @@ mod tests {
         let px = std::env::var("HL_FEAST_PX").ok().and_then(|v| v.parse().ok()).unwrap_or(150usize);
         let mut rows: Vec<Vec<Pic>> = Vec::new();
         let pal = p.palette.clone();
-        let meal = |t: f32| Meal { t, food: Deco::Cookie, seed: 0, taken: 0 };
+        // HL_FEAST_PREY: 1 a bunny, 2 a moose, 3 a snowman, 4 a partridge
+        let prey = std::env::var("HL_FEAST_PREY").unwrap_or_default();
+        let (food, prey) = match prey.as_str() {
+            "1" => (Deco::Bunny, Some(feast::Prey { who: feast::Flesh::Thing, bulk: 0.6 })),
+            "2" => (Deco::Bunny, Some(feast::Prey { who: feast::Flesh::Pet(Breed::Moose), bulk: 1.8 })),
+            "3" => (Deco::Bunny, Some(feast::Prey { who: feast::Flesh::Man(crate::snowman::from_gift(7).0, crate::snowman::from_gift(7).1), bulk: 1.0 })),
+            "4" => (Deco::Partridge, Some(feast::Prey { who: feast::Flesh::Thing, bulk: 0.6 })),
+            _ => (Deco::Cookie, None),
+        };
+        let meal = |t: f32| Meal { t, food, seed: 0, taken: 0, prey };
         for d in feast::EATERS.into_iter().filter(|d| wanted(format!("{d:?}"))) {
             rows.push(times.iter().map(|&t| {
                 let (hw, h) = d.size();
@@ -575,7 +678,7 @@ mod tests {
         for (r, d) in kinds.into_iter().enumerate() {
             for c in 0..9 {
                 let mut pose = decor::Pose { t: 40.0, big: [1.0, 1.6, 2.4][c % 3], ..decor::Pose::still(17) };
-                let m = Meal { t: [0.0, 0.8, 2.5][c / 3], food: Deco::Cookie, seed: 0, taken: 0 };
+                let m = Meal { t: [0.0, 0.8, 2.5][c / 3], food: Deco::Cookie, seed: 0, taken: 0, prey: None };
                 feast::perform(d, (c > 2).then_some(&m), 0.0, &mut pose);
                 let pic = p.draw(px as u32, |ink, gpu| {
                     let root = Xf { x: px as f32 * 0.55, y: px as f32 * 0.95, a: 2.2, d: 2.2, ..Xf::ID }.then(&pose.act.root());

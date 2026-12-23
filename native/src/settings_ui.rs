@@ -5,6 +5,7 @@
 //! scrolling page of cards on the right, each page topped by a live preview.
 //! The window resizes and maximizes freely; content reflows to fit.
 
+use crate::gym::{self, Workout};
 use crate::anim::{self, hash, Quirks};
 use crate::config::{self, BulbStyle, PaletteId, Pattern, Placement, Settings, Snow, SnowTint, WireColor, SNOW_PRESETS};
 use crate::flakes::{self, Seg};
@@ -204,6 +205,8 @@ struct SettingsApp {
     yard: Option<YardView>,
     yard_trash_rect: Option<(Rect, platform::BoxGrid)>,
     sent_yard_trash: Option<(isize, Option<platform::YardTrash>)>,
+    gym_rect: Option<(Rect, platform::BoxGrid)>,
+    sent_gym: Option<(isize, Option<platform::YardTrash>)>,
     controller: Option<windows::Win32::Foundation::HWND>,
     settings_hwnd: Option<isize>,
     trash_feedback: usize,
@@ -239,6 +242,7 @@ struct YardView {
     read_at: Instant,
     stamp: Option<std::time::SystemTime>,
     confirm_clear: bool,
+    gym: GymView,
     /// a found one opened up big, moving
     zoom: Option<Zoom>,
 }
@@ -262,9 +266,24 @@ impl YardView {
             read_at: Instant::now(),
             stamp: yard_stamp(),
             confirm_clear: false,
+            gym: GymView::default(),
         }
     }
 }
+
+/// The gym's pictures: the room (how wide, and without which machine), and whoever's
+/// in it, drawn afresh each frame while there's someone.
+#[derive(Default)]
+struct GymView {
+    room: Option<(RoomKey, egui::TextureHandle)>,
+    stage: Option<egui::TextureHandle>,
+    /// the machine somebody already small enough is held over, and since when
+    turned_away: Option<(Workout, Instant)>,
+}
+
+/// What the picture of the room was drawn for: its width, the machine in use, and any
+/// machine that's rocking.
+type RoomKey = (u32, Option<Workout>, Option<(Workout, f32)>);
 
 #[derive(Default)]
 struct GiftPreview {
@@ -596,6 +615,110 @@ fn decoration_box(ui: &mut Ui, view: &mut YardView, active: bool, feedback: usiz
     active.then_some((clipped, grid))
 }
 
+/// The gym: one picture of a room, each machine in it a place to drop someone. `held`
+/// is what the overlay says about what's being dragged over it (`platform::gym_feedback`).
+fn gym_floor(ui: &mut Ui, view: &mut YardView, active: bool, held: usize, minimized: bool) -> Option<(Rect, platform::BoxGrid)> {
+    let ppp = ui.ctx().pixels_per_point();
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, width * gym::ROOM.1 / gym::ROOM.0), Sense::hover());
+    let guest = view.inventory.gym;
+    let t = guest.map_or(gym::LEN, |g| gym::elapsed(g.since));
+    let guest = guest.filter(|_| t < gym::LEN);
+    let answer = held & 0xff;
+    let over = (answer != 0).then(|| Workout::from_u8((held >> 8) as u8));
+    let caption = match (answer, guest) {
+        (2, _) => "That one can't work out. Bring an animal or a friend.".to_string(),
+        (4, _) => "Small enough already! Feed them up first, then bring them back.".to_string(),
+        (3, Some(g)) => format!("One at a time. The {} is almost done.", g.name.to_lowercase()),
+        (1, _) => format!("Let go to start: {}.", over.map_or("", Workout::name).to_lowercase()),
+        (_, Some(g)) => format!("The {} is working up a sweat. One size smaller coming up.", g.name.to_lowercase()),
+        _ => "Each visit takes off one size, whichever machine you pick. They hop back out when they're done.".to_string(),
+    };
+    ui.add_space(4.0);
+    // someone who's small enough already: the words pulse, and the machine rocks
+    let small = over.filter(|_| answer == 4);
+    if view.gym.turned_away.map(|r| r.0) != small {
+        view.gym.turned_away = small.map(|w| (w, Instant::now()));
+    }
+    let (pulse, tilt) = view.gym.turned_away.map_or((0.0, 0.0), |(_, since)| gym::turned_away(since.elapsed().as_secs_f32()));
+    let grow = 1.0 + 0.07 * pulse;
+    let from = ui.cursor().left_top().to_vec2() + vec2(0.0, 8.0);
+    ui.with_visual_transform(egui::emath::TSTransform::new(from * (1.0 - grow), grow), |ui| {
+        ui.label(RichText::new(caption).size(12.0).color(MUTED.lerp_to_gamma(BERRY, pulse)));
+    });
+    let clipped = rect.intersect(ui.clip_rect());
+    if !clipped.is_positive() || minimized {
+        return None;
+    }
+    let p = ui.painter_at(rect);
+    let px = (width * ppp).round().max(1.0) as u32;
+    let busy = guest.map(|g| g.work);
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let tilt = small.filter(|w| tilt != 0.0 && busy != Some(*w)).map(|w| (w, tilt));
+    let key = (px, busy, tilt);
+    if view.gym.room.as_ref().is_none_or(|(k, _)| *k != key) {
+        if let Some((h, rgba)) = view.painter.as_mut().and_then(|painter| painter.gym_room(px, busy, tilt)) {
+            let image = egui::ColorImage::from_rgba_premultiplied([px as usize, h as usize], &rgba);
+            match &mut view.gym.room {
+                Some((k, tex)) => {
+                    tex.set(image, egui::TextureOptions::LINEAR);
+                    *k = key;
+                }
+                none => *none = Some((key, ui.ctx().load_texture("gym-room", image, egui::TextureOptions::LINEAR))),
+            }
+        }
+    }
+    if let Some((.., tex)) = &view.gym.room {
+        p.add(egui::epaint::RectShape::filled(rect, CornerRadius::same(12), Color32::WHITE).with_texture(tex.id(), uv));
+    }
+    let unit = width / gym::ROOM.0;
+    let share = width / Workout::ALL.len() as f32;
+    let zone = |w: Workout| Rect::from_min_size(rect.min + vec2(share * w as u8 as f32, 0.0), vec2(share, rect.height()));
+    // the machine about to be dropped on lights up
+    if let Some(w) = over {
+        let z = zone(w).shrink(3.0);
+        let (glow, edge) = match answer {
+            1 => (Color32::from_rgba_premultiplied(52, 46, 26, 52), Stroke::new(3.0_f32, ACCENT)),
+            _ => (Color32::from_rgba_premultiplied(34, 32, 30, 70), Stroke::new(2.0_f32, FAINT)),
+        };
+        p.rect(z, 10.0, glow, edge, StrokeKind::Inside);
+        ui.ctx().request_repaint();
+    }
+    if let Some(g) = guest {
+        if let Some((size, rgba)) = view.painter.as_mut().and_then(|painter| painter.gym_stage(px, &g, t)) {
+            let image = egui::ColorImage::from_rgba_premultiplied([size[0] as usize, size[1] as usize], &rgba);
+            match &mut view.gym.stage {
+                Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                none => *none = Some(ui.ctx().load_texture("gym-stage", image, egui::TextureOptions::LINEAR)),
+            }
+            if let Some(tex) = &view.gym.stage {
+                let x = rect.center().x + g.work.x() * unit;
+                let at = Rect::from_min_max(pos2(x - gym::STAGE * 0.5 * unit, rect.top()), pos2(x + gym::STAGE * 0.5 * unit, rect.bottom()));
+                p.image(tex.id(), at, uv, Color32::WHITE);
+            }
+        }
+    } else {
+        view.gym.stage = None;
+    }
+    // what each of them is, on the floor in front
+    for w in Workout::ALL {
+        let done = guest.filter(|g| g.work == w).map_or(0, |g| g.who.count(w, t));
+        let label = if done > 0 { format!("{} · {done}", w.name()) } else { w.name().to_string() };
+        let text = p.layout_no_wrap(label, semibold((unit * 6.6).clamp(9.0, 12.5)), Color32::from_rgb(88, 48, 22));
+        let at = pos2(zone(w).center().x, rect.bottom() - 6.5 * unit);
+        let plate = Rect::from_center_size(at, text.size() + vec2(12.0, 3.0));
+        p.rect_filled(plate, 7.0, if over == Some(w) && answer == 1 { Color32::from_rgb(255, 236, 170) } else { Color32::from_rgba_unmultiplied(255, 246, 226, 215) });
+        p.galley(at - text.size() * 0.5, text, Color32::BLACK);
+    }
+    p.rect_stroke(rect, 12.0, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+    let grid = platform::BoxGrid {
+        origin: [(rect.left() * ppp).round() as i32, (rect.top() * ppp).round() as i32],
+        width: (width * ppp).round() as u32,
+        cols: Workout::ALL.len() as u32,
+    };
+    active.then_some((clipped, grid))
+}
+
 #[test]
 fn incoming_yard_item_opens_a_gap_without_mutating_inventory() {
     let mut view = YardView::new(Default::default(), 0);
@@ -819,6 +942,8 @@ impl SettingsApp {
             yard: None,
             yard_trash_rect: None,
             sent_yard_trash: None,
+            gym_rect: None,
+            sent_gym: None,
             controller,
             settings_hwnd,
             trash_feedback: controller.map_or(0, platform::yard_trash_feedback),
@@ -906,17 +1031,23 @@ impl SettingsApp {
     fn publish_yard_trash(&mut self, pixels_per_point: f32) {
         let Some(controller) = self.controller else {
             self.sent_yard_trash = None;
+            self.sent_gym = None;
             return;
         };
-        let trash = self.yard_trash_rect.and_then(|(rect, grid)| self.trash_target(rect, grid, pixels_per_point));
-        let sent = (controller.0 as isize, trash);
-        if self.sent_yard_trash != Some(sent) {
-            if let Ok(bytes) = serde_json::to_vec(&trash) {
-                if platform::send_copydata_to(controller, platform::COPY_YARD_TRASH, &bytes, 25) {
-                    self.sent_yard_trash = Some(sent);
+        let target = |area: Option<(Rect, platform::BoxGrid)>| area.and_then(|(rect, grid)| self.trash_target(rect, grid, pixels_per_point));
+        let publish = |id: usize, area: Option<platform::YardTrash>, sent: &mut Option<(isize, Option<platform::YardTrash>)>| {
+            let now = (controller.0 as isize, area);
+            if *sent != Some(now) {
+                if let Ok(bytes) = serde_json::to_vec(&area) {
+                    if platform::send_copydata_to(controller, id, &bytes, 25) {
+                        *sent = Some(now);
+                    }
                 }
             }
-        }
+        };
+        let (trash, gym) = (target(self.yard_trash_rect), target(self.gym_rect));
+        publish(platform::COPY_YARD_TRASH, trash, &mut self.sent_yard_trash);
+        publish(platform::COPY_GYM, gym, &mut self.sent_gym);
     }
 
     fn trash_target(&self, rect: Rect, grid: platform::BoxGrid, ppp: f32) -> Option<platform::YardTrash> {
@@ -1568,6 +1699,13 @@ impl SettingsApp {
             note(ui, "Your yard is full. Drag something into the box to make room.");
         }
 
+        // ---- the gym, once there's somebody to work it off
+        if view.inventory.gym_open {
+            section(ui, "Gym", "Drop someone on a machine to work off a snack");
+            let held = self.controller.map_or(0, platform::gym_feedback);
+            self.gym_rect = gym_floor(ui, view, active, held, minimized);
+        }
+
         // ---- the calendar, a card for each day: found ones in full, the rest as
         // shadows, days still to come locked
         let days = crate::advent::days(crate::advent::season_year());
@@ -1698,7 +1836,7 @@ impl SettingsApp {
 
         section(ui, "Yard options", "");
         card(ui, |ui| {
-            para(ui, "Food can be pulled off bigger things: drag just the pear, cookie or candy. Hold Alt and drop food on an animal or a friend to feed them. Hold Ctrl to stack things, or to put food back.");
+            para(ui, "Food can be pulled off bigger things: drag just the pear, cookie or candy. Hold Alt and drop food on an animal or a friend to feed them (or feed them another animal, if you must: they grow by how big it was, and it's gone for good). Hold Ctrl to stack things, or to put food back.");
             divider(ui);
             setting_row(ui, "Big tree", "Click to shrink or grow the tree. Ctrl-hover opens it until 3 seconds after you move away.", &mut self.s.yard.big_tree);
             if self.s.yard.big_tree {
@@ -2674,6 +2812,7 @@ fn style_titlebar(hwnd: isize) -> bool {
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.yard_trash_rect = None;
+        self.gym_rect = None;
         let _t = crate::timing::span("settings.frame");
         self.finish_update(ctx);
         if !self.titlebar_done {
@@ -2760,12 +2899,15 @@ impl eframe::App for SettingsApp {
         if self.tree_help {
             self.tree_popup(ctx);
             self.yard_trash_rect = None;
+            self.gym_rect = None;
         } else if self.limit_help {
             self.yard_full_popup(ctx);
             self.yard_trash_rect = None;
+            self.gym_rect = None;
         }
         if self.yard.as_ref().is_some_and(|view| view.zoom.is_some()) {
             self.yard_trash_rect = None;
+            self.gym_rect = None;
         }
 
         self.push_changes(true);
@@ -2780,6 +2922,9 @@ impl eframe::App for SettingsApp {
         if let Some(controller) = self.controller {
             if self.sent_yard_trash.is_some_and(|(_, target)| target.is_some()) {
                 platform::send_copydata_to(controller, platform::COPY_YARD_TRASH, b"null", 25);
+            }
+            if self.sent_gym.is_some_and(|(_, target)| target.is_some()) {
+                platform::send_copydata_to(controller, platform::COPY_GYM, b"null", 25);
             }
         }
         self.push_changes(false);

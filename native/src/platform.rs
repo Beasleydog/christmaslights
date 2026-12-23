@@ -2,14 +2,14 @@
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, WIN32_ERROR, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetAncestor, GetPropW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    EnumWindows, FindWindowW, GetAncestor, GetPropW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW,
     RemovePropW, SendMessageTimeoutW, SetForegroundWindow, SetPropW, ShowWindow, WindowFromPoint,
     GA_ROOT, SMTO_ABORTIFHUNG, SW_RESTORE, WM_APP, WM_CLOSE, WM_COPYDATA,
 };
@@ -30,6 +30,8 @@ pub const COPY_ADMIN: usize = 4;
 pub const COPY_UPDATED: usize = 6;
 /// Update the visible drop target from Settings, in physical client pixels.
 pub const COPY_YARD_TRASH: usize = 9;
+/// Where the gym is on the Yard page (as `YardTrash`), for dropping someone in it.
+pub const COPY_GYM: usize = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct YardTrash {
@@ -65,6 +67,19 @@ fn box_slot_keeps_scrolled_rows_and_clamps_padding() {
 }
 
 impl YardTrash {
+    /// Of the gym: the machine at `point` (they're in a row, sharing the room equally).
+    pub fn machine(self, point: POINT) -> crate::gym::Workout {
+        crate::gym::Workout::from_u8((self.slot(point) % self.grid.cols.max(1) as usize) as u8)
+    }
+
+    /// The middle of it on the screen, or of `machine`'s share of it, if its window's still up.
+    pub fn center(self, machine: crate::gym::Workout) -> Option<POINT> {
+        let hwnd = HWND(self.window as *mut _);
+        let [l, t, r, b] = self.rect;
+        let mut p = POINT { x: (self.grid.origin[0] + (self.grid.width as f32 * (machine as u8 as f32 + 0.5) / self.grid.cols.max(1) as f32) as i32).clamp(l, r), y: (t + b) / 2 };
+        unsafe { (IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && ClientToScreen(hwnd, &mut p).as_bool()).then_some(p) }
+    }
+
     pub fn slot(self, mut point: POINT) -> usize {
         if unsafe { ScreenToClient(HWND(self.window as *mut _), &mut point).as_bool() } {
             self.grid.slot(point.x, point.y)
@@ -110,6 +125,24 @@ pub fn set_yard_trash_feedback(controller: HWND, feedback: usize) {
             let _ = RemovePropW(controller, YARD_TRASH_FEEDBACK);
         } else {
             let _ = SetPropW(controller, YARD_TRASH_FEEDBACK, HANDLE(feedback as *mut _));
+        }
+    }
+}
+
+const GYM_FEEDBACK: PCWSTR = w!("HolidayLights.GymFeedback");
+
+/// What dropping what's held over the gym would do (`yard::GymAnswer`; 0: nothing's held
+/// there), and in the next byte, the machine it's over.
+pub fn gym_feedback(controller: HWND) -> usize {
+    unsafe { GetPropW(controller, GYM_FEEDBACK).0 as usize }
+}
+
+pub fn set_gym_feedback(controller: HWND, answer: usize) {
+    unsafe {
+        if answer == 0 {
+            let _ = RemovePropW(controller, GYM_FEEDBACK);
+        } else {
+            let _ = SetPropW(controller, GYM_FEEDBACK, HANDLE(answer as *mut _));
         }
     }
 }

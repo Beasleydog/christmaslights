@@ -733,21 +733,11 @@ impl SnowLayer {
 
     /// Returns true when Settings needs to render the feedback because no snow window covers the drop.
     pub fn drop_on_trash(&mut self, hwnd: HWND, point: POINT, trash: crate::platform::YardTrash) -> bool {
-        let Some(source) = self.wins.iter().position(|w| w.hwnd == hwnd) else { return false };
-        let screen = self.wins.iter().position(|w| {
-            let r = w.rect;
-            point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
-        });
-        // Hit-test the surface beneath the capturing overlay after making it transparent.
-        if let Some(index) = screen.filter(|&index| index != source) {
-            let w = &mut self.wins[index];
-            yard::release(&mut w.yard, w.hwnd.0 as isize);
-        }
+        let Some((source, screen)) = self.land_on(hwnd, point, trash) else { return false };
         let w = &mut self.wins[source];
         let local = ((point.x - w.rect.left) as f32, (point.y - w.rect.top) as f32);
         let scale = w.scale();
-        yard::release(&mut w.yard, hwnd.0 as isize);
-        if !trash.accepts(point) || !yard::trash_dragged(&mut self.yard, &mut w.yard, local, scale, trash.slot(point)) {
+        if !yard::trash_dragged(&mut self.yard, &mut w.yard, local, scale, trash.slot(point)) {
             return false;
         }
         if let Some(index) = screen {
@@ -758,6 +748,64 @@ impl SnowLayer {
         }
         self.save_yard();
         screen.is_none()
+    }
+
+    /// Dropped on the gym: in they go, if it's someone who can.
+    pub fn drop_on_gym(&mut self, hwnd: HWND, point: POINT, gym: crate::platform::YardTrash) {
+        let Some((source, screen)) = self.land_on(hwnd, point, gym) else { return };
+        let mon = screen.unwrap_or(source);
+        let r = self.wins[mon].rect;
+        let part = |v: i32, a: i32, b: i32| ((v - a) as f32 / (b - a).max(1) as f32).clamp(0.05, 0.95);
+        let at = (part(point.x, r.left, r.right), part(point.y, r.top, r.bottom));
+        let w = &mut self.wins[source];
+        let local = ((point.x - w.rect.left) as f32, (point.y - w.rect.top) as f32);
+        let scale = w.scale();
+        if yard::send_to_gym(&mut self.yard, &mut w.yard, local, scale, gym.machine(point), mon, at) {
+            self.save_yard();
+        }
+    }
+
+    pub fn gym_answer(&self) -> Option<yard::GymAnswer> {
+        self.wins.iter().find(|w| w.yard.has_moved_drag()).and_then(|w| yard::gym_answer(&self.yard, &w.yard))
+    }
+
+    /// Whoever's finished their workout hops out of the gym (or falls in from where it
+    /// was, if it's not on the screen now).
+    pub fn step_gym(&mut self, gym: Option<crate::platform::YardTrash>) {
+        if !self.yard_on || self.wins.is_empty() {
+            return;
+        }
+        let Some((work, mon, at)) = yard::gym_done(&self.yard) else { return };
+        let shown = gym.and_then(|g| g.center(work)).and_then(|p| {
+            let i = self.wins.iter().position(|w| p.x >= w.rect.left && p.x < w.rect.right && p.y >= w.rect.top && p.y < w.rect.bottom)?;
+            Some((i, ((p.x - self.wins[i].rect.left) as f32, (p.y - self.wins[i].rect.top) as f32)))
+        });
+        let (i, point) = shown.unwrap_or_else(|| {
+            let i = mon.min(self.wins.len() - 1);
+            let r = self.wins[i].rect;
+            (i, (at.0 * (r.right - r.left) as f32, at.1 * (r.bottom - r.top) as f32))
+        });
+        let w = &mut self.wins[i];
+        let (width, scale) = (w.w(), w.scale());
+        yard::leave_gym(&mut self.yard, &mut w.yard, width, scale, point);
+        self.save_yard();
+    }
+
+    /// Let go of what `hwnd`'s dragging over `area`: the windows it was dragged from and
+    /// dropped on, if `area` really is what's under it.
+    fn land_on(&mut self, hwnd: HWND, point: POINT, area: crate::platform::YardTrash) -> Option<(usize, Option<usize>)> {
+        let source = self.wins.iter().position(|w| w.hwnd == hwnd)?;
+        let screen = self.wins.iter().position(|w| {
+            let r = w.rect;
+            point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom
+        });
+        // Hit-test the surface beneath the capturing overlay after making it transparent.
+        if let Some(index) = screen.filter(|&index| index != source) {
+            let w = &mut self.wins[index];
+            yard::release(&mut w.yard, w.hwnd.0 as isize);
+        }
+        yard::release(&mut self.wins[source].yard, hwnd.0 as isize);
+        area.accepts(point).then_some((source, screen))
     }
 
     pub fn trash_is_armed(&self, trash: crate::platform::YardTrash, point: POINT) -> bool {

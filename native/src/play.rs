@@ -673,16 +673,33 @@ fn vacancy(y: &Win, host: Target, child: Target, sc: f32) -> Option<(feast::Part
         .min_by(|a, b| (!a.0.is(food.kind, food.seed)).cmp(&!b.0.is(food.kind, food.seed)).then(a.2.total_cmp(&b.2)))
 }
 
-/// Who a carried bit of food would be fed to if let go of now (Alt held): whoever
-/// would eat it whose mouth is nearest, if it's held up to them.
+/// Could `t` be fed to anyone: food, or someone who'd eat themselves?
+pub fn edible(y: &Win, t: Target) -> bool {
+    match t {
+        Target::Thing(id) => y.things.iter().any(|t| t.id == id && (t.portion().is_some() || feast::eats(t.kind))),
+        Target::Pet(_) => true,
+        Target::Man(id) => y.men.iter().any(|m| m.id == id && m.alive()),
+        Target::Gift(_) => false,
+    }
+}
+
+/// Who carried food (or a carried someone) would be fed to if let go of now (Alt held):
+/// whoever would eat it whose mouth is nearest, if it's held up to them.
 pub fn feed_candidate(y: &Win, t: Target, sc: f32) -> Option<Snap> {
-    let Target::Thing(id) = t else { return None };
-    let food = y.things.iter().find(|t| t.id == id)?;
-    food.portion()?;
-    let at = middle(food, sc);
-    let things = y.things.iter().filter(|o| o.id != id && o.would_eat(food.kind)).map(|o| Target::Thing(o.id));
-    let pets = y.pets.iter().filter(|p| p.would_eat()).map(|p| Target::Pet(p.id));
-    let men = y.men.iter().filter(|m| m.would_eat()).map(|m| Target::Man(m.id));
+    if !edible(y, t) {
+        return None;
+    }
+    let food = match t {
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id),
+        _ => None,
+    };
+    // someone's as big as they are: anywhere on them will do
+    let whole = rect(y, t, sc)?;
+    let creature = food.is_none_or(|f| feast::eats(f.kind));
+    let at = food.map_or(((whole[0] + whole[2]) * 0.5, (whole[1] + whole[3]) * 0.5), |f| middle(f, sc));
+    let things = y.things.iter().filter(|o| Target::Thing(o.id) != t && food.map_or(o.can_eat(), |f| if f.portion().is_some() { o.would_eat(f.kind) } else { o.can_eat() })).map(|o| Target::Thing(o.id));
+    let pets = y.pets.iter().filter(|p| Target::Pet(p.id) != t && p.would_eat()).map(|p| Target::Pet(p.id));
+    let men = y.men.iter().filter(|m| Target::Man(m.id) != t && m.would_eat()).map(|m| Target::Man(m.id));
     things
         .chain(pets)
         .chain(men)
@@ -693,7 +710,8 @@ pub fn feed_candidate(y: &Win, t: Target, sc: f32) -> Option<Snap> {
             let r = visible_bounds(y, h, rect(y, h, sc)?);
             let pad = 8.0 * sc;
             let over = at.0 > r[0] - pad && at.0 < r[2] + pad && at.1 > r[1] - pad && at.1 < r[3] + pad;
-            (over || d < 36.0 * sc).then_some((h, (mx, my), d))
+            let mouthed = creature && mx > whole[0] && mx < whole[2] && my > whole[1] && my < whole[3];
+            (over || mouthed || d < 36.0 * sc).then_some((h, (mx, my), d))
         })
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(h, at, _)| Snap { to: id_of(h), kind: kind_of(h), spot: FEED, at })
@@ -2095,7 +2113,7 @@ fn demo_goal(y: &Win, d: &Demo, sc: f32) -> Option<((f32, f32), Snap)> {
             let at = match h {
                 Target::Pet(_) => head.apply(0.0, -head_size(y, h) * 0.55),
                 Target::Man(id) => {
-                    let m = y.men.iter().find(|m| m.id == id)?;
+                    y.men.iter().find(|m| m.id == id)?;
                     head.apply(0.0, -head_size(y, h) * 0.55)
                 }
                 _ => head.apply(0.0, -head_size(y, h) * 0.55),

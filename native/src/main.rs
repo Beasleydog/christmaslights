@@ -12,6 +12,7 @@ mod album;
 mod advent;
 mod decor;
 mod feast;
+mod gym;
 mod trinkets;
 mod ground;
 mod ink;
