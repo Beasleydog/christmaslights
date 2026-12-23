@@ -31,6 +31,8 @@ pub struct Look {
     pub snowman: Option<([f32; 3], crate::snowman::Parts)>,
     /// Time into the item's existing click reaction.
     pub reaction: Option<f32>,
+    /// bits of food pulled off it
+    pub taken: u16,
 }
 
 impl Painter {
@@ -180,6 +182,7 @@ fn paint_look(ink: &mut Ink, gpu: &Gpu, find: Find, t: f32, pal: &[Rgba], root: 
             ink.begin(root, hex(0x24170f), line, 1.0);
             let mut pose = decor::Pose::still(look.seed.unwrap_or(17));
             pose.t = t;
+            pose.taken = look.taken;
             if let Some(reaction) = look.reaction {
                 pose.poked = reaction;
                 pose.wave = crate::ink::smoothstep(0.0, 0.25, reaction)
@@ -446,6 +449,154 @@ mod tests {
         txt.push(".txt");
         std::fs::write(txt, format!("{w} {h}
 {}", keys.join(" "))).unwrap();
+    }
+
+    /// HL_FEAST=path: everyone eating, a row each, `HL_FEAST_ONLY` (kinds by name) to
+    /// see some closer (raw RGBA over grey-blue, `path.txt` its width and height).
+    #[test]
+    fn render_everyone_eating() {
+        let Some(path) = std::env::var_os("HL_FEAST") else { return };
+        use crate::feast::{self, Meal};
+        let mut p = Painter::new(&[[230, 60, 60], [60, 180, 90], [240, 190, 70], [70, 120, 230]]).expect("a Direct2D device");
+        let only = std::env::var("HL_FEAST_ONLY").unwrap_or_default();
+        let wanted = |n: String| only.is_empty() || only.split(',').any(|o| o == n);
+        let times = [0.25f32, 0.6, 0.9, 1.25, 1.65, 1.9, 2.15, 2.4, 2.7, 3.0, 3.35, 3.7];
+        let px = std::env::var("HL_FEAST_PX").ok().and_then(|v| v.parse().ok()).unwrap_or(150usize);
+        let mut rows: Vec<Vec<Pic>> = Vec::new();
+        let pal = p.palette.clone();
+        let meal = |t: f32| Meal { t, food: Deco::Cookie, seed: 0, taken: 0 };
+        for d in feast::EATERS.into_iter().filter(|d| wanted(format!("{d:?}"))) {
+            rows.push(times.iter().map(|&t| {
+                let (hw, h) = d.size();
+                let k = px as f32 * 0.52 / (hw * 1.8).max(h);
+                let m = meal(t);
+                let mut pose = decor::Pose { t: 40.0 + t, ..decor::Pose::still(17) };
+                feast::perform(d, Some(&m), 0.0, &mut pose);
+                p.draw(px as u32, |ink, gpu| {
+                    let root = Xf { x: px as f32 * 0.42, y: px as f32 * 0.9, a: k, d: k, ..Xf::ID }.then(&pose.act.root());
+                    ink.begin(root, hex(0x24170f), 1.3, 1.0);
+                    decor::draw(ink, gpu, d, &pose, &pal);
+                }).unwrap()
+            }).collect());
+        }
+        for b in [Breed::Reindeer, Breed::Rudolph, Breed::Moose, Breed::BlackDog, Breed::ConePup].into_iter().filter(|b| wanted(format!("{b:?}"))) {
+            rows.push(times.iter().map(|&t| {
+                let k = px as f32 * 0.52 / b.height();
+                let mut pose = critter::Pose { seed: 11, t: 40.0 + t, ..Default::default() };
+                feast::perform_pet(b, &meal(t), &mut pose);
+                p.draw(px as u32, |ink, gpu| {
+                    let root = Xf { x: px as f32 * 0.42, y: px as f32 * 0.9, a: k, d: k, ..Xf::ID }.then(&pose.act.root());
+                    ink.begin(root, hex(0x24170f), 1.3, 1.0);
+                    critter::draw(ink, gpu, b, &pose, false);
+                }).unwrap()
+            }).collect());
+        }
+        if wanted("Snowman".into()) {
+            rows.push(times.iter().map(|&t| {
+                let k = px as f32 * 0.52 / 80.0;
+                let (r, parts) = crate::snowman::from_gift(7);
+                let mut pose = crate::snowman::Pose { t: 40.0 + t, born: 1.0, twinkle: 1.0, ..Default::default() };
+                feast::perform_man(&meal(t), &mut pose, r[2]);
+                p.draw(px as u32, |ink, gpu| {
+                    ink.begin(Xf { x: px as f32 * 0.5, y: px as f32 * 0.9, a: k, d: k, ..Xf::ID }, hex(crate::snowman::INK), 1.3, 1.0);
+                    crate::snowman::draw(ink, gpu, r, &parts, &pose, &pal);
+                }).unwrap()
+            }).collect());
+        }
+        let (w, h) = (px * times.len(), px * rows.len());
+        let mut out = vec![0u8; w * h * 4];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, pic) in row.iter().enumerate() {
+                for y in 0..px {
+                    for x in 0..px {
+                        let s = &pic.rgba[(y * px + x) * 4..(y * px + x) * 4 + 4];
+                        let bg = if y as f32 > px as f32 * 0.9 { [226u8, 234, 243] } else { [96, 122, 150] };
+                        let o = ((r * px + y) * w + c * px + x) * 4;
+                        for i in 0..3 {
+                            out[o + i] = (s[i] as u32 + bg[i] as u32 * (255 - s[3] as u32) / 255).min(255) as u8;
+                        }
+                        out[o + 3] = 255;
+                    }
+                }
+            }
+        }
+        std::fs::write(&path, out).unwrap();
+        let mut txt = path.clone();
+        txt.push(".txt");
+        std::fs::write(txt, format!("{w} {h}")).unwrap();
+    }
+
+    /// HL_PARTS=path: everything with food on it, whole, with some gone and with all of
+    /// it gone, then the loose bits.
+    #[test]
+    fn render_the_food() {
+        let Some(path) = std::env::var_os("HL_PARTS") else { return };
+        let mut p = Painter::new(&[[230, 60, 60], [60, 180, 90], [240, 190, 70], [70, 120, 230]]).expect("a Direct2D device");
+        use Deco::*;
+        let mut cells: Vec<(Deco, u16, u32)> = Vec::new();
+        for d in [Partridge, Stocking, GiftSack, Cocoa, CookiePlate, Gumdrops, GingerHouse, Holly, Candle, Mistletoe, Wreath] {
+            cells.extend([(d, 0, 17), (d, 0b1, 17), (d, 0b0110, 17), (d, if d == Gumdrops { 0b11111 } else { u16::MAX }, 17)]);
+        }
+        cells.extend([Marshmallow, Cookie, Carrot, Milk].map(|d| (d, 0, 17)));
+        cells.extend([0, 1, 2, 3].map(|s| (Gumdrop, 0, s)).into_iter().chain([0, 1].map(|s| (Sweet, 0, s))).chain([0, 1].map(|s| (Berry, 0, s))));
+        let (px, cols) = (150usize, 12usize);
+        let (w, h) = (px * cols, px * cells.len().div_ceil(cols));
+        let mut out = vec![255u8; w * h * 4];
+        for (i, &(d, taken, seed)) in cells.iter().enumerate() {
+            let pic = p.thing(px as u32, d, &decor::Pose { taken, ..decor::Pose::still(seed) }, 0.0, false).unwrap();
+            for y in 0..px {
+                for x in 0..px {
+                    let s = &pic.rgba[(y * px + x) * 4..(y * px + x) * 4 + 4];
+                    let o = (((i / cols) * px + y) * w + (i % cols) * px + x) * 4;
+                    for c in 0..3 {
+                        out[o + c] = (s[c] as u32 + [96u32, 122, 150][c] * (255 - s[3] as u32) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+        std::fs::write(&path, out).unwrap();
+        let mut txt = path.clone();
+        txt.push(".txt");
+        std::fs::write(txt, format!("{w} {h}")).unwrap();
+    }
+
+    /// HL_GROWN=path: the ones that grow by themselves, at 1, 1.6 and 2.4 times: at rest,
+    /// chewing, and pleased.
+    #[test]
+    fn render_the_grown() {
+        let Some(path) = std::env::var_os("HL_GROWN") else { return };
+        use crate::feast::{self, Meal};
+        let mut p = Painter::new(&[[230, 60, 60], [60, 180, 90], [240, 190, 70], [70, 120, 230]]).expect("a Direct2D device");
+        let pal = p.palette.clone();
+        let px = 200usize;
+        let kinds = [Deco::Partridge, Deco::Owl, Deco::JackInBox, Deco::Goose];
+        let (w, h) = (px * 9, px * kinds.len());
+        let mut out = vec![255u8; w * h * 4];
+        for (r, d) in kinds.into_iter().enumerate() {
+            for c in 0..9 {
+                let mut pose = decor::Pose { t: 40.0, big: [1.0, 1.6, 2.4][c % 3], ..decor::Pose::still(17) };
+                let m = Meal { t: [0.0, 0.8, 2.5][c / 3], food: Deco::Cookie, seed: 0, taken: 0 };
+                feast::perform(d, (c > 2).then_some(&m), 0.0, &mut pose);
+                let pic = p.draw(px as u32, |ink, gpu| {
+                    let root = Xf { x: px as f32 * 0.55, y: px as f32 * 0.95, a: 2.2, d: 2.2, ..Xf::ID }.then(&pose.act.root());
+                    ink.begin(root, hex(0x24170f), 1.3, 1.0);
+                    decor::draw(ink, gpu, d, &pose, &pal);
+                }).unwrap();
+                for y in 0..px {
+                    for x in 0..px {
+                        let s = &pic.rgba[(y * px + x) * 4..(y * px + x) * 4 + 4];
+                        let o = ((r * px + y) * w + c * px + x) * 4;
+                        for i in 0..3 {
+                            out[o + i] = (s[i] as u32 + [96u32, 122, 150][i] * (255 - s[3] as u32) / 255).min(255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::write(&path, out).unwrap();
+        let mut txt = path.clone();
+        txt.push(".txt");
+        std::fs::write(txt, format!("{w} {h}")).unwrap();
     }
 
     /// HL_BENCH=1: how long one find takes to draw, and where the time goes.

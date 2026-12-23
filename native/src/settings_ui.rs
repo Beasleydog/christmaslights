@@ -1698,6 +1698,8 @@ impl SettingsApp {
 
         section(ui, "Yard options", "");
         card(ui, |ui| {
+            para(ui, "Food can be pulled off bigger things: drag just the pear, cookie or candy. Hold Alt and drop food on an animal or a friend to feed them. Hold Ctrl to stack things, or to put food back.");
+            divider(ui);
             setting_row(ui, "Big tree", "Click to shrink or grow the tree. Ctrl-hover opens it until 3 seconds after you move away.", &mut self.s.yard.big_tree);
             if self.s.yard.big_tree {
                 slider(ui, "Screen height", &mut self.s.yard.tree_height, 0.25..=0.90, false, |v| format!("{:.0}%", v * 100.0));

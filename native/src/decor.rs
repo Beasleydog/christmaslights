@@ -8,6 +8,7 @@
 //! Drawing is in local units: one per DIP, ground under the middle at (0, 0), facing +x.
 
 use crate::anim::hash;
+use crate::feast::{self, Meal};
 use crate::ground::{Event, Feet, Legs};
 use crate::gfx::Gpu;
 use crate::ink::{alpha, hex, lerp, mix, shade, smoothstep, Ink, Rgba, Spring, Xf};
@@ -90,9 +91,17 @@ pub enum Deco {
     Kettle,
     Grinch,
     Countdown,
+    // bits of food pulled off bigger things (`feast`): never on the calendar
+    Marshmallow,
+    Cookie,
+    Gumdrop,
+    Sweet,
+    Berry,
+    Carrot,
+    Milk,
 }
 
-const ALL: [Deco; 71] = [
+const ALL: [Deco; 78] = [
     Deco::CandyCane,
     Deco::Gingerbread,
     Deco::Lantern,
@@ -164,6 +173,13 @@ const ALL: [Deco; 71] = [
     Deco::Kettle,
     Deco::Grinch,
     Deco::Countdown,
+    Deco::Marshmallow,
+    Deco::Cookie,
+    Deco::Gumdrop,
+    Deco::Sweet,
+    Deco::Berry,
+    Deco::Carrot,
+    Deco::Milk,
 ];
 
 /// Everything is drawn a touch bigger than its sketch units.
@@ -236,6 +252,10 @@ impl Deco {
     /// How many colour options it comes in (1: always the same look).
     pub fn colors(self) -> u32 {
         crate::trinkets::colors(self)
+    }
+    /// A bit of food off something bigger, that no present holds.
+    pub fn is_piece(self) -> bool {
+        self.to_u8() > Deco::Countdown.to_u8()
     }
     /// One of the smaller finds drawn in `trinkets`.
     pub fn is_trinket(self) -> bool {
@@ -318,6 +338,21 @@ pub struct Thing {
     pub place: Place,
     /// hanging from the lights and kicking its legs, 0 still .. 1 hard (`play`)
     pub dangle: f32,
+    /// which bits of food have been pulled off it (`feast::parts`)
+    pub taken: u16,
+    /// which of those have something else put in their place (`play` keeps this up)
+    pub filled: u16,
+    /// how big it is, times its usual size: the ones that eat grow, and a bit of food
+    /// pulled off something starts out as small as it was there. `grow` follows it.
+    pub size: f32,
+    grow: Spring,
+    /// eating this
+    pub meal: Option<Meal>,
+    /// it swallowed just now (the yard clears this)
+    pub gulped: bool,
+    /// food's being held up to it: its mouth opens
+    pub offered: bool,
+    hope: Spring,
 }
 
 /// What a thing sees this frame.
@@ -363,6 +398,52 @@ impl Thing {
             on: None,
             place: Place { x: 0.0, y: 0.0, k: 1.0, rot: 0.0, flip: 1.0 },
             dangle: 0.0,
+            taken: 0,
+            filled: 0,
+            size: 1.0,
+            grow: Spring::new(1.0),
+            meal: None,
+            gulped: false,
+            offered: false,
+            hope: Spring::default(),
+        }
+    }
+
+    /// Make it this big straight away.
+    pub fn set_size(&mut self, size: f32) {
+        self.size = size;
+        self.grow = Spring::new(size);
+    }
+
+    /// Start out `k` times its size, and grow back to it.
+    pub fn grow_from(&mut self, k: f32) {
+        self.grow = Spring::new(self.size * k);
+    }
+
+    /// How filling it is, if it's food.
+    pub fn portion(&self) -> Option<f32> {
+        feast::portion(self.kind, self.taken)
+    }
+
+    /// Still wobbling or settling to size, after being put somewhere.
+    pub fn squash_moving(&self) -> bool {
+        self.squash.v.abs() > 0.05 || self.wob.v.abs() > 0.05
+    }
+
+    /// Would it eat `food` just now? Not in the air, or with its mouth full.
+    pub fn would_eat(&self, food: Deco) -> bool {
+        feast::likes(self.kind, food) && !self.held && self.fly.is_none() && !self.feet.busy() && self.meal.is_none_or(|m| m.t > feast::GULP + 0.6)
+    }
+
+    /// Eat something, which is `side` of it (-1 left, +1 right).
+    pub fn eat(&mut self, meal: Meal, side: f32) {
+        self.size = feast::fed_size(self.size, feast::portion(meal.food, meal.taken).unwrap_or(1.0));
+        self.meal = Some(meal);
+        self.offered = false;
+        self.vx = 0.0;
+        self.hops = 0;
+        if self.kind.moves() && self.on.is_none() {
+            self.dir = if side < 0.0 { -1.0 } else { 1.0 };
         }
     }
 
@@ -389,11 +470,30 @@ impl Thing {
         };
         let sq = self.squash.x.clamp(-8.0, 8.0) * 0.02;
         let lean = if mounted { self.place.rot } else { 0.0 };
-        Xf { x: at.0, y: at.1, ..Xf::ID }.then(&rot(lean + self.wob.x.clamp(-0.6, 0.6) * 0.18)).then(&Xf { a: flip * u * (1.0 - sq * 0.5), d: u * (1.0 + sq), ..Xf::ID })
+        Xf { x: at.0, y: at.1, ..Xf::ID }.then(&rot(lean + self.wob.x.clamp(-0.6, 0.6) * 0.18)).then(&Xf { a: flip * u * (1.0 - sq * 0.5), d: u * (1.0 + sq), ..Xf::ID }).then(&self.meal.map_or(Xf::ID, |m| feast::act(self.kind, &m).root()))
     }
 
     pub fn unit(&self, sc: f32) -> f32 {
-        sc * UNIT * self.tree_scale
+        sc * UNIT * self.tree_scale * if perch(self.kind).is_some() { 1.0 } else { self.grow.x.max(0.05) }
+    }
+
+    /// One sketch unit of its head: more than `unit` for one that grows by itself.
+    pub fn head_unit(&self, sc: f32) -> f32 {
+        self.unit(sc) * self.big()
+    }
+
+    /// How much bigger whoever's perched on (or in, or by) it has grown; 1 for one that
+    /// grows all together (that's in `unit`).
+    fn big(&self) -> f32 {
+        if perch(self.kind).is_some() { self.grow.x.max(0.05) } else { 1.0 }
+    }
+
+    /// Its (half width, height) in sketch units, as grown as it is.
+    pub fn extent(&self) -> (f32, f32) {
+        let (hw, h) = self.kind.size();
+        let Some((x, y, left, right)) = perch(self.kind) else { return (hw, h) };
+        let g = self.big();
+        (hw.max(left * g - x).max(right * g + x), h.max(-y + (h + y) * g))
     }
 
     pub fn grow_tree(&mut self, fraction: Option<f32>, w: f32, h: f32, sc: f32, dt: f32) -> bool {
@@ -452,13 +552,13 @@ impl Thing {
 
     /// Only the trunk needs to stay on screen when dragging a large tree.
     pub fn drag_margin(&self, sc: f32) -> f32 {
-        if self.large_tree() { self.legs(sc).half + 4.0 * sc } else { self.kind.size().0 * self.unit(sc) }
+        if self.large_tree() { self.legs(sc).half + 4.0 * sc } else { self.extent().0 * self.unit(sc) }
     }
 
     /// (left, top, right, bottom) to click or grab it by.
     pub fn rect(&self, sc: f32) -> [f32; 4] {
         let u = self.unit(sc) * if self.on.is_some() { self.place.k.max(0.35) } else { 1.0 };
-        let (hw, h) = self.kind.size();
+        let (hw, h) = self.extent();
         let pad = 4.0 * sc;
         [self.x - hw * u - pad, self.y - h * u - pad, self.x + hw * u + pad, self.y + 2.0 * sc]
     }
@@ -503,6 +603,29 @@ impl Thing {
         self.feet.launch(&mut self.vx, vx, vy);
     }
 
+    /// Get on with its meal, and with growing. True while there's anything to see.
+    fn step_meal(&mut self, dt: f32) -> bool {
+        self.hope.step(if self.offered { 1.0 } else { 0.0 }, 16.0, 0.8, dt);
+        let mut swallowed = true;
+        if let Some(m) = &mut self.meal {
+            if m.step(dt) {
+                self.squash.kick(9.0);
+                self.gulped = true;
+            }
+            swallowed = m.t >= feast::GULP;
+            if m.t >= feast::LEN {
+                self.meal = None;
+            }
+            // it stays where it is till it's done
+            self.hops = 0;
+            self.timer = self.timer.max(0.8);
+        }
+        if swallowed {
+            self.grow.step(self.size, 11.0, 0.38, dt);
+        }
+        self.meal.is_some() || self.hope.x > 0.01 || self.grow.v.abs() > 0.004 || (swallowed && (self.grow.x - self.size).abs() > 0.004)
+    }
+
     /// One frame. Returns how hard it came down if it landed, and whether it's moving.
     pub fn step(&mut self, e: &Env, rng: &mut Rng) -> (Option<f32>, bool) {
         let (dt, sc) = (e.dt, e.sc);
@@ -516,6 +639,7 @@ impl Thing {
         }
         let waving = matches!(self.kind, Deco::Santa | Deco::Yeti | Deco::Elf) && (e.sleigh.is_some() || self.poked < 2.5);
         self.wave.step(if waving { 1.0 } else { 0.0 }, 7.0, 0.8, dt);
+        busy |= self.step_meal(dt);
         if self.held {
             self.wob.step(0.0, 9.0, 0.5, dt);
             self.phase += dt * 1.5;
@@ -649,7 +773,7 @@ impl Thing {
         }
         // everyone stops to watch the sleigh go over
         if let Some((sx, _)) = e.sleigh {
-            if self.kind.moves() && free && self.vx.abs() < 2.0 * sc {
+            if self.kind.moves() && free && self.meal.is_none() && self.vx.abs() < 2.0 * sc {
                 want = 0.0;
                 self.hops = 0;
                 if (sx - self.x).abs() > 20.0 * sc {
@@ -692,7 +816,7 @@ impl Thing {
         }
 
         // where it looks: the sleigh, or the cursor when it's close, or idly about
-        let head = (self.x, self.y - self.kind.size().1 * u * 0.85);
+        let head = (self.x, self.y - self.extent().1 * u * 0.85);
         let mut look = 0.25 * (self.age * 0.37 + hash(self.seed, 7) * 9.0).sin() * (self.age * 0.11).sin().signum();
         if let Some((sx, _)) = e.sleigh {
             look = ((sx - head.0) / (300.0 * sc)).clamp(-1.0, 1.0);
@@ -729,9 +853,9 @@ impl Thing {
     /// How it is this frame, for drawing (and for what sits on it to move with it).
     pub fn pose(&self, sc: f32, t: f32) -> Pose {
         let u = self.unit(sc) * if self.on.is_some() { self.place.k } else { 1.0 };
-        let flip = self.xf(sc, (self.x, self.y)).a.signum();
+        let flip = if self.on.is_some() { self.place.flip } else if self.kind.moves() { self.turn.x.signum() } else { 1.0 };
         let (_, stride) = gait(self.kind);
-        Pose {
+        let mut pose = Pose {
             t: t + self.age,
             seed: self.seed,
             poked: self.poked,
@@ -745,7 +869,19 @@ impl Thing {
             blink: self.blink > 0.0,
             candles: 8,
             wave: self.wave.x.clamp(0.0, 1.1),
-        }
+            taken: self.taken,
+            filled: self.filled,
+            big: self.big(),
+            act: feast::Act::default(),
+        };
+        feast::perform(self.kind, self.meal.as_ref(), self.hope.x.clamp(0.0, 1.0), &mut pose);
+        pose
+    }
+
+    /// Where its mouth is this frame, on screen.
+    pub fn mouth(&self, sc: f32, t: f32) -> Option<(f32, f32)> {
+        let m = feast::mouth_xf(self.kind, &self.pose(sc, t))?.0;
+        Some(self.xf(sc, (self.x, self.y)).apply(m.x, m.y))
     }
 
     /// Where a part of it is this frame, on screen: its body (whatever its upper body
@@ -778,6 +914,32 @@ impl Thing {
     }
 }
 
+/// Creatures drawn together with something that isn't them (a tree, a post, a box, an
+/// egg), which stays the size it is as they grow: where they grow from, and how far
+/// they reach to the left and right of there, in sketch units.
+pub fn perch(kind: Deco) -> Option<(f32, f32, f32, f32)> {
+    Some(match kind {
+        Deco::Partridge => (1.5, -34.2, 9.0, 11.0),
+        Deco::Owl => (0.0, -28.2, 8.0, 8.0),
+        Deco::JackInBox => (0.0, -16.0, 5.4, 5.4),
+        // clear of the egg in front of it
+        Deco::Goose => (3.0, 0.0, 18.0, 5.0),
+        _ => return None,
+    })
+}
+
+/// What a creature that grows by itself is drawn through.
+pub fn grown(kind: Deco, p: &Pose) -> Xf {
+    match perch(kind) {
+        Some((x, y, ..)) if p.big > 0.0 && p.big != 1.0 => {
+            // (it has to squeeze back into its box)
+            let g = if kind == Deco::JackInBox { lerp(p.big, 1.0, p.act.up) } else { p.big };
+            Xf { a: g, d: g, x: x * (1.0 - g), y: y * (1.0 - g), ..Xf::ID }
+        }
+        _ => Xf::ID,
+    }
+}
+
 /// How the upper body of one that walks (or rocks) moves this frame, the same as its
 /// drawing moves it, in its sketch units.
 pub fn body_xf(kind: Deco, p: &Pose) -> Xf {
@@ -793,11 +955,12 @@ pub fn body_xf(kind: Deco, p: &Pose) -> Xf {
         Deco::Yeti => up(walk_bob(p, 1.8)),
         Deco::Santa => up(walk_bob(p, 1.2)),
         Deco::Penguin => {
+            let still = if p.act.on { 0.0 } else { still };
             let rock = (p.phase * TAU).sin() * 0.14 * p.moving + 0.04 * (p.t * 1.3).sin() * still;
             up(-1.0 + p.crouch * 1.5).then(&rot(rock))
         }
         Deco::Nutcracker => up(walk_bob(p, 1.0)),
-        Deco::Goose => Xf { x: -4.0, y: -1.0, ..Xf::ID }.then(&rot((p.phase * TAU).sin() * 0.1 * p.moving)).then(&Xf { x: 4.0, y: 1.0 + walk_bob(p, 0.8), ..Xf::ID }),
+        Deco::Goose => grown(kind, p).then(&goose_rock(p)),
         Deco::Piper => up(walk_bob(p, 1.0)).then(&rot(0.05 * (p.t * 2.4).sin() * (1.0 - 0.5 * p.moving))),
         Deco::Drummer => {
             let beat = p.t * 2.2;
@@ -812,7 +975,7 @@ pub fn body_xf(kind: Deco, p: &Pose) -> Xf {
         }
         Deco::Bunny => {
             let air = if p.air { 1.0 } else { 0.0 };
-            let lift = every(p.t, 8.0, 2.0, p.seed) * (1.0 - air);
+            let lift = (every(p.t, 8.0, 2.0, p.seed) * (1.0 - air)).max(p.act.ext * 1.5);
             up(p.crouch * 1.5).then(&rot(-0.35 * p.climb * air - 0.35 * lift))
         }
         Deco::Swan => up(-(0.4 * (p.t * 1.1).sin() + crate::trinkets::jiggle(p, 1.8, 9.0) * 1.2) * 0.3),
@@ -820,17 +983,22 @@ pub fn body_xf(kind: Deco, p: &Pose) -> Xf {
             let boing = crate::trinkets::jiggle(p, 3.0, 9.0);
             let air = if p.air { p.climb } else { 0.0 };
             let lean = 0.05 * (p.t * 1.6).sin() + 0.1 * boing - 0.25 * air;
-            up(-16.0).then(&rot(lean)).then(&up(16.0))
+            up(-16.0).then(&rot(lean)).then(&up(16.0)).then(&grown(kind, p))
         }
         Deco::Grinch => sc(1.2).then(&up(walk_bob(p, 1.6))).then(&rot(0.06 * p.moving + 0.03 * (p.t * 1.1).sin())),
         Deco::RockingHorse => {
             // it rolls along its rockers as it tips
-            let rock = 0.06 * (p.t * 1.6).sin() + 0.22 * crate::trinkets::jiggle(p, 3.0, 4.5);
+            let rock = 0.06 * (p.t * 1.6).sin() + 0.22 * crate::trinkets::jiggle(p, 3.0, 4.5) + p.act.ext;
             let r = 34.0;
             Xf { x: r * rock, y: -r, ..Xf::ID }.then(&rot(rock)).then(&up(r))
         }
         _ => Xf::ID,
     }
+}
+
+/// A waddling goose rocks from side to side.
+pub fn goose_rock(p: &Pose) -> Xf {
+    Xf { x: -4.0, y: -1.0, ..Xf::ID }.then(&rot((p.phase * TAU).sin() * 0.1 * p.moving)).then(&Xf { x: 4.0, y: 1.0 + walk_bob(p, 0.8), ..Xf::ID })
 }
 
 /// Where the near hand of one with hands is this frame (the middle of its grip), the
@@ -840,10 +1008,16 @@ pub fn hand_xf(kind: Deco, p: &Pose, far: bool) -> Option<Xf> {
     let body = body_xf(kind, p);
     let arm = |sx: f32, sy: f32, a: f32, len: f32| body.then(&Xf { x: sx, y: sy, ..Xf::ID }).then(&rot(a)).then(&Xf { y: len, ..Xf::ID }).then(&rot(-a));
     let at = |x: f32, y: f32| body.then(&Xf { x, y, ..Xf::ID });
+    if p.act.arm > 0.0 {
+        let q = Pose { act: feast::Act { arm: 0.0, ..p.act }, ..*p };
+        let rest = hand_xf(kind, &q, far)?;
+        let to = hand_at_mouth(kind, p, far)?;
+        return Some(Xf { x: lerp(rest.x, to.0, p.act.arm), y: lerp(rest.y, to.1, p.act.arm), ..rest });
+    }
     // the far hands that are out in front, where something can be held
     if far {
         return Some(match kind {
-            Deco::Gingerbread => at(-9.0, -15.0 + 0.6 * (p.t * 1.4).sin()),
+            Deco::Gingerbread => at(lerp(-9.0, -8.6, p.act.up), lerp(-15.0 + 0.6 * (p.t * 1.4).sin(), -19.0, p.act.up)),
             Deco::Teddy => at(-8.5, -13.5),
             Deco::Nutcracker => {
                 let (_, fb) = crate::trinkets::strides(p);
@@ -856,7 +1030,7 @@ pub fn hand_xf(kind: Deco, p: &Pose, far: bool) -> Option<Xf> {
         Deco::Gingerbread => {
             let wave = if p.poked < 2.0 { (p.poked * 12.0).sin() * (1.0 - p.poked / 2.0) } else { every(p.t, 6.0, 1.4, p.seed) * (p.t * 9.0).sin() };
             let a = -0.35 + wave * 0.6;
-            at(4.0 + 5.4 * a.cos(), -13.0 + 5.4 * a.sin() - 1.0)
+            at(lerp(4.0 + 5.4 * a.cos(), 8.6, p.act.up), lerp(-14.0 + 5.4 * a.sin(), -19.0, p.act.up))
         }
         Deco::Teddy => {
             let (_, flop) = teddy_flop(p);
@@ -877,7 +1051,7 @@ pub fn hand_xf(kind: Deco, p: &Pose, far: bool) -> Option<Xf> {
         Deco::Yeti => {
             let swing = (p.phase * TAU).sin() * 0.35 * p.moving;
             let sway = 0.06 * (p.t * 1.9).sin() * still;
-            let scratch = every(p.t, 9.0, 2.2, p.seed) * still * (1.0 - p.wave);
+            let scratch = if p.act.on { 0.0 } else { every(p.t, 9.0, 2.2, p.seed) * still * (1.0 - p.wave) };
             let scratch_a = -2.9 + (p.t * 14.0).sin() * 0.12;
             arm(6.0, -38.0, lerp(lerp(-0.1 + swing - sway, scratch_a, scratch), -2.6 + (p.t * 7.0).sin() * 0.3, p.wave), 21.0)
         }
@@ -891,17 +1065,35 @@ pub fn hand_xf(kind: Deco, p: &Pose, far: bool) -> Option<Xf> {
         }
         Deco::Nutcracker => {
             let (fa, _) = crate::trinkets::strides(p);
-            body.then(&Xf { x: 6.7 + fa * 1.8, y: -12.0, ..Xf::ID })
+            body.then(&Xf { x: lerp(6.7 + fa * 1.8, 5.0, p.act.up), y: lerp(-12.0, -29.4, p.act.up), ..Xf::ID })
         }
         _ => return None,
     })
+}
+
+/// Where a hand goes to hold food at its mouth, in its sketch units.
+fn hand_at_mouth(kind: Deco, p: &Pose, far: bool) -> Option<(f32, f32)> {
+    let (m, _) = feast::mouth_xf(kind, p)?;
+    let (x, y) = match kind {
+        Deco::Gingerbread => (if far { -3.4 } else { 3.4 }, 3.2),
+        Deco::Teddy => (if far { -4.0 } else { 4.0 }, 4.0),
+        Deco::Nutcracker => (if far { return None } else { 3.4 }, 3.0),
+        Deco::Angel => (0.0, 3.2),
+        Deco::Yeti => (5.0 + p.act.at.0 * 0.6, 4.6),
+        Deco::Santa => (4.4, 3.4),
+        Deco::Grinch => (2.0 + p.act.at.0, 2.6 + p.act.at.1),
+        Deco::Elf => (3.2 + p.act.at.0, 2.4),
+        _ => (2.0, 2.0),
+    };
+    Some(m.apply(x, y))
 }
 
 /// Where the head of one whose head moves of its own accord is this frame (centred on
 /// it), the same as its drawing puts it, in its sketch units.
 pub fn head_xf(kind: Deco, p: &Pose) -> Option<Xf> {
     let still = 1.0 - p.moving;
-    let at = |x: f32, y: f32, a: f32| body_xf(kind, p).then(&Xf { x, y, ..Xf::ID }).then(&rot(a));
+    let act = p.act.head();
+    let at = |x: f32, y: f32, a: f32| body_xf(kind, p).then(&Xf { x, y, ..Xf::ID }).then(&rot(a)).then(&act);
     Some(match kind {
         Deco::Elf => at(1.0, -25.5, 0.08 * (p.t * 0.9).sin() * still + p.look * 0.05),
         Deco::Yeti => at(2.0, -47.0, p.look * 0.12 + 0.05 * (p.t * 0.7).sin() * still),
@@ -911,21 +1103,22 @@ pub fn head_xf(kind: Deco, p: &Pose) -> Option<Xf> {
         Deco::Gingerbread => at(0.0, -19.5, 0.0),
         Deco::Teddy => at(0.0, -24.5, 0.12 * (p.t * 0.7).sin() + p.look * 0.08),
         Deco::Bunny => at(4.0, -11.6, 0.0),
-        Deco::Owl => at(0.0, -48.0, 0.25 * every(p.t, 7.0, 2.0, p.seed + 5)),
+        Deco::Owl => grown(kind, p).then(&at(0.0, -48.0, 0.25 * every(p.t, 7.0, 2.0, p.seed + 5))),
+        Deco::Partridge => grown(kind, p).then(&at(5.9, -44.0, 0.0)),
         Deco::Angel => at(0.0, -23.4, 0.0),
         Deco::Nutcracker => at(0.0, -26.2, 0.0),
         Deco::Piper => at(0.0, -24.0, 0.0),
         Deco::Drummer => at(0.0, -24.5, 0.0),
         Deco::Grinch => at(1.2, -26.6, 0.0),
         Deco::Goose => {
-            let dip = every(p.t, 6.5, 1.6, p.seed) + crate::trinkets::jiggle(p, 1.6, 8.0).abs();
+            let dip = if p.act.on { 0.0 } else { every(p.t, 6.5, 1.6, p.seed) + crate::trinkets::jiggle(p, 1.6, 8.0).abs() };
             at(2.4 + dip * 1.8, -21.4 + dip * 3.0, dip * 0.3)
         }
         Deco::Swan => at(8.6, -25.2 + (0.4 * (p.t * 1.1).sin() + crate::trinkets::jiggle(p, 1.8, 9.0) * 1.2) * 0.5, 0.0),
         Deco::JackInBox => {
             let boing = crate::trinkets::jiggle(p, 3.0, 9.0);
             let air = if p.air { p.climb } else { 0.0 };
-            let ext = (7.0 + 0.6 * (p.t * 2.2).sin() + 4.0 * boing - 2.5 * air.max(0.0) + 4.0 * (-air).max(0.0) - 2.5 * p.crouch).max(2.0);
+            let ext = (7.0 + 0.6 * (p.t * 2.2).sin() + 4.0 * boing - 2.5 * air.max(0.0) + 4.0 * (-air).max(0.0) - 2.5 * p.crouch).max(2.0) + p.act.ext;
             at(0.0, -16.0 - ext - 5.2, 0.0)
         }
         Deco::RockingHorse => at(11.6, -22.4, 0.5),
@@ -945,6 +1138,7 @@ pub fn head_r(kind: Deco) -> f32 {
         Deco::Teddy => 7.2,
         Deco::Bunny => 3.9,
         Deco::Owl => 6.2,
+        Deco::Partridge => 3.1,
         Deco::Angel => 3.5,
         Deco::Nutcracker => 3.8,
         Deco::Piper => 4.2,
@@ -992,6 +1186,14 @@ pub struct Pose {
     pub candles: u8,
     /// an arm up waving, 0..1
     pub wave: f32,
+    /// the bits of food pulled off it
+    pub taken: u16,
+    /// the ones of those with something else in their place
+    pub filled: u16,
+    /// how much bigger whoever's perched on it has grown (0: not at all; see `perch`)
+    pub big: f32,
+    /// what eating does to it
+    pub act: feast::Act,
 }
 
 impl Pose {
@@ -1013,6 +1215,21 @@ pub(crate) const GREEN: u32 = 0x2f7a4a;
 pub(crate) const SKIN: u32 = 0xf2c9a4;
 
 pub fn draw(ink: &mut Ink, gpu: &Gpu, kind: Deco, p: &Pose, pal: &[Rgba]) {
+    let (root, col, line, fade) = (ink.xf, ink.ink, ink.line, ink.fade);
+    paint(ink, kind, p, pal);
+    ink.flush(gpu);
+    if p.act.on {
+        // the food and all that goes over the top, a figure of its own
+        let outer = ink.figure_transform.take();
+        ink.begin(root, col, line * 0.85, fade);
+        feast::garnish(ink, kind, p, pal);
+        ink.flush(gpu);
+        ink.figure_transform = outer;
+    }
+}
+
+/// Queue a thing's shapes, without drawing them yet.
+pub fn paint(ink: &mut Ink, kind: Deco, p: &Pose, pal: &[Rgba]) {
     match kind {
         Deco::CandyCane => candy_cane(ink, p),
         Deco::Gingerbread => gingerbread(ink, p, pal),
@@ -1036,7 +1253,6 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, kind: Deco, p: &Pose, pal: &[Rgba]) {
         Deco::Menorah => menorah(ink, p),
         k => crate::trinkets::draw(ink, k, p, pal),
     }
-    ink.flush(gpu);
 }
 
 /// How much room a picture of `kind` needs, (half width, height), for fitting it.
@@ -1107,9 +1323,11 @@ fn wreath(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
         let (x, y) = (cx + a.cos() * rr, cy + a.sin() * rr);
         ink.line(x, y, x + (a + 1.2).cos() * 2.0, y + (a + 1.2).sin() * 2.0, 0.6, shade(g0, 0.7));
     }
-    for k in 0..5 {
-        let a = TAU * k as f32 / 5.0 - 0.9;
-        let (x, y) = (cx + a.cos() * (r + 1.0), cy + a.sin() * (r + 1.0));
+    for k in 0..5u32 {
+        let (x, y) = feast::wreath_berries(k);
+        if feast::gone(p.taken, k as usize) {
+            continue;
+        }
         for (dx, dy) in [(0.0, 0.0), (1.3, 0.6), (-0.2, 1.3)] {
             ink.circle(x + dx, y + dy, 0.9, hex(0xd8262e));
         }
@@ -1163,20 +1381,32 @@ fn teddy(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     ink.ell(5.5, -3.2, 4.0, 3.4, fur);
     ink.save();
     ink.translate(0.0, -3.0);
-    ink.scale(1.0, br);
+    ink.scale(1.0 + p.act.belly, br);
     ink.ell(0.0, -9.0, 8.5, 9.5, fur);
     ink.restore();
-    ink.ell_rot(-8.5, -13.5, 2.8, 5.0, 0.45, fur);
-    ink.ell_rot(8.5 + paw * 2.0, -13.5 - paw * 5.0, 2.8, 5.0, -0.45 - paw * 2.0 + paw * 0.3 * (p.t * 8.0).sin(), fur);
+    if !p.act.on {
+        ink.ell_rot(-8.5, -13.5, 2.8, 5.0, 0.45, fur);
+        ink.ell_rot(8.5 + paw * 2.0, -13.5 - paw * 5.0, 2.8, 5.0, -0.45 - paw * 2.0 + paw * 0.3 * (p.t * 8.0).sin(), fur);
+    }
     ink.details(true);
     ink.ell(-5.5, -2.8, 2.2, 2.2, light);
     ink.ell(5.5, -2.8, 2.2, 2.2, light);
-    ink.ell(0.0, -11.0, 5.0, 6.0, light);
+    ink.ell(0.0, -11.0, 5.0 * (1.0 + p.act.belly), 6.0, light);
     ink.details(false);
+    if p.act.on {
+        // both paws up to its mouth, then rubbing its tummy
+        let rub = (p.act.t * 11.0).sin() * p.act.ext;
+        for s in [-1.0f32, 1.0] {
+            let (x, y) = (lerp(8.5, 6.4, p.act.arm), lerp(-13.5, -17.0, p.act.arm));
+            let (x, y) = (lerp(x, 5.6 + s * rub, p.act.ext), lerp(y, -10.6 + rub, p.act.ext));
+            ink.ell_rot(s * x, y, 2.8, 5.0, s * (-0.45 - 0.35 * p.act.arm + 1.4 * p.act.ext), fur);
+        }
+    }
     let bow = pc(pal, p.seed % 4);
     ink.save();
     ink.translate(0.0, -24.5);
     ink.rotate(0.12 * (p.t * 0.7).sin() + p.look * 0.08);
+    p.act.nod(ink, 0.0, 0.0);
     ink.circle(-5.6, -5.5, 2.8, fur);
     ink.circle(5.6, -5.5, 2.8, fur);
     ink.circle(0.0, 0.0, 7.2, fur);
@@ -1187,7 +1417,9 @@ fn teddy(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     ink.ell(0.0, 1.3, 1.3, 0.9, hex(0x2a1a12));
     ink.path(&[(-1.2, 3.5), (0.0, 4.2), (1.2, 3.5)], 0.6, hex(0x2a1a12));
     for x in [-2.6f32, 2.6] {
-        if p.blink {
+        if p.act.joy {
+        feast::happy_eye(ink, x, -1.5, 1.3, hex(0x1a1210));
+    } else if p.blink {
             ink.line(x - 0.8, -1.5, x + 0.8, -1.5, 0.6, hex(0x1a1210));
         } else {
             ink.circle(x + p.look * 0.4, -1.5, 0.95, hex(0x1a1210));
@@ -1200,6 +1432,19 @@ fn teddy(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     ink.poly(&[(0.0, -17.5), (4.5, -19.5), (4.5, -15.5)], bow);
     ink.circle(0.0, -17.5, 1.3, shade(bow, 0.85));
     ink.restore();
+}
+
+/// The near arm of one that's holding food to its mouth: from its shoulder, bent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eating_arm(ink: &mut Ink, kind: Deco, p: &Pose, shoulder: (f32, f32), len: f32, w: f32, col: Rgba, r: f32, hand: Rgba) {
+    if p.act.arm <= 0.0 {
+        return;
+    }
+    let Some(h) = hand_xf(kind, p, false) else { return };
+    // the drawing is already in its body's frame
+    let to = feast::inverse(&body_xf(kind, p)).apply(h.x, h.y);
+    feast::bent(ink, shoulder, to, len, -1.0, w, col);
+    ink.circle(to.0, to.1, r, hand);
 }
 
 fn elf(ink: &mut Ink, p: &Pose) {
@@ -1223,7 +1468,7 @@ fn elf(ink: &mut Ink, p: &Pose) {
     // far arm
     ink.save();
     ink.translate(-1.5, -19.5);
-    ink.rotate(0.25 - swing * 0.8 + 0.1 * (p.t * 2.0).sin() * still);
+    ink.rotate(lerp(0.25 - swing * 0.8 + 0.1 * (p.t * 2.0).sin() * still, 2.5, p.act.up));
     ink.line(0.0, 0.0, 0.0, 6.5, 2.3, shade(green, 0.8));
     ink.circle(0.0, 7.2, 1.3, shade(hex(SKIN), 0.9));
     ink.restore();
@@ -1240,17 +1485,20 @@ fn elf(ink: &mut Ink, p: &Pose) {
     ink.details(false);
     // near arm: swings walking, rests on the hip standing, waves when it waves
     let rest = 0.35 + swing * 0.9 + 0.08 * (p.t * 2.0 + 1.0).sin() * still;
-    ink.save();
-    ink.translate(2.0, -19.5);
-    ink.rotate(lerp(-rest, -2.5 + (p.t * 9.0).sin() * 0.35, p.wave));
-    ink.line(0.0, 0.0, 0.0, 6.5, 2.3, green);
-    ink.circle(0.0, 7.2, 1.35, hex(SKIN));
-    ink.restore();
+    if p.act.arm <= 0.0 {
+        ink.save();
+        ink.translate(2.0, -19.5);
+        ink.rotate(lerp(-rest, -2.5 + (p.t * 9.0).sin() * 0.35, p.wave));
+        ink.line(0.0, 0.0, 0.0, 6.5, 2.3, green);
+        ink.circle(0.0, 7.2, 1.35, hex(SKIN));
+        ink.restore();
+    }
     // head, pointy ear, hat flopping back with a bell at the tip
     let tilt = 0.08 * (p.t * 0.9).sin() * still + p.look * 0.05;
     ink.save();
     ink.translate(1.0, -25.5);
     ink.rotate(tilt);
+    p.act.nod(ink, 0.0, 0.0);
     ink.poly(&[(-3.6, 0.0), (-8.8, -2.8), (-3.4, 2.5)], hex(SKIN));
     ink.circle(0.0, 0.0, 4.8, hex(SKIN));
     let flop = (p.phase * TAU * 2.0).sin() * 1.2 * p.moving + if p.air { 2.0 } else { 0.0 } + (p.t * 2.3).sin() * 0.8 * still + hop * 0.5;
@@ -1259,7 +1507,9 @@ fn elf(ink: &mut Ink, p: &Pose) {
     ink.circle(-7.2 - flop, -11.8 - flop * 0.3, 1.7, hex(GOLD));
     ink.details(true);
     let ex = 2.0 + p.look * 0.7;
-    if p.blink {
+    if p.act.joy {
+        feast::happy_eye(ink, ex, -0.4, 1.3, hex(0x1a1210));
+    } else if p.blink {
         ink.line(ex - 0.9, -0.4, ex + 0.9, -0.4, 0.6, hex(0x1a1210));
     } else {
         ink.circle(ex, -0.4, 0.9, hex(0x1a1210));
@@ -1270,6 +1520,7 @@ fn elf(ink: &mut Ink, p: &Pose) {
     ink.details(false);
     ink.circle(4.7, 0.8, 1.1, hex(0xf0b896));
     ink.restore();
+    eating_arm(ink, Deco::Elf, p, (2.0, -19.5), 8.2, 2.3, green, 1.35, hex(SKIN));
     ink.restore();
     ink.restore();
 }
@@ -1295,7 +1546,7 @@ fn yeti(ink: &mut Ink, p: &Pose) {
     let swing = (p.phase * TAU).sin() * 0.35 * p.moving;
     let sway = 0.06 * (p.t * 1.9).sin() * still;
     // now and then it scratches its head
-    let scratch = every(p.t, 9.0, 2.2, p.seed) * still * (1.0 - p.wave);
+    let scratch = if p.act.on { 0.0 } else { every(p.t, 9.0, 2.2, p.seed) * still * (1.0 - p.wave) };
     // far arm, long and hanging
     ink.save();
     ink.translate(-5.0, -38.0);
@@ -1308,7 +1559,7 @@ fn yeti(ink: &mut Ink, p: &Pose) {
     // shaggy body: a fringe of tufts round the outline
     ink.save();
     ink.translate(0.0, -15.0);
-    ink.scale(1.0, br);
+    ink.scale(1.0 + p.act.belly, br);
     for k in 0..16 {
         let a = TAU * k as f32 / 16.0;
         ink.circle(a.cos() * 12.0, -15.0 + a.sin() * 15.0, 3.6, fur);
@@ -1322,11 +1573,20 @@ fn yeti(ink: &mut Ink, p: &Pose) {
     }
     ink.details(false);
     ink.restore();
+    // eating, the near arm goes behind the face, so as not to hide it
+    if p.act.arm > 0.0 {
+        if let Some(h) = hand_xf(Deco::Yeti, p, false) {
+            let to = feast::inverse(&body_xf(Deco::Yeti, p)).apply(h.x, h.y);
+            feast::bent(ink, (6.0, -38.0), to, 22.0, -1.0, 7.6, fur);
+            ink.ell(to.0, to.1, 4.0, 3.3, fur);
+        }
+    }
     // head
     let look = p.look * 0.12 + 0.05 * (p.t * 0.7).sin() * still;
     ink.save();
     ink.translate(2.0, -47.0 + (br - 1.0) * -14.0);
     ink.rotate(look);
+    p.act.nod(ink, 0.0, 0.0);
     for k in 0..10 {
         let a = TAU * k as f32 / 10.0;
         ink.circle(a.cos() * 8.0, a.sin() * 7.5, 2.7, fur);
@@ -1335,7 +1595,10 @@ fn yeti(ink: &mut Ink, p: &Pose) {
     ink.details(true);
     ink.ell(3.0, 1.5, 5.6, 5.4, face);
     let ex = p.look * 0.6;
-    if p.blink {
+    if p.act.joy {
+        feast::happy_eye(ink, 2.0 + ex, -1.0, 1.4, hex(0x1a2230));
+        feast::happy_eye(ink, 6.0 + ex, -1.0, 1.4, hex(0x1a2230));
+    } else if p.blink {
         ink.line(1.0 + ex, -1.0, 3.0 + ex, -1.0, 0.7, hex(0x1a2230));
         ink.line(5.0 + ex, -1.0, 7.0 + ex, -1.0, 0.7, hex(0x1a2230));
     } else {
@@ -1356,6 +1619,10 @@ fn yeti(ink: &mut Ink, p: &Pose) {
     ink.details(false);
     ink.restore();
     // near arm: swings, waves high, or reaches up to scratch its head
+    if p.act.arm > 0.0 {
+        ink.restore();
+        return;
+    }
     ink.save();
     ink.translate(6.0, -38.0);
     let scratch_a = -2.9 + (p.t * 14.0).sin() * 0.12;
@@ -1381,19 +1648,19 @@ fn santa(ink: &mut Ink, p: &Pose) {
     ink.save();
     ink.translate(0.0, bounce);
     // a chuckle every so often makes the belly bounce; clicking gets a big one
-    let chuckle = every(p.t, 7.0, 1.2, p.seed) * still;
-    let jig = if p.poked < 1.6 { (p.poked * 22.0).sin() * 0.07 * (1.0 - p.poked / 1.6) } else { 0.0 } + (p.t * 18.0).sin() * 0.03 * chuckle;
+    let chuckle = if p.act.on { 0.0 } else { every(p.t, 7.0, 1.2, p.seed) * still };
+    let jig = p.act.belly + if p.poked < 1.6 { (p.poked * 22.0).sin() * 0.07 * (1.0 - p.poked / 1.6) } else { 0.0 } + (p.t * 18.0).sin() * 0.03 * chuckle;
     let br = breath(p, 0.02);
     let swing = (p.phase * TAU).sin() * 0.4 * p.moving;
     ink.save();
     ink.translate(-4.0, -27.0);
-    ink.rotate(0.25 - swing + 0.05 * (p.t * 1.9).sin() * still);
+    ink.rotate(0.25 - swing + 0.05 * (p.t * 1.9).sin() * still + 0.5 * (p.act.belly * 6.0).min(1.0));
     ink.line(0.0, 0.0, 0.0, 10.0, 4.2, shade(red, 0.82));
     ink.circle(0.0, 11.0, 2.0, boot);
     ink.restore();
     ink.save();
     ink.translate(0.0, -20.0);
-    ink.scale(1.0 - jig * 0.6, (1.0 + jig) * br);
+    ink.scale(1.0 - jig * 0.6 + p.act.belly * 1.3, (1.0 + jig - p.act.belly * 0.5) * br);
     ink.ell(0.0, 0.0, 11.5, 12.0, red);
     ink.details(true);
     ink.rect(-1.6, -11.5, 3.2, 17.0, 1.0, fur);
@@ -1408,6 +1675,7 @@ fn santa(ink: &mut Ink, p: &Pose) {
     ink.save();
     ink.translate(2.0, -37.5 - chuckle * 0.8);
     ink.rotate(tilt);
+    p.act.nod(ink, 0.0, 0.0);
     ink.circle(0.0, 0.0, 6.6, hex(SKIN));
     ink.ell(0.8, 6.0, 7.4, 6.4, fur);
     for k in 0..5 {
@@ -1416,7 +1684,9 @@ fn santa(ink: &mut Ink, p: &Pose) {
     ink.details(true);
     let ex = p.look * 0.7;
     for x in [0.4f32, 4.2] {
-        if p.blink || chuckle > 0.4 {
+        if p.act.joy {
+            feast::happy_eye(ink, x + ex, -1.3, 1.3, hex(0x1a1210));
+        } else if p.blink || chuckle > 0.4 {
             ink.path(&[(x - 1.0 + ex, -1.2), (x + ex, -1.9), (x + 1.0 + ex, -1.2)], 0.6, hex(0x1a1210));
         } else {
             ink.circle(x + ex, -1.4, 0.9, hex(0x1a1210));
@@ -1437,6 +1707,11 @@ fn santa(ink: &mut Ink, p: &Pose) {
     ink.circle(-9.9 - flop, -13.0, 2.3, fur);
     ink.restore();
     // near arm: swings walking, rests on the belly, waves at the sleigh and when clicked
+    if p.act.arm > 0.0 {
+        eating_arm(ink, Deco::Santa, p, (5.0, -27.0), 13.0, 4.4, red, 2.1, boot);
+        ink.restore();
+        return;
+    }
     ink.save();
     ink.translate(5.0, -27.0);
     ink.rotate(lerp(lerp(-0.2 + swing, -0.7, still * 0.6), -2.7 + (p.t * 8.0).sin() * 0.3, p.wave));
@@ -1656,14 +1931,18 @@ fn gingerbread(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     ink.rotate(0.05 * (p.t * 1.4).sin());
     ink.line(-2.2, -6.0, -4.5, -1.0, 4.6, dough);
     ink.line(2.2, -6.0, 4.5, -1.0, 4.6, dough);
-    ink.line(-4.0, -13.0, -9.0, -15.0 + 0.6 * (p.t * 1.4).sin(), 4.4, dough);
+    // the far arm, to its mouth or thrown up
+    let (bx, by) = (-9.0, -15.0 + 0.6 * (p.t * 1.4).sin());
+    let (bx, by) = (lerp(lerp(bx, -3.4, p.act.arm), -8.6, p.act.up), lerp(lerp(by, -14.6, p.act.arm), -19.0, p.act.up));
+    ink.line(-4.0, -13.0, bx, by, 4.4, dough);
     let a = -0.35 + wave * 0.6;
     let (ax, ay) = (4.0 + 5.4 * a.cos(), -13.0 + 5.4 * a.sin() - 1.0);
+    let (ax, ay) = (lerp(lerp(ax, 3.4, p.act.arm), 8.6, p.act.up), lerp(lerp(ay, -14.6, p.act.arm), -19.0, p.act.up));
     ink.line(4.0, -13.0, ax, ay, 4.4, dough);
     ink.ell(0.0, -10.0, 5.6, 6.4, dough);
     ink.circle(0.0, -19.5, 5.2, dough);
     ink.details(true);
-    ink.path(&[(-10.0, -16.4), (-9.0, -14.0), (-8.2, -16.0)], 0.8, icing);
+    ink.path(&[(bx - 1.0, by - 1.4), (bx, by + 1.0), (bx + 0.8, by - 1.0)], 0.8, icing);
     ink.path(&[(ax - 1.0, ay - 1.6), (ax, ay + 0.6), (ax + 0.9, ay - 1.4)], 0.8, icing);
     ink.path(&[(-6.0, -1.8), (-4.6, 0.0), (-3.2, -1.8)], 0.8, icing);
     ink.path(&[(3.2, -1.8), (4.6, 0.0), (6.0, -1.8)], 0.8, icing);
@@ -1672,7 +1951,9 @@ fn gingerbread(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     }
     let ex = p.look * 0.6;
     for x in [-1.8f32, 1.8] {
-        if p.blink {
+        if p.act.joy {
+        feast::happy_eye(ink, x + ex, -20.5, 1.1, hex(0x2a1810));
+    } else if p.blink {
             ink.line(x - 0.7 + ex, -20.5, x + 0.7 + ex, -20.5, 0.5, hex(0x2a1810));
         } else {
             ink.circle(x + ex, -20.5, 0.8, hex(0x2a1810));
@@ -1726,7 +2007,7 @@ fn bunny(ink: &mut Ink, p: &Pose) {
     let squat = p.crouch * 1.5;
     let br = if p.air { 1.0 } else { breath(p, 0.04) };
     // sitting still it twitches its ears, and now and then sits up to look round
-    let up = every(p.t, 8.0, 2.0, p.seed) * (1.0 - air);
+    let up = (every(p.t, 8.0, 2.0, p.seed) * (1.0 - air)).max(p.act.ext * 1.5);
     let twitch = every(p.t, 2.7, 0.25, p.seed + 3);
     ink.save();
     ink.translate(0.0, squat);
@@ -1739,28 +2020,43 @@ fn bunny(ink: &mut Ink, p: &Pose) {
     ink.ell(0.0, -5.5, 7.2, 5.6 - squat * 0.3, fur);
     ink.restore();
     ink.circle(-7.6, -7.4, 2.4, fur);
-    let ear = -0.15 - 0.2 * air + 0.3 * twitch;
+    let ear = -0.15 - 0.2 * air + 0.3 * twitch + p.act.ext * 0.12 * (p.act.t * 25.0).sin();
+    ink.save();
+    p.act.nod(ink, 5.0, -10.6);
     ink.ell_rot(3.0, -17.0, 1.7, 5.2, -0.35 - 0.3 * air, fur);
     ink.ell_rot(5.0, -16.6, 1.7, 5.2, ear, fur);
     ink.circle(5.0, -10.6, 3.9, fur);
-    ink.ell_rot(lerp(4.0, 7.0, air), lerp(-1.2, -3.5, air), 1.5, 1.0, 0.0, fur);
+    ink.restore();
+    if p.act.arm < 0.5 {
+        ink.ell_rot(lerp(4.0, 7.0, air), lerp(-1.2, -3.5, air), 1.5, 1.0, 0.0, fur);
+    }
+    ink.save();
+    p.act.nod(ink, 5.0, -10.6);
     ink.details(true);
     ink.ell_rot(5.1, -16.2, 0.8, 3.8, ear, inner);
     let wig = (p.t * 9.0).sin() * 0.25;
     ink.circle(8.8, -10.2 + wig, 0.75, hex(0xe58a9a));
-    if p.blink {
+    if p.act.joy {
+        feast::happy_eye(ink, 6.4, -11.4, 1.2, hex(0x1d1410));
+    } else if p.blink {
         ink.line(5.6, -11.5, 7.2, -11.5, 0.6, hex(0x1d1410));
     } else {
         ink.circle(6.4 + p.look * 0.3, -11.4, 0.9, hex(0x1d1410));
     }
     ink.details(false);
     ink.restore();
+    ink.restore();
+}
+
+/// The cardinal's head: where it is, and how far it's turned.
+pub fn cardinal_head(p: &Pose) -> (f32, f32, f32) {
+    let peck = if p.air || p.act.on { 0.0 } else { every(p.t, 3.2, 0.9, p.seed) * (p.t * 14.0).sin().abs() * 1.4 };
+    (3.4 + p.act.hx, -8.6 + p.act.hy, p.act.hr + peck * 0.35 + p.look * 0.15 + 0.12 * every(p.t, 4.1, 0.8, p.seed + 7))
 }
 
 fn cardinal(ink: &mut Ink, p: &Pose) {
     let red = hex(0xcc2a2a);
     let dark = shade(red, 0.72);
-    let peck = if p.air { 0.0 } else { every(p.t, 3.2, 0.9, p.seed) * (p.t * 14.0).sin().abs() * 1.4 };
     let flap = if p.flying { (p.phase * TAU).sin() } else if p.air { 0.4 } else { -0.3 + every(p.t, 5.0, 0.35, p.seed + 2) * 0.8 };
     let tilt = if p.flying { 0.0 } else { -0.25 * p.climb };
     let bob = if p.air { 0.0 } else { (p.t * 3.0).sin() * 0.6 };
@@ -1774,18 +2070,27 @@ fn cardinal(ink: &mut Ink, p: &Pose) {
     if p.flying {
         ink.ell_rot(0.5, -8.0 - flap * 2.0, 4.6, 1.8, -0.6 - flap * 0.9, dark);
     }
-    ink.ell(0.0, -5.6, 4.8, 3.7, red);
+    ink.ell(0.9 * p.act.belly * 4.0, -5.6 - 3.0 * p.act.belly, 4.8 * (1.0 + p.act.belly), 3.7 * (1.0 + p.act.belly * 1.4), red);
     ink.save();
-    ink.translate(3.4, -8.6);
-    ink.rotate(peck * 0.35 + p.look * 0.15 + 0.12 * every(p.t, 4.1, 0.8, p.seed + 7));
+    let (hx, hy, hr) = cardinal_head(p);
+    ink.translate(hx, hy);
+    ink.rotate(hr);
     ink.circle(0.0, 0.0, 2.9, red);
     ink.poly(&[(-1.2, -2.2), (-2.6, -5.4), (0.9, -2.5)], red);
     ink.details(true);
     ink.ell(1.7, 0.4, 1.5, 1.2, hex(0x1b1416));
     ink.details(false);
-    ink.poly(&[(2.3, -0.5), (5.0, 0.4), (2.3, 1.3)], hex(0xf2a03a));
+    if p.act.open > 0.05 {
+        let o = p.act.open;
+        ink.poly(&[(2.3, -0.7), (5.0, -0.2 - 1.5 * o), (2.5, 0.6)], hex(0xf2a03a));
+        ink.poly(&[(2.4, 0.4), (4.5, 0.9 + 1.5 * o), (2.2, 1.5)], hex(0xdd8a2a));
+    } else {
+        ink.poly(&[(2.3, -0.5), (5.0, 0.4), (2.3, 1.3)], hex(0xf2a03a));
+    }
     ink.details(true);
-    if p.blink {
+    if p.act.joy {
+        feast::happy_eye(ink, 1.0, -0.6, 0.8, hex(0x0d0a0a));
+    } else if p.blink {
         ink.line(0.5, -0.6, 1.5, -0.6, 0.4, hex(0x0d0a0a));
     } else {
         ink.circle(1.0, -0.6, 0.55, hex(0x0d0a0a));
@@ -1840,10 +2145,11 @@ fn penguin(ink: &mut Ink, p: &Pose, _pal: &[Rgba]) {
     let white = hex(0xfafafa);
     let orange = hex(0xf09a2a);
     let still = 1.0 - p.moving;
-    let rock = (p.phase * TAU).sin() * 0.14 * p.moving + 0.04 * (p.t * 1.3).sin() * still;
+    let rock = (p.phase * TAU).sin() * 0.14 * p.moving + if p.act.on { 0.0 } else { 0.04 * (p.t * 1.3).sin() * still };
     let step = (p.phase * TAU).sin() * p.moving;
     // flaps now and then, and when clicked
     let flap = if p.air { 0.9 } else if p.poked < 1.2 { (p.poked * 20.0).sin() * 0.5 + 0.5 } else { every(p.t, 6.0, 0.6, p.seed) * ((p.t * 22.0).sin() * 0.4 + 0.5) };
+    let flap = flap.max(p.act.up * 1.5);
     let br = breath(p, 0.025);
     ink.ell(-0.5 + step * 1.6, -0.8 - step.max(0.0) * 1.2, 3.2, 1.1, orange);
     ink.ell(3.0 - step * 1.6, -0.8 - (-step).max(0.0) * 1.2, 3.2, 1.1, orange);
@@ -1855,13 +2161,22 @@ fn penguin(ink: &mut Ink, p: &Pose, _pal: &[Rgba]) {
     ink.save();
     ink.translate(1.2, -19.0);
     ink.rotate(p.look * 0.12 + 0.1 * every(p.t, 5.3, 1.5, p.seed + 4));
+    p.act.nod(ink, 0.0, 0.0);
     ink.circle(0.0, 0.0, 5.2, black);
     ink.details(true);
     ink.ell(2.0, 0.5, 2.4, 2.6, white);
     ink.details(false);
-    ink.poly(&[(4.4, -0.6), (8.0, 0.4), (4.4, 1.6)], orange);
+    if p.act.open > 0.05 {
+        let o = p.act.open;
+        ink.poly(&[(4.2, -0.9), (8.0, -0.4 - 2.2 * o), (4.8, 0.7)], orange);
+        ink.poly(&[(4.6, 0.5), (7.6, 0.8 + 2.4 * o), (4.0, 1.9)], shade(orange, 0.85));
+    } else {
+        ink.poly(&[(4.4, -0.6), (8.0, 0.4), (4.4, 1.6)], orange);
+    }
     ink.details(true);
-    if p.blink {
+    if p.act.joy {
+        feast::happy_eye(ink, 2.7, -1.4, 1.1, hex(0x0a0a0a));
+    } else if p.blink {
         ink.line(1.8, -1.4, 3.4, -1.4, 0.6, hex(0x0a0a0a));
     } else {
         ink.circle(2.6 + p.look * 0.3, -1.4, 0.8, hex(0x0a0a0a));
@@ -1871,6 +2186,12 @@ fn penguin(ink: &mut Ink, p: &Pose, _pal: &[Rgba]) {
     ink.restore();
     ink.details(true);
     ink.ell(2.0, -9.0, 4.6, 8.4, white);
+    if p.act.gulp > 0.0 && p.act.gulp < 1.0 {
+        // you can see it go down
+        let g = p.act.gulp;
+        ink.ell(3.4, -16.0 + 10.0 * g, 4.4, 2.6 * (g * PI).sin(), white);
+        ink.ell(3.8, -14.6 + 10.0 * g, 3.0, 0.7, alpha(hex(0xb8c4d2), (g * PI).sin()));
+    }
     ink.details(false);
     let sc = hex(crate::trinkets::pick(p, &crate::trinkets::PENGUIN_SCARF));
     ink.ell(1.0, -14.6, 5.8, 1.6, sc);
@@ -1909,15 +2230,16 @@ fn ginger_house(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     ink.path(&[(6.0, -1.0), (9.0, -2.5), (12.0, -1.0), (15.0, -2.5), (18.0, -1.0)], 1.0, icing);
     // sweets on the roof
     for k in 0..6u32 {
-        let s = (k as f32 + 0.5) / 6.0;
-        let side = if k % 2 == 0 { -1.0 } else { 1.0 };
-        let x = side * (3.0 + s * 15.0);
-        let y = -24.0 - (1.0 - (x.abs() / 22.5)) * 18.0;
-        ink.circle(x, y, 1.4, pc(pal, k + p.seed));
+        let (x, y) = feast::roof_sweet(k);
+        if !feast::gone(p.taken, k as usize) {
+            ink.circle(x, y, 1.4, pc(pal, p.seed.wrapping_add(k)));
+        }
     }
     ink.details(false);
-    for (k, x) in [-15.5f32, -9.5, 9.5, 15.5].iter().enumerate() {
-        ink.ell(*x, -1.4, 2.2, 1.8, pc(pal, k as u32 + 1));
+    for (k, x) in feast::BASE_SWEETS.iter().enumerate() {
+        if !feast::gone(p.taken, 6 + k) {
+            ink.ell(*x, -1.4, 2.2, 1.8, pc(pal, k as u32 + 1));
+        }
     }
     for wx in [-10.5f32, 10.5] {
         ink.glow(wx, -14.8, 9.0, hex(0xffc35a), 0.5 * f);
@@ -1929,14 +2251,24 @@ fn owl(ink: &mut Ink, p: &Pose) {
     let speck = hex(0x6b6458);
     ink.rect(-2.6, -28.0, 5.2, 28.0, 1.0, hex(WOOD));
     cap(ink, 0.0, -28.0, 4.0, 1.2);
+    ink.xf = ink.xf.then(&grown(Deco::Owl, p));
     let hoot = if p.poked < 1.0 { (p.poked * PI).sin() } else { 0.0 };
     // a ruffle of its feathers now and then, and slow breathing
     let ruffle = every(p.t, 11.0, 0.6, p.seed) * (p.t * 30.0).sin().abs();
     let br = breath(p, 0.02);
     ink.save();
     ink.translate(0.0, -29.0);
-    ink.scale(1.0 + 0.08 * hoot + 0.07 * ruffle, (1.0 + 0.06 * hoot) * br);
+    for s in [-1.0f32, 1.0] {
+        // wings out, when it's pleased
+        if p.act.up > 0.02 {
+            ink.ell_rot(s * (5.0 + 3.6 * p.act.up), -10.5 - 2.5 * p.act.up, 3.0, 6.4, s * (0.2 + 1.1 * p.act.up), shade(feather, 0.94));
+        }
+    }
+    ink.scale(1.0 + 0.08 * hoot + 0.07 * ruffle + p.act.belly, (1.0 + 0.06 * hoot) * br);
     ink.ell(0.0, -8.0, 6.8, 8.6, feather);
+    if p.act.gulp > 0.0 && p.act.gulp < 1.0 {
+        ink.ell(0.0, -14.0 + 9.0 * p.act.gulp, 7.2 * (0.8 + 0.25 * (p.act.gulp * PI).sin()), 3.0, feather);
+    }
     ink.details(true);
     for k in 0..7u32 {
         let x = (hash(p.seed, 30 + k) - 0.5) * 8.0;
@@ -1946,19 +2278,38 @@ fn owl(ink: &mut Ink, p: &Pose) {
     ink.details(false);
     ink.line(-1.6, -0.4, -1.8, 0.8, 0.8, hex(0x8a8070));
     ink.line(1.6, -0.4, 1.8, 0.8, 0.8, hex(0x8a8070));
-    let lx = p.look.clamp(-1.0, 1.0) * 2.6;
+    // its face goes round to the back of its head, and comes round the other side
+    let round = p.act.ext;
+    let away = round.cos() < 0.12;
+    let lx = p.look.clamp(-1.0, 1.0) * 2.6 + round.sin() * 5.4;
+    let thin = if round == 0.0 { 1.0 } else { round.cos().abs().max(0.35) };
     // and a curious head tilt
     let tilt = 0.25 * every(p.t, 7.0, 2.0, p.seed + 5);
     ink.save();
     ink.translate(0.0, -19.0 + hoot * 0.8);
     ink.rotate(tilt);
+    p.act.nod(ink, 0.0, 0.0);
     ink.circle(0.0, 0.0, 6.2, feather);
     ink.poly(&[(-5.6, -2.5), (-4.6, -7.0), (-2.6, -4.6)], feather);
     ink.poly(&[(5.6, -2.5), (4.6, -7.0), (2.6, -4.6)], feather);
     ink.details(true);
+    if away {
+        // the back of its head
+        for k in 0..5u32 {
+            let (x, y) = ((hash(k, 5) - 0.5) * 8.0, (hash(k, 6) - 0.5) * 7.0);
+            ink.path(&[(x - 0.9, y), (x, y + 0.6), (x + 0.9, y)], 0.6, speck);
+        }
+        ink.details(false);
+        ink.restore();
+        ink.restore();
+        return;
+    }
     for s in [-1.0f32, 1.0] {
-        let ex = lx + s * 2.5;
-        if p.blink {
+        let ex = lx + s * 2.5 * thin;
+        if p.act.joy && s > 0.0 {
+            // a wink
+            feast::happy_eye(ink, ex, -0.5, 1.9, hex(0x3a3020));
+        } else if p.blink {
             ink.line(ex - 1.6, -0.5, ex + 1.6, -0.5, 0.7, hex(0x3a3020));
         } else {
             ink.circle(ex, -0.5, 2.1, hex(0xf2c230));
@@ -1966,7 +2317,12 @@ fn owl(ink: &mut Ink, p: &Pose) {
             ink.circle(ex + 0.6, -1.2, 0.4, hex(0xffffff));
         }
     }
-    ink.poly(&[(lx - 0.9, 1.0), (lx + 0.9, 1.0), (lx, 3.0)], hex(0x3a3328));
+    let o = p.act.open;
+    if o > 0.05 {
+        ink.ell(lx, 2.2 + o, 1.3, 1.0 + 1.3 * o, hex(0x5a1e1a));
+        ink.poly(&[(lx - 0.7, 2.6 + 2.0 * o), (lx + 0.7, 2.6 + 2.0 * o), (lx, 3.6 + 2.2 * o)], hex(0x3a3328));
+    }
+    ink.poly(&[(lx - 0.9, 1.0 - o), (lx + 0.9, 1.0 - o), (lx, 3.0 - o * 0.8)], hex(0x3a3328));
     ink.details(false);
     ink.restore();
     ink.restore();

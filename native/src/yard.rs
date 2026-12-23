@@ -16,6 +16,7 @@ use crate::advent::{self, Find, Item};
 use crate::anim::hash;
 use crate::config::Snow;
 use crate::critter::{self, Breed};
+use crate::feast;
 use crate::gfx::Gpu;
 use crate::ink::{alpha, hex, lerp, mix, pop, shade, smoothstep, Ink, Rgba, Spring, Xf};
 use crate::sleigh;
@@ -86,6 +87,36 @@ struct SavedThing {
     seed: u32,
     /// hung on, stood on or worn by something else
     on: Option<decor::Mount>,
+    /// which bits of food have been pulled off it, and how big it is (0: its usual size)
+    taken: u16,
+    size: f32,
+    /// a bit of food pulled off something: which (`kind` is then a pear, for versions
+    /// from before there were any)
+    piece: Option<u8>,
+}
+
+impl SavedThing {
+    fn deco(&self) -> Deco {
+        Deco::from_u8(self.piece.unwrap_or(self.kind))
+    }
+}
+
+/// A thing's kind as it's saved: (`kind`, `piece`).
+fn save_kind(d: Deco) -> (u8, Option<u8>) {
+    if d.is_piece() {
+        (Deco::Pear.to_u8(), Some(d.to_u8()))
+    } else {
+        (d.to_u8(), None)
+    }
+}
+
+/// A saved size (0 from before they were saved).
+fn sized(v: f32) -> f32 {
+    if v > 0.05 {
+        v.min(feast::BIGGEST)
+    } else {
+        1.0
+    }
 }
 
 /// The regular schedule uses one clock: time is cut into windows of this many seconds
@@ -141,6 +172,8 @@ struct SavedPet {
     seed: u32,
     /// sitting on, or hanging from, something else (a present by its place in the list)
     sit: Option<decor::Mount>,
+    /// how big it's grown (0: its usual size)
+    size: f32,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -181,6 +214,16 @@ struct SavedGift {
 struct Packed {
     id: u32,
     content: Content,
+    /// as in `SavedThing`
+    #[serde(default)]
+    taken: u16,
+    #[serde(default)]
+    size: f32,
+    #[serde(default)]
+    piece: Option<u8>,
+    /// other food put where its own was pulled off, gone in with it
+    #[serde(default)]
+    food: Vec<SavedThing>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -197,11 +240,22 @@ pub struct BoxTile {
 }
 
 impl Packed {
+    fn new(id: u32, content: Content) -> Packed {
+        Packed { id, content, taken: 0, size: 0.0, piece: None, food: Vec::new() }
+    }
+    /// What a find in here is.
+    fn item(&self) -> Option<&'static Item> {
+        match (self.piece, &self.content) {
+            (Some(d), _) => advent::thing(Deco::from_u8(d)),
+            (None, Content::Find(key, _)) => advent::by_key(key),
+            _ => None,
+        }
+    }
     fn tile(&self) -> Option<BoxTile> {
         let (name, art) = match &self.content {
-            Content::Find(key, seed) => {
-                let item = advent::by_key(key)?;
-                (item.name, Some((item.find, crate::album::Look { seed: Some(*seed), ..Default::default() })))
+            Content::Find(_, seed) => {
+                let item = self.item()?;
+                (item.name, Some((item.find, crate::album::Look { seed: Some(*seed), taken: self.taken, ..Default::default() })))
             }
             Content::Snowman(r, parts) => ("Snowman", Some((Find::Snowman, crate::album::Look {
                 snowman: Some((*r, *parts)), ..Default::default()
@@ -323,8 +377,8 @@ impl Saved {
             }
         }
         for t in &self.things {
-            let d = Deco::from_u8(t.kind);
-            if d.colors() > 1 {
+            let d = t.deco();
+            if d.colors() > 1 && !d.is_piece() {
                 if let Some(item) = advent::all().find(|it| it.find == Find::Thing(d) && self.found.iter().any(|key| key == it.key)) {
                     record_color(&mut self.found_colors, item.key, t.seed % d.colors());
                 }
@@ -632,7 +686,8 @@ impl Shared {
     /// The limit is on and the yard holds as much as it's allowed to.
     fn full(&self) -> bool {
         let s = &self.saved;
-        self.limit && s.things.len() + s.critters.len() + s.snowmen.len() >= crate::config::YARD_LIMIT
+        // (loose bits of food don't count: they were there already)
+        self.limit && s.things.iter().filter(|t| t.piece.is_none()).count() + s.critters.len() + s.snowmen.len() >= crate::config::YARD_LIMIT
     }
 
     /// True once after the yard limit blocked an addition.
@@ -735,6 +790,10 @@ pub struct Win {
     hover: Option<Target>,
     /// a snowman or an animal picked up with the mouse
     drag: Option<Drag>,
+    /// a bit of food under the cursor that dragging would pull off: where, how big
+    part_hover: Option<((f32, f32), f32)>,
+    /// Alt has been seen held during this drag
+    alt_seen: bool,
     click_through: bool,
     poofs: Vec<Poof>,
     /// something is moving: the snow clock should run at full rate
@@ -761,6 +820,8 @@ impl Win {
             cv: (0.0, 0.0),
             hover: None,
             drag: None,
+            part_hover: None,
+            alt_seen: false,
             click_through: true,
             poofs: Vec::new(),
             lively: false,
@@ -787,6 +848,8 @@ struct Drag {
     off: (f32, f32),
     from: (f32, f32),
     moved: bool,
+    /// grabbed by this bit of food on it, which comes off once it's dragged
+    part: Option<feast::Part>,
 }
 
 impl Drag {
@@ -836,9 +899,19 @@ struct Man {
     air: bool,
     /// sitting on, or hanging from, something else (`play`)
     on: Option<decor::Mount>,
+    /// eating this; and how many times bigger it's still to grow for it
+    meal: Option<feast::Meal>,
+    swell: f32,
+    /// food's being held up to it
+    offered: bool,
+    /// this monitor's scale (its size is in px)
+    sc: f32,
 }
 
 impl Man {
+    fn would_eat(&self) -> bool {
+        self.alive() && self.born >= 1.0 && !self.held && !self.air && self.meal.is_none_or(|m| m.t > feast::GULP + 0.6)
+    }
     fn new(id: u32, x: f32, r: [f32; 3], parts: snowman::Parts, rng: &mut Rng) -> Man {
         Man {
             id,
@@ -877,6 +950,10 @@ impl Man {
             vy: 0.0,
             air: false,
             on: None,
+            meal: None,
+            swell: 1.0,
+            offered: false,
+            sc: 1.0,
         }
     }
     fn rect(&self) -> [f32; 4] {
@@ -980,9 +1057,24 @@ struct Pet {
     /// sitting on, or hanging from, something else (`play`), and tipped this far
     on: Option<decor::Mount>,
     rot: f32,
+    /// how big it's grown, times its usual size, and `grow` following that
+    size: f32,
+    grow: Spring,
+    /// eating this
+    meal: Option<feast::Meal>,
+    /// food's being held up to it: its mouth opens
+    offered: bool,
+    hope: Spring,
 }
 
 impl Pet {
+    fn set_size(&mut self, size: f32) {
+        self.size = size;
+        self.grow = Spring::new(size);
+    }
+    fn would_eat(&self) -> bool {
+        !self.held && !self.feet.busy() && self.meal.is_none_or(|m| m.t > feast::GULP + 0.6)
+    }
     fn new(id: u32, breed: Breed, seed: u32, x: f32, rng: &mut Rng) -> Pet {
         Pet {
             id,
@@ -1017,6 +1109,11 @@ impl Pet {
             held: false,
             on: None,
             rot: 0.0,
+            size: 1.0,
+            grow: Spring::new(1.0),
+            meal: None,
+            offered: false,
+            hope: Spring::default(),
         }
     }
     /// What its legs can do, at this monitor's scale.
@@ -1027,7 +1124,7 @@ impl Pet {
         Legs { half: self.breed.half_len() * unit, step: tall * 0.45, jump: (tall * 2.2).max(70.0 * sc), sink: 1.5 * unit, top_speed: self.breed.run_speed() * unit * 1.3 }
     }
     fn size(&self) -> f32 {
-        Pet::size_of(self.breed)
+        Pet::size_of(self.breed) * self.grow.x.max(0.05)
     }
     fn size_of(b: Breed) -> f32 {
         match b {
@@ -1207,7 +1304,9 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     for t in &saved.things {
         let wi = t.mon.min(last);
         let (w, sc) = dims[wi];
-        let mut thing = Thing::new(t.id, Deco::from_u8(t.kind), t.seed, (t.x * w).clamp(30.0 * sc, w - 30.0 * sc));
+        let mut thing = Thing::new(t.id, t.deco(), t.seed, (t.x * w).clamp(30.0 * sc, w - 30.0 * sc));
+        thing.taken = t.taken;
+        thing.set_size(sized(t.size));
         thing.on = back(t.on, wi);
         yards[wi].things.push(thing);
     }
@@ -1216,6 +1315,7 @@ pub fn restore(sh: &mut Shared, yards: &mut [&mut Win], dims: &[(f32, f32)], pri
     for p in &saved.critters {
         let x = (0.1 + 0.8 * sh.rng.next()) * w;
         let mut pet = Pet::new(p.id, Breed::from_u8(p.breed), p.seed, x.max(40.0 * sc), &mut sh.rng);
+        pet.set_size(sized(p.size));
         pet.on = back(p.sit, pw);
         yards[pw].pets.push(pet);
     }
@@ -1246,17 +1346,19 @@ pub fn snapshot(sh: &mut Shared, yards: &[&Win], dims: &[(f32, f32)]) {
             if m.melting {
                 continue;
             }
-            snowmen.push(SavedMan { id: m.id, mon: wi, x: m.x / w, r: [m.r[0] / sc, m.r[1] / sc, m.r[2] / sc], parts: m.parts, sit: keep(m.on) });
+            snowmen.push(SavedMan { id: m.id, mon: wi, x: m.x / w, r: m.r.map(|r| r * m.swell / sc), parts: m.parts, sit: keep(m.on) });
         }
         for g in &kept {
             gifts.push(SavedGift { mon: wi, x: g.x / w, find: g.find.map(|i| i.key.to_string()).unwrap_or_default(), rarity: g.rarity, seed: g.seed, w: g.w / sc, cap: g.cap, under: None, sit: keep(g.on) });
         }
         for t in y.things.iter().filter(|t| !y.play.staged(Target::Thing(t.id))) {
-            things.push(SavedThing { id: t.id, mon: wi, x: t.x / w, kind: t.kind.to_u8(), seed: t.seed, on: keep(t.on) });
+            let (kind, piece) = save_kind(t.kind);
+            things.push(SavedThing { id: t.id, mon: wi, x: t.x / w, kind, seed: t.seed, on: keep(t.on), taken: t.taken, size: t.size, piece });
         }
         for p in &y.pets {
             if let Some(c) = critters.iter_mut().find(|c| c.id == p.id) {
                 c.sit = keep(p.on);
+                c.size = p.size;
             }
         }
     }
@@ -1518,13 +1620,13 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
     step_men(sh, y, pile, puffs, &mut rng, c, &mut lively);
     step_gifts(sh, y, pile, puffs, &mut rng, c, &mut lively);
     reveal::step(sh, y, pile, &mut rng, c, &mut lively);
-    step_pets(y, pile, &mut rng, c, &mut lively);
+    step_pets(sh, y, pile, &mut rng, c, &mut lively);
     step_things(sh, y, pile, puffs, &mut rng, c, &mut lively);
     play::step(sh, y, pile, puffs, &mut rng, c, &mut lively);
     step_bits(sh, y, pile, &mut rng, c, &mut lively);
     hover_and_click(sh, y, &mut rng, c);
 
-    y.lively = lively;
+    y.lively = lively || y.part_hover.is_some();
     sh.rng = rng;
 }
 
@@ -1537,8 +1639,30 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
     let ev_scale = if sh.fast { 0.2 } else { 1.0 };
     let mut started_wave: Vec<f32> = Vec::new();
     let mut thumps: Vec<(f32, f32, f32)> = Vec::new();
+    let mut fed: Vec<u32> = Vec::new();
     for m in y.men.iter_mut() {
         m.age += dt;
+        m.sc = sc;
+        let mut chewing = false;
+        if let Some(meal) = &mut m.meal {
+            *lively = true;
+            if meal.step(dt) {
+                m.pop.kick(-90.0 * sc);
+                fed.push(m.id);
+            }
+            chewing = meal.t < feast::GULP;
+            if meal.t >= feast::LEN {
+                m.meal = None;
+            }
+            m.next_event = m.next_event.max(2.0);
+        }
+        if m.swell != 1.0 && !chewing {
+            // getting bigger
+            *lively = true;
+            let k = if (m.swell - 1.0).abs() < 0.002 { m.swell } else { m.swell.powf(1.0 - (-dt * 7.0).exp()) };
+            m.r = m.r.map(|r| r * k);
+            m.swell = if k == m.swell { 1.0 } else { m.swell / k };
+        }
         let surf = pile.support_y(m.x - m.r[0] * 0.5, m.x + m.r[0] * 0.5);
         let d = pile.depth_at(m.x);
         let base = surf + (d * 0.5).min(m.r[0] * 0.28);
@@ -1651,7 +1775,8 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
                 m.cross_for = 1.6;
             }
         }
-        let mut oh = 0.0;
+        let mut oh = if m.offered { 1.0 } else { 0.0 };
+        *lively |= m.offered;
         let mut tilt = 0.035 * (y.t * 0.55 + m.parts.seed as f32 * 0.01).sin();
         if m.sneeze >= 0.0 {
             *lively = true;
@@ -1714,6 +1839,9 @@ fn step_men(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>
                 pile.heap(m.x, vol * (m.melt - before), m.r[0] * 1.4, c.s.pile_depth * sc * 1.2);
             }
         }
+    }
+    for id in fed {
+        swallowed(sh, y, Target::Man(id), rng, sc);
     }
     for (x, r, force) in thumps {
         thump(pile, puffs, &mut y.bits, rng, c, x, r * 0.8, r * 0.2 * force, force);
@@ -1931,23 +2059,42 @@ fn remove_target(sh: &mut Shared, y: &mut Win, target: Target) {
 }
 
 pub fn trash_dragged(sh: &mut Shared, y: &mut Win, point: (f32, f32), sc: f32, slot: usize) -> bool {
-    let Some(drag) = y.drag.filter(|drag| drag.moved_to(point, sc)) else { return false };
+    let Some(mut drag) = y.drag.filter(|drag| drag.moved_to(point, sc)) else { return false };
+    if drag.part.is_some() {
+        let mut rng = Rng(sh.rng.0);
+        pull_off(sh, y, &mut drag, &mut rng, sc);
+        sh.rng = rng;
+        y.drag = Some(drag);
+    }
+    let (mut taken, mut size, mut piece) = (0, 0.0, None);
     let content = match drag.target {
         Target::Thing(id) => y.things.iter().find(|t| t.id == id).and_then(|t| {
-            advent::all().find(|it| it.find == Find::Thing(t.kind)).map(|it| Content::Find(it.key.into(), t.seed))
+            (taken, size, piece) = (t.taken, t.size, save_kind(t.kind).1);
+            // (a bit of food goes in as a pear, for versions from before there were any)
+            advent::thing(if piece.is_some() { Deco::Pear } else { t.kind }).map(|it| Content::Find(it.key.into(), t.seed))
         }),
         Target::Pet(id) => y.pets.iter().find(|p| p.id == id).and_then(|p| {
+            size = p.size;
             advent::all().find(|it| it.find == Find::Pet(p.breed)).map(|it| Content::Find(it.key.into(), p.seed))
         }),
-        Target::Man(id) => y.men.iter().find(|m| m.id == id).map(|m| Content::Snowman(m.r.map(|r| r / sc), m.parts)),
+        Target::Man(id) => y.men.iter().find(|m| m.id == id).map(|m| Content::Snowman(m.r.map(|r| r * m.swell / sc), m.parts)),
         Target::Gift(id) => y.gifts.iter().find(|g| g.id == id).map(|g| Content::Present(SavedGift {
             find: g.find.map(|i| i.key.into()).unwrap_or_default(), rarity: g.rarity,
             seed: g.seed, w: g.w / sc, cap: g.cap, ..Default::default()
         })),
     };
     let Some(content) = content else { return false };
+    let mut food = Vec::new();
+    if let Target::Thing(host) = drag.target {
+        y.things.retain(|t| {
+            let Some(on) = t.on.filter(|m| !t.held && m.kind == 0 && m.to == host && m.spot >= play::SLOT) else { return true };
+            let (kind, piece) = save_kind(t.kind);
+            food.push(SavedThing { id: t.id, kind, piece, seed: t.seed, taken: t.taken, size: t.size, on: Some(on), ..Default::default() });
+            false
+        });
+    }
     let id = sh.id();
-    sh.saved.packed.insert(slot.min(sh.saved.packed.len()), Packed { id, content });
+    sh.saved.packed.insert(slot.min(sh.saved.packed.len()), Packed { taken, size, piece, food, ..Packed::new(id, content) });
     remove_target(sh, y, drag.target);
     y.hover = None;
     true
@@ -1989,23 +2136,27 @@ impl BoxDrag {
         let packed = sh.saved.packed.iter().find(|p| p.id == id)?;
         let mut rng = Rng(sh.rng.0);
         let (figure, height) = match &packed.content {
-            Content::Find(key, seed) => {
-                let find = advent::all().find(|it| it.key == key)?.find;
+            Content::Find(_, seed) => {
+                let find = packed.item()?.find;
+                let size = sized(packed.size);
                 let figure = match find {
                     Find::Thing(d) => {
                         let mut t = Thing::new(id, d, *seed, 0.0);
                         t.held = true;
+                        t.taken = packed.taken;
+                        t.set_size(size);
                         Figure::Thing(t)
                     }
                     Find::Pet(b) => {
                         let mut p = Pet::new(id, b, *seed, 0.0, &mut rng);
                         p.held = true;
                         p.happy = 1.0;
+                        p.set_size(size);
                         Figure::Pet(p)
                     }
                     Find::Snowman => return None,
                 };
-                (figure, find_size(find).1 * scale)
+                (figure, find_size(find).1 * scale * size)
             }
             Content::Snowman(r, parts) => {
                 let mut m = Man::new(id, 0.0, r.map(|v| v * scale), *parts, &mut rng);
@@ -2062,7 +2213,8 @@ impl BoxDrag {
 
     pub fn release(self, sh: &mut Shared, y: &mut Win, width: f32, pointer: (f32, f32)) -> bool {
         let Some(i) = sh.saved.packed.iter().position(|p| p.id == self.id) else { return false };
-        if !matches!(self.figure, Figure::Gift(_)) && sh.full() {
+        let free = matches!(&self.figure, Figure::Gift(_)) || matches!(&self.figure, Figure::Thing(t) if t.kind.is_piece());
+        if !free && sh.full() {
             sh.want_limit_help = true;
             return false;
         }
@@ -2071,6 +2223,10 @@ impl BoxDrag {
         let x = |half: f32| {
             let margin = half.min(width * 0.5);
             pointer.0.clamp(margin, width - margin)
+        };
+        let host = match &self.figure {
+            Figure::Thing(t) => Some(t.id),
+            _ => None,
         };
         match self.figure {
             Figure::Thing(mut t) => {
@@ -2084,7 +2240,7 @@ impl BoxDrag {
                 p.y = bottom;
                 p.held = false;
                 p.feet.launch(&mut p.vx, 0.0, 0.0);
-                sh.saved.critters.push(SavedPet { id: p.id, breed: p.breed.to_u8(), seed: p.seed, sit: None });
+                sh.saved.critters.push(SavedPet { id: p.id, breed: p.breed.to_u8(), seed: p.seed, sit: None, size: p.size });
                 y.pets.push(p);
             }
             Figure::Man(mut m) => {
@@ -2099,7 +2255,19 @@ impl BoxDrag {
                 y.gifts.push(g);
             }
         }
-        sh.saved.packed.remove(i);
+        let packed = sh.saved.packed.remove(i);
+        // and whatever was put in the places of its own food, back in them
+        if let (Some(host), false) = (host, packed.food.is_empty()) {
+            for f in packed.food {
+                let Some(on) = f.on else { continue };
+                let mut t = Thing::new(sh.id(), f.deco(), f.seed, pointer.0);
+                t.y = bottom;
+                t.taken = f.taken;
+                t.set_size(sized(f.size));
+                t.on = Some(decor::Mount { to: host, ..on });
+                y.things.push(t);
+            }
+        }
         sh.save_due = true;
         true
     }
@@ -2125,7 +2293,7 @@ pub fn inventory() -> Option<Inventory> {
 
 impl Saved {
     fn into_inventory(self) -> Inventory {
-        let total = self.things.len() + self.critters.len() + self.snowmen.len();
+        let total = self.things.iter().filter(|t| t.piece.is_none()).count() + self.critters.len() + self.snowmen.len();
         let packed = self.packed.iter().filter_map(Packed::tile).collect();
         Inventory { found: self.found, colors: self.found_colors, total, packed }
     }
@@ -2231,7 +2399,7 @@ mod inventory_tests {
         sh.check_trees([&a, &b].into_iter());
         assert_ne!(sh.open_find(Some(tree), &mut rng).key, "tree");
         b.things.clear();
-        sh.saved.packed.push(Packed { id: 1, content: Content::Find("tree".into(), 2) });
+        sh.saved.packed.push(Packed::new(1, Content::Find("tree".into(), 2)));
         sh.check_trees([&a, &b].into_iter());
         for _ in 0..100 {
             assert_ne!(sh.open_find(None, &mut rng).key, "tree");
@@ -2283,7 +2451,7 @@ mod inventory_tests {
         sh.discover("candycane");
         assert!(!place(&mut sh, &mut y, 1.0, 900.0, 100.0, 1));
         for id in [1, 2] {
-            sh.saved.packed.push(Packed { id, content: Content::Find("candycane".into(), 41) });
+            sh.saved.packed.push(Packed::new(id, Content::Find("candycane".into(), 41)));
         }
         sh.saved.upgrade();
         let tiles = sh.saved.clone().into_inventory().packed;
@@ -2301,7 +2469,7 @@ mod inventory_tests {
     fn carry_keeps_ticket_until_release_and_falls_from_the_pointer() {
         let mut sh = Shared::new();
         sh.saved = Saved::default();
-        sh.saved.packed.push(Packed { id: 10, content: Content::Find("teddy".into(), 123) });
+        sh.saved.packed.push(Packed::new(10, Content::Find("teddy".into(), 123)));
         sh.saved.upgrade();
         let mut y = Win::new();
         {
@@ -2332,7 +2500,7 @@ mod inventory_tests {
         y.men.push(m);
         begin_drag(&mut y, (200.0, 500.0 - r[0] * 2.0), 2.0);
         for id in [10, 11] {
-            sh.saved.packed.push(Packed { id, content: Content::Find("ornament".into(), 41) });
+            sh.saved.packed.push(Packed::new(id, Content::Find("ornament".into(), 41)));
         }
         assert!(trash_dragged(&mut sh, &mut y, (100.0, 50.0), 2.0, 1));
         snapshot(&mut sh, &[&y], &[(900.0, 2.0)]);
@@ -2381,6 +2549,340 @@ mod inventory_tests {
     }
 
     #[test]
+    fn a_pear_comes_off_the_tree_grows_and_goes_back() {
+        let mut sh = Shared::new();
+        sh.saved = Saved { next_id: 50, ..Saved::default() };
+        let mut y = Win::new();
+        let mut rng = Rng(3);
+        let mut tree = Thing::new(1, Deco::Partridge, 5, 300.0);
+        tree.y = 500.0;
+        y.things.push(tree);
+        let pear = feast::parts(Deco::Partridge, 5, 0, 0)[1];
+        let at = y.things[0].xf(1.0, (300.0, 500.0)).apply(pear.x, pear.y);
+        // grabbing the trunk takes the whole thing; a pear, just that
+        begin_drag(&mut y, (300.0, 497.0), 1.0);
+        assert!(y.drag.take().unwrap().part.is_none());
+        begin_drag(&mut y, at, 1.0);
+        let mut d = y.drag.unwrap();
+        assert_eq!(d.part.unwrap().bit, 1);
+        pull_off(&mut sh, &mut y, &mut d, &mut rng, 1.0);
+        assert_eq!(y.things[0].taken, 0b10);
+        let food = &mut y.things[1];
+        assert_eq!((food.kind, Target::Thing(food.id)), (Deco::Pear, d.target));
+        let small = food.unit(1.0);
+        food.grow_from(1.0);
+        assert!(food.unit(1.0) > small * 1.2);
+        // held over the tree with Ctrl: back where it was, and part of it again
+        (food.x, food.y) = (at.0 + 5.0, at.1 + 12.0);
+        assert!(play::candidate(&y, d.target, 1.0, false).is_none());
+        let snap = play::candidate(&y, d.target, 1.0, true).unwrap();
+        assert_eq!((snap.to, snap.spot), (1, play::SLOT));
+        // something else to eat goes there too, shrunk to fit, and stays itself
+        let mut cookie = Thing::new(9, Deco::Cookie, 0, at.0);
+        cookie.y = at.1 + 5.0;
+        y.things.push(cookie);
+        play::attach(&mut y, Target::Thing(9), snap, &mut rng, &[], 1.0);
+        for _ in 0..60 {
+            play::settle_for_test(&mut y, &mut rng);
+        }
+        assert_eq!((y.things.len(), y.things[0].taken), (3, 0b10));
+        assert!(y.things[2].place.k < 0.95);
+        y.things.pop();
+        play::attach(&mut y, d.target, snap, &mut rng, &[], 1.0);
+        for _ in 0..60 {
+            play::settle_for_test(&mut y, &mut rng);
+        }
+        assert_eq!((y.things.len(), y.things[0].taken), (1, 0));
+    }
+
+    #[test]
+    fn everyone_can_be_fed_and_grows() {
+        let mut y = Win::new();
+        let mut rng = Rng(9);
+        for (i, k) in feast::EATERS.into_iter().enumerate() {
+            let x = 200.0 + 300.0 * i as f32;
+            let mut t = Thing::new(i as u32 + 1, k, 3, x);
+            t.y = 900.0;
+            y.things.push(t);
+        }
+        for (i, b) in [Breed::Reindeer, Breed::BlackDog, Breed::ConePup, Breed::Moose, Breed::Rudolph].into_iter().enumerate() {
+            let mut p = Pet::new(100 + i as u32, b, 3, 7000.0 + 300.0 * i as f32, &mut rng);
+            p.y = 900.0;
+            y.pets.push(p);
+        }
+        let targets: Vec<Target> = y.things.iter().map(|t| Target::Thing(t.id)).chain(y.pets.iter().map(|p| Target::Pet(p.id))).collect();
+        for t in targets {
+            let r = layers(&y, 1.0).into_iter().find(|l| l.what == t).unwrap().rect;
+            let mut pear = Thing::new(500, Deco::Pear, 0, (r[0] + r[2]) * 0.5);
+            pear.y = r[1] + (r[3] - r[1]) * 0.6;
+            y.things.push(pear);
+            let snap = play::feed_candidate(&y, Target::Thing(500), 1.0).unwrap();
+            assert_eq!(play::host_of(&decor::Mount { to: snap.to, kind: snap.kind, ..Default::default() }), Some(t));
+            assert!(snap.at.0 > r[0] - 20.0 && snap.at.0 < r[2] + 20.0 && snap.at.1 > r[1] - 20.0 && snap.at.1 < r[3], "{t:?} {snap:?} {r:?}");
+            feed(&mut y, 500, snap);
+            let size = match t {
+                Target::Thing(id) => y.things.iter().find(|t| t.id == id).unwrap().size,
+                Target::Pet(id) => y.pets.iter().find(|p| p.id == id).unwrap().size,
+                _ => 0.0,
+            };
+            assert!(size > 1.1 && size < 1.2);
+            // not with its mouth full
+            let mut more = Thing::new(501, Deco::Pear, 0, (r[0] + r[2]) * 0.5);
+            more.y = r[1] + (r[3] - r[1]) * 0.6;
+            y.things.push(more);
+            assert!(play::feed_candidate(&y, Target::Thing(501), 1.0).is_none());
+            // and only food
+            y.things.last_mut().unwrap().kind = Deco::Drum;
+            assert!(play::feed_candidate(&y, Target::Thing(501), 1.0).is_none());
+            y.things.pop();
+        }
+    }
+
+    #[test]
+    fn only_the_creature_grows() {
+        for k in [Deco::Partridge, Deco::Owl, Deco::JackInBox, Deco::Goose] {
+            let mut t = Thing::new(1, k, 5, 300.0);
+            t.y = 500.0;
+            let (unit, rect, head) = (t.unit(1.0), t.rect(1.0), t.part_xf(1.0, 0.0, true));
+            t.set_size(2.0);
+            let grown = t.part_xf(1.0, 0.0, true);
+            assert_eq!(t.unit(1.0), unit, "{k:?}");
+            assert!((grown.unit() / head.unit() - 2.0).abs() < 0.01, "{k:?}");
+            // up, not down into what it's on
+            assert!(grown.y < head.y && t.rect(1.0)[1] < rect[1] && t.rect(1.0)[3] == rect[3], "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_gumdrop_pile_makes_room_for_other_food() {
+        let mut y = Win::new();
+        let mut rng = Rng(3);
+        let mut pile = Thing::new(1, Deco::Gumdrops, 5, 300.0);
+        (pile.y, pile.taken) = (500.0, 0b111);
+        y.things.push(pile);
+        for id in 2..5 {
+            let mut c = Thing::new(id, Deco::Cookie, 0, 300.0 + id as f32);
+            c.y = 495.0;
+            y.things.push(c);
+            let snap = play::candidate(&y, Target::Thing(id), 1.0, true).unwrap();
+            assert_eq!(snap.spot, play::SLOT);
+            play::attach(&mut y, Target::Thing(id), snap, &mut rng, &[], 1.0);
+            for _ in 0..40 {
+                play::settle_for_test(&mut y, &mut rng);
+            }
+        }
+        assert_eq!(y.things[0].filled, 0b111);
+        // each in a place of its own, and clear of the drops still there
+        let mut at: Vec<(f32, f32)> = y.things[1..].iter().map(|t| { let m = t.on.unwrap(); (m.dx, m.dy) }).collect();
+        at.extend(feast::parts(Deco::Gumdrops, 5, 0b111, 0b111).iter().map(|p| (p.x, p.y)));
+        for i in 0..at.len() {
+            for j in 0..i {
+                assert!((at[i].0 - at[j].0).hypot(at[i].1 - at[j].1) > 4.0, "{at:?}");
+            }
+        }
+    }
+
+    /// Hands at the mouse for a long while, all through the real code: pulling food off,
+    /// stacking, feeding, boxing, saving and loading. (HL_FUZZ=n: n runs.)
+    #[test]
+    fn a_yard_full_of_food_survives_anything() {
+        let runs = std::env::var("HL_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(2u32);
+        let first = std::env::var("HL_FUZZ_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0u32);
+        let (mut fed, mut pulled, mut back, mut boxed) = (0, 0, 0, 0);
+        for run in first..first + runs {
+            let mut rng = Rng(run * 7919 + 17);
+            let mut sh = Shared::new();
+            sh.saved = Saved::default();
+            let (w, h) = (1600.0f32, 900.0f32);
+            let sc = if run % 3 == 2 { 1.5 } else { 1.0 };
+            let mut pile = Pile::for_test(w, h, sc);
+            let mut y = Win::new();
+            let mut pick = |n: usize| (rng.next() * n as f32) as usize % n;
+            let hosts = [Deco::Partridge, Deco::Stocking, Deco::GiftSack, Deco::Cocoa, Deco::CookiePlate, Deco::Gumdrops, Deco::GingerHouse, Deco::Holly, Deco::Candle, Deco::Mistletoe, Deco::Wreath];
+            for i in 0..26 {
+                let k = match i % 4 { 0 | 1 => hosts[pick(hosts.len())], 2 => feast::EATERS[pick(feast::EATERS.len())], _ => Deco::from_u8(pick(78) as u8) };
+                let mut t = Thing::new(sh.id(), k, pick(90) as u32, 60.0 + pick(1480) as f32);
+                t.y = h;
+                y.things.push(t);
+            }
+            let mut r2 = Rng(run + 5);
+            for b in [Breed::Reindeer, Breed::BlackDog, Breed::ConePup, Breed::Moose] {
+                let mut p = Pet::new(sh.id(), b, 3, 100.0 + 1400.0 * r2.next(), &mut r2);
+                p.y = h;
+                y.pets.push(p);
+            }
+            for _ in 0..2 {
+                let (r, parts) = snowman::from_gift(pick(500) as u32);
+                y.men.push(Man::new(sh.id(), 100.0 + pick(1400) as f32, r.map(|r| r * sc), parts, &mut r2));
+            }
+            let s = Snow::default();
+            let mut puffs = Vec::new();
+            let mut cur = (400.0, 400.0);
+            let was_lost = std::cell::RefCell::new(Vec::<u32>::new());
+            let frame = |sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Puff>, cur: (f32, f32), keys: (bool, bool), held: bool| {
+                TEST_KEYS.set(Some(keys));
+                TEST_HELD.set(Some(held));
+                sh.sleigh_in = 999.0;
+                let c = Ctx { s: &s, dt: 0.033, w, h, sc, cursor: Some(cur), hwnd: 0, origin: (0, 0), wind: 0.0 };
+                step(sh, y, pile, puffs, &c, false);
+                for t in &y.things {
+                    assert!(t.x.is_finite() && t.y.is_finite() && t.place.k.is_finite() && t.unit(sc).is_finite() && t.unit(sc) > 0.0, "{:?}", t.kind);
+                    assert!(t.size > 0.0 && t.size <= feast::BIGGEST + 0.01 && t.place.k > 0.0, "{:?} {} {}", t.kind, t.size, t.place.k);
+                }
+                // (what's lost its place comes down the frame after)
+                let lost: Vec<u32> = y.things.iter().filter(|t| t.on.is_some_and(|p| p.spot >= play::SLOT && !y.things.iter().any(|o| o.id == p.to && o.taken & (1 << (p.spot - play::SLOT)) != 0))).map(|t| t.id).collect();
+                assert!(!lost.iter().any(|id| was_lost.borrow().contains(id)), "left in the air");
+                *was_lost.borrow_mut() = lost;
+                let mut slots: Vec<(u32, u8)> = y.things.iter().filter(|t| !t.held).filter_map(|t| t.on.filter(|m| m.kind == 0 && m.spot >= play::SLOT)).map(|m| (m.to, m.spot)).collect();
+                let n = slots.len();
+                slots.sort();
+                slots.dedup();
+                assert_eq!(n, slots.len(), "two in one place");
+                let mut ids: Vec<u32> = y.things.iter().map(|t| t.id).collect();
+                ids.sort();
+                ids.dedup();
+                assert_eq!(ids.len(), y.things.len());
+                for m in &y.men {
+                    assert!(m.r.iter().all(|r| r.is_finite() && *r > 0.0 && *r < 90.0 * sc), "{:?}", m.r);
+                }
+                for p in &y.pets {
+                    assert!(p.x.is_finite() && p.y.is_finite() && p.size <= feast::BIGGEST + 0.01);
+                }
+            };
+            for n in 0..160 {
+                // go to something: often right to a bit of food on it, or a loose bit
+                let bits: Vec<(f32, f32)> = y.things.iter().flat_map(|t| feast::parts(t.kind, t.seed, t.taken, t.filled).into_iter().map(move |p| t.xf(sc, (t.x, t.y)).apply(p.x, p.y))).collect();
+                let loose: Vec<(f32, f32)> = y.things.iter().filter(|t| t.portion().is_some()).map(|t| (t.x, t.y - t.kind.size().1 * t.unit(sc) * 0.5 * t.place.k)).collect();
+                let aim = match pick(4) { 0 | 1 if !bits.is_empty() => bits[pick(bits.len())], 2 | 3 if !loose.is_empty() => loose[pick(loose.len())], _ => (pick(1600) as f32, 500.0 + pick(400) as f32) };
+                let keys = [(false, true), (true, false), (false, false), (true, true)][pick(4)];
+                frame(&mut sh, &mut y, &mut pile, &mut puffs, aim, (false, false), false);
+                // (a click on a present opens it, with a sound)
+                let on = pick_layer(&y, aim, sc).map(|l| l.what);
+                if on.is_some_and(|t| !matches!(t, Target::Gift(_))) && y.drag.is_none() {
+                    let n0 = y.things.len();
+                    begin_drag(&mut y, aim, sc);
+                    let everyone: Vec<Target> = layers(&y, sc).iter().map(|l| l.what).collect();
+                    let to = layers(&y, sc).into_iter().find(|l| l.what == everyone[(n * 7 + run as usize) % everyone.len()]).map(|l| ((l.rect[0] + l.rect[2]) * 0.5, l.rect[1] * 0.6 + l.rect[3] * 0.4)).unwrap();
+                    cur = if pick(5) == 0 { (pick(1600) as f32, pick(900) as f32) } else { to };
+                    let taken0: u32 = y.things.iter().map(|t| t.taken.count_ones()).sum();
+                    for k in 1..=9 {
+                        let u = k as f32 / 8.0;
+                        let at = if u > 1.0 { cur } else { (lerp(aim.0, cur.0, u), lerp(aim.1, cur.1, u)) };
+                        frame(&mut sh, &mut y, &mut pile, &mut puffs, at, keys, true);
+                    }
+                    pulled += (y.things.len() > n0) as u32;
+                    let will_feed = play::feeding(&y);
+                    if pick(9) == 0 && trash_dragged(&mut sh, &mut y, cur, sc, 0) {
+                        boxed += 1;
+                    } else {
+                        frame(&mut sh, &mut y, &mut pile, &mut puffs, cur, keys, false);
+                        fed += will_feed as u32;
+                    }
+                    assert!(y.drag.is_none() && y.things.iter().all(|t| !t.held));
+                    for _ in 0..pick(50) {
+                        frame(&mut sh, &mut y, &mut pile, &mut puffs, (5.0, 5.0), (false, false), false);
+                    }
+                    back += (y.things.iter().map(|t| t.taken.count_ones()).sum::<u32>() < taken0) as u32;
+                }
+                if pick(12) == 0 && !sh.saved.packed.is_empty() {
+                    let id = sh.saved.packed[pick(sh.saved.packed.len())].id;
+                    place(&mut sh, &mut y, sc, 200.0 + pick(1200) as f32, 400.0, id);
+                }
+                if pick(10) == 0 {
+                    // quit and come back
+                    snapshot(&mut sh, &[&y], &[(w, sc)]);
+                    let json = serde_json::to_string(&sh.saved).unwrap();
+                    sh.saved = serde_json::from_str(&json).unwrap();
+                    let before: Vec<_> = y.things.iter().map(|t| (t.id, t.kind, t.taken, t.size, t.on.map(|m| (m.to, m.spot)))).collect();
+                    let mut again = Win::new();
+                    restore(&mut sh, &mut [&mut again], &[(w, sc)], 0);
+                    let after: Vec<_> = again.things.iter().map(|t| (t.id, t.kind, t.taken, t.size, t.on.map(|m| (m.to, m.spot)))).collect();
+                    assert_eq!(before, after);
+                    y = again;
+                }
+            }
+        }
+        TEST_KEYS.set(None);
+        TEST_HELD.set(None);
+        println!("fed {fed}, pulled off {pulled}, put back {back}, boxed {boxed}");
+        assert!(first > 0 || (fed > 5 && pulled > 20 && back > 0 && boxed > 2));
+    }
+
+    #[test]
+    fn half_eaten_and_swapped_things_keep_that_in_the_box_and_when_hung() {
+        let mut sh = Shared::new();
+        sh.saved = Saved { next_id: 50, ..Saved::default() };
+        let mut y = Win::new();
+        let mut rng = Rng(3);
+        // a pear tree with its grown bird, one pear gone and a cookie where another was
+        let mut tree = Thing::new(1, Deco::Partridge, 5, 300.0);
+        (tree.y, tree.taken) = (500.0, 0b11);
+        tree.set_size(1.4);
+        let mut cookie = Thing::new(2, Deco::Cookie, 1, 300.0);
+        cookie.y = 500.0;
+        cookie.on = Some(decor::Mount { to: 1, spot: play::SLOT + 1, ..Default::default() });
+        y.things.extend([tree, cookie]);
+        let check = |y: &Win| {
+            let t = y.things.iter().find(|t| t.kind == Deco::Partridge).unwrap();
+            assert_eq!((t.taken, t.size), (0b11, 1.4));
+            let c = y.things.iter().find(|t| t.kind == Deco::Cookie).unwrap();
+            assert_eq!(c.on.map(|m| (m.to, m.spot)), Some((t.id, play::SLOT + 1)));
+            t.id
+        };
+        play::settle_for_test(&mut y, &mut rng);
+        check(&y);
+        begin_drag(&mut y, (300.0, 495.0), 1.0);
+        assert!(trash_dragged(&mut sh, &mut y, (600.0, 100.0), 1.0, 0));
+        assert!(y.things.is_empty());
+        let json = serde_json::to_string(&sh.saved).unwrap();
+        sh.saved = serde_json::from_str(&json).unwrap();
+        let id = sh.saved.packed[0].id;
+        assert!(place(&mut sh, &mut y, 1.0, 900.0, 200.0, id));
+        play::settle_for_test(&mut y, &mut rng);
+        let tree = check(&y);
+        // hung from the lights, through a restart
+        y.things.iter_mut().find(|t| t.id == tree).unwrap().on = Some(decor::Mount { kind: 4, spot: play::HANG, dx: 0.4, ..Default::default() });
+        for _ in 0..30 {
+            play::settle_for_test(&mut y, &mut rng);
+        }
+        check(&y);
+        snapshot(&mut sh, &[&y], &[(900.0, 1.0)]);
+        let mut again = Win::new();
+        restore(&mut sh, &mut [&mut again], &[(900.0, 1.0)], 0);
+        assert_eq!(check(&again), tree);
+        assert_eq!(again.things.iter().find(|t| t.id == tree).unwrap().on.map(|m| m.spot), Some(play::HANG));
+    }
+
+    #[test]
+    fn food_and_growth_survive_a_save() {
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
+        let mut y = Win::new();
+        let mut plate = Thing::new(1, Deco::CookiePlate, 5, 300.0);
+        plate.taken = 0b10;
+        let mut fox = Thing::new(2, Deco::Fox, 5, 400.0);
+        fox.set_size(1.5);
+        y.things.extend([plate, fox, Thing::new(3, Deco::Cookie, 1, 500.0)]);
+        snapshot(&mut sh, &[&y], &[(900.0, 1.0)]);
+        let json = serde_json::to_string(&sh.saved).unwrap();
+        // versions from before there was loose food see a pear
+        assert_eq!(sh.saved.things[2].kind, Deco::Pear.to_u8());
+        sh.saved = serde_json::from_str(&json).unwrap();
+        assert_eq!(sh.saved.clone().into_inventory().total, 2);
+        let mut back = Win::new();
+        restore(&mut sh, &mut [&mut back], &[(900.0, 1.0)], 0);
+        assert_eq!((back.things[0].taken, back.things[1].size, back.things[2].kind), (0b10, 1.5, Deco::Cookie));
+        // into the box and out again
+        back.things[2].y = 200.0;
+        begin_drag(&mut back, (500.0, 195.0), 1.0);
+        assert!(trash_dragged(&mut sh, &mut back, (600.0, 100.0), 1.0, 0));
+        let tile = &sh.saved.clone().into_inventory().packed[0];
+        assert_eq!(tile.name, "Cookie");
+        assert!(place(&mut sh, &mut back, 1.0, 900.0, 200.0, tile.id));
+        assert_eq!(back.things.last().unwrap().kind, Deco::Cookie);
+    }
+
+    #[test]
     fn trashing_a_present_does_not_open_it() {
         let mut shared = Shared::new();
         shared.saved = Saved::default();
@@ -2409,7 +2911,7 @@ mod inventory_tests {
             let mut pet = Pet::new(id, breed, 13, x, &mut shared.rng);
             pet.y = 150.0;
             window.pets.push(pet);
-            shared.saved.critters.push(SavedPet { id, breed: breed.to_u8(), seed: 13, sit: None });
+            shared.saved.critters.push(SavedPet { id, breed: breed.to_u8(), seed: 13, ..Default::default() });
         }
         begin_drag(&mut window, (75.0, 135.0), 1.0);
         assert!(trash_dragged(&mut shared, &mut window, (300.0, 150.0), 1.0, usize::MAX));
@@ -2435,7 +2937,7 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, sc: f32, u: 
             y.things.push(t);
             sh.tree_landed(u);
             // counted straight away, so the next present knows (the save fills in where)
-            sh.saved.things.push(SavedThing { id, mon: 0, x: 0.0, kind: d.to_u8(), seed: u.seed, on: None });
+            sh.saved.things.push(SavedThing { id, mon: 0, x: 0.0, kind: d.to_u8(), seed: u.seed, ..Default::default() });
         }
         Find::Pet(b) => {
             let mut p = Pet::new(id, b, u.seed, x, rng);
@@ -2443,7 +2945,7 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, sc: f32, u: 
             p.feet.launch(&mut p.vx, 0.0, -160.0 * sc);
             p.happy = 1.0;
             y.pets.push(p);
-            sh.saved.critters.push(SavedPet { id, breed: b.to_u8(), seed: u.seed, sit: None });
+            sh.saved.critters.push(SavedPet { id, breed: b.to_u8(), seed: u.seed, ..Default::default() });
         }
         Find::Snowman => {
             let (r, parts) = snowman::from_gift(u.seed);
@@ -2457,6 +2959,15 @@ fn arrive(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, sc: f32, u: 
     }
     let (_, tall) = find_size(u.item.find);
     sparkle(&mut y.bits, rng, x, gy - tall * sc * 0.5, if u.new { 18 } else { 10 }, tall * sc * 0.5, &sh.palette, sc);
+    sh.save_due = true;
+}
+
+/// Someone's just swallowed: a burst of sparkles as they grow, and a heart.
+fn swallowed(sh: &mut Shared, y: &mut Win, t: Target, rng: &mut Rng, sc: f32) {
+    let Some(r) = layers(y, sc).into_iter().find(|l| l.what == t).map(|l| l.rect) else { return };
+    let half = (r[3] - r[1]) * 0.5;
+    sparkle(&mut y.bits, rng, (r[0] + r[2]) * 0.5, r[1] + half, 14, half, &sh.palette, sc);
+    y.play.mark(t, play::Mark::Heart);
     sh.save_due = true;
 }
 
@@ -2478,19 +2989,45 @@ fn step_things(sh: &mut Shared, y: &mut Win, pile: &mut Pile, puffs: &mut Vec<Pu
             }
         }
     }
+    let fed: Vec<u32> = y.things.iter_mut().filter_map(|t| std::mem::take(&mut t.gulped).then_some(t.id)).collect();
+    for id in fed {
+        swallowed(sh, y, Target::Thing(id), rng, sc);
+    }
     for (x, half, v) in lands {
         thump(pile, puffs, &mut y.bits, rng, c, x, half * 0.6, 0.0, (v / (1000.0 * sc)).clamp(0.2, 0.8));
         sh.save_due = true;
     }
 }
 
-fn step_pets(y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
+fn step_pets(sh: &mut Shared, y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, lively: &mut bool) {
     let (dt, sc) = (c.dt, c.sc);
     let sleigh = y.sleigh.as_ref().map(|s| (s.x, s.y(sc)));
     let cur = y.cur;
     let cv = y.cv;
     let cspeed = (cv.0 * cv.0 + cv.1 * cv.1).sqrt();
+    let mut fed: Vec<u32> = Vec::new();
     for p in y.pets.iter_mut() {
+        // eating, and growing
+        p.hope.step(if p.offered { 1.0 } else { 0.0 }, 16.0, 0.8, dt);
+        let mut chewing = false;
+        if let Some(m) = &mut p.meal {
+            *lively = true;
+            if m.step(dt) {
+                fed.push(p.id);
+            }
+            chewing = m.t < feast::GULP;
+            if m.t >= feast::LEN {
+                p.meal = None;
+                p.happy = 1.0;
+            }
+            // it stays put till it's done
+            p.state = PState::Idle;
+            p.timer = p.timer.max(0.8);
+        }
+        if !chewing {
+            p.grow.step(p.size, 11.0, 0.38, dt);
+        }
+        *lively |= p.hope.x > 0.01 || p.grow.v.abs() > 0.004;
         let unit = sc * p.size();
 
         // what to do next
@@ -2498,7 +3035,7 @@ fn step_pets(y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, lively: &mut bool
         let wspeed = p.breed.walk_speed() * unit;
         let rspeed = p.breed.run_speed() * unit;
         // the black dog chases a cursor down by the drift
-        if p.breed == Breed::BlackDog && !p.feet.busy() {
+        if p.breed == Breed::BlackDog && !p.feet.busy() && p.meal.is_none() {
             if let Some((cx, cy)) = cur {
                 if cy > c.h - 240.0 * sc && cspeed > 40.0 * sc {
                     p.chase_seen = 2.5;
@@ -2674,6 +3211,9 @@ fn step_pets(y: &mut Win, pile: &Pile, rng: &mut Rng, c: &Ctx, lively: &mut bool
         if p.sit.v.abs() > 0.01 || p.graze.v.abs() > 0.01 || p.bow.v.abs() > 0.01 || p.hop.v.abs() > 0.1 || p.look.v.abs() > 0.02 {
             *lively = true;
         }
+    }
+    for id in fed {
+        swallowed(sh, y, Target::Pet(id), rng, sc);
     }
 }
 
@@ -2919,9 +3459,112 @@ fn pick_layer(y: &Win, point: (f32, f32), sc: f32) -> Option<Layer> {
 
 pub fn begin_drag(y: &mut Win, point: (f32, f32), sc: f32) {
     let Some(layer) = pick_layer(y, point, sc).filter(|_| y.drag.is_none()) else { return };
+    let part = food_part(y, layer.what, point, sc).map(|p| p.0);
     y.drag = target_position(y, layer.what).map(|(x, y)| Drag {
-        target: layer.what, off: (x - point.0, y - point.1), from: point, moved: false,
+        target: layer.what, off: (x - point.0, y - point.1), from: point, moved: false, part,
     });
+}
+
+/// The bit of food at `point` that could be pulled off `what`, where its middle is on
+/// screen, and how many px one of its sketch units is there.
+fn food_part(y: &Win, what: Target, point: (f32, f32), sc: f32) -> Option<(feast::Part, (f32, f32), f32)> {
+    // (nothing's too small to point at)
+    let least = 4.0 * sc;
+    match what {
+        Target::Thing(id) => {
+            let t = y.things.iter().find(|t| t.id == id)?;
+            let xf = play::attachment_transform(y, what).unwrap_or(Xf::ID).then(&t.xf(sc, (t.x, t.y)));
+            let (lx, ly) = feast::inverse(&xf).apply(point.0, point.1);
+            let unit = xf.unit();
+            let part = feast::part_at(t.kind, t.seed, t.taken, t.filled, lx, ly, least / unit)?;
+            Some((part, xf.apply(part.x, part.y), unit))
+        }
+        Target::Man(id) => {
+            let m = y.men.iter().find(|m| m.id == id && m.parts.nose < 2 && m.meal.is_none())?;
+            let (head, rh) = (m.head(), m.r[2]);
+            let dir = if hash(m.parts.seed, 70) < 0.5 { -1.0 } else { 1.0 };
+            let at = (head.0 + dir * rh * 0.4, head.1 + rh * 0.08);
+            let near = ((point.0 - at.0) / (rh * 0.45)).hypot((point.1 - at.1) / (rh * 0.16).max(least)) <= 1.0;
+            let unit = sc * decor::UNIT;
+            let from = rh * 0.75 / (18.0 * unit);
+            near.then_some((feast::Part { bit: 0, x: 0.0, y: 0.0, r: rh * 0.3 / unit, food: Deco::Carrot, seed: 0, from, to: 1.0 }, at, unit))
+        }
+        _ => None,
+    }
+}
+
+/// The drag has moved: pull the bit of food it began on off, and carry that instead.
+fn pull_off(sh: &mut Shared, y: &mut Win, d: &mut Drag, rng: &mut Rng, sc: f32) {
+    if d.part.take().is_none() {
+        return;
+    }
+    let Some((part, at, unit)) = food_part(y, d.target, d.from, sc) else { return };
+    match d.target {
+        Target::Thing(id) => {
+            let Some(t) = y.things.iter_mut().find(|t| t.id == id) else { return };
+            t.taken |= 1 << part.bit;
+            t.wob.kick(0.8);
+        }
+        Target::Man(id) => {
+            let Some(m) = y.men.iter_mut().find(|m| m.id == id) else { return };
+            m.parts.nose = 2;
+            m.cross_for = 1.6;
+            m.pop.kick(-120.0 * sc);
+        }
+        _ => return,
+    }
+    let id = sh.id();
+    let mut food = Thing::new(id, part.food, part.seed, at.0);
+    let h = part.food.size().1 * 0.5;
+    // as big as it was there, then growing to its own size
+    food.size = part.to;
+    food.grow_from(part.from * unit / (sc * decor::UNIT * part.to));
+    food.y = at.1 + h * food.unit(sc);
+    food.held = true;
+    y.things.push(food);
+    d.target = Target::Thing(id);
+    d.off = (at.0 - d.from.0, at.1 + h * sc * decor::UNIT * part.to - d.from.1);
+    y.hover = Some(d.target);
+    sparkle(&mut y.bits, rng, at.0, at.1, 5, 4.0 * sc, &sh.palette, sc);
+    sh.save_due = true;
+}
+
+/// Food let go of at someone's mouth: they eat it.
+fn feed(y: &mut Win, food: u32, snap: play::Snap) {
+    let Some(i) = y.things.iter().position(|t| t.id == food) else { return };
+    let eater = play::host_of(&decor::Mount { to: snap.to, kind: snap.kind, ..Default::default() });
+    let f = y.things.remove(i);
+    let Some(portion) = f.portion() else { return };
+    let meal = feast::Meal { t: 0.0, food: f.kind, seed: f.seed, taken: f.taken };
+    match eater {
+        Some(Target::Thing(id)) => {
+            if let Some(t) = y.things.iter_mut().find(|t| t.id == id) {
+                t.eat(meal, f.x - t.x);
+            }
+        }
+        Some(Target::Pet(id)) => {
+            if let Some(p) = y.pets.iter_mut().find(|p| p.id == id) {
+                p.size = feast::fed_size(p.size, portion);
+                p.meal = Some(meal);
+                p.offered = false;
+                p.vx = 0.0;
+                p.state = PState::Idle;
+                if p.on.is_none() {
+                    p.dir = if f.x < p.x { -1.0 } else { 1.0 };
+                }
+            }
+        }
+        Some(Target::Man(id)) => {
+            if let Some(m) = y.men.iter_mut().find(|m| m.id == id) {
+                // the size a present's snowman comes at counts as its usual one
+                let size = m.r[0] * m.swell / (17.0 * m.sc.max(0.1));
+                m.swell *= feast::fed_size(size, portion) / size;
+                m.meal = Some(meal);
+                m.offered = false;
+            }
+        }
+        _ => {}
+    }
 }
 
 fn target_position(y: &Win, what: Target) -> Option<(f32, f32)> {
@@ -2960,14 +3603,40 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
         hov = Some((d.target, [cx - 40.0 * sc, cy - 40.0 * sc, cx + 40.0 * sc, cy + 40.0 * sc]));
     }
     set_hover_rect(y, c, hov.map(|(_, rect)| rect));
+    // a bit of food under the cursor that would come off lights up
+    y.part_hover = match (y.drag, y.cur, y.hover) {
+        (None, Some(point), Some(what)) if y.reveal.is_none() => food_part(y, what, point, sc).map(|(p, at, unit)| (at, (p.r * unit).max(3.5 * sc))),
+        _ => None,
+    };
+    for t in y.things.iter_mut() {
+        t.offered = false;
+    }
+    for p in y.pets.iter_mut() {
+        p.offered = false;
+    }
+    for m in y.men.iter_mut() {
+        m.offered = false;
+    }
 
     let Some(mut d) = y.drag else {
+        y.alt_seen = false;
         y.play.snap = None;
         return;
     };
     let held = HELD.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let held = TEST_HELD.get().unwrap_or(held);
     if let Some(cp) = c.cursor {
         d.moved = d.moved_to(cp, sc);
+    }
+    if held && d.moved {
+        pull_off(sh, y, &mut d, rng, sc);
+    }
+    // food, with Alt held: it's for feeding
+    let feeding = matches!(d.target, Target::Thing(id) if y.things.iter().any(|t| t.id == id && t.portion().is_some())) && alt_down();
+    if feeding && !y.alt_seen {
+        y.alt_seen = true;
+        hush_alt();
     }
     // stacking is on while Ctrl is held (hanging from the lights always is)
     let k = 1.0 - (-c.dt * 30.0).exp();
@@ -3065,7 +3734,7 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
             if held && d.moved {
                 if let Some(cp) = c.cursor {
                     let u = t.unit(sc);
-                    let h = t.kind.size().1;
+                    let h = t.extent().1;
                     let margin = t.drag_margin(sc).min(c.w * 0.5);
                     let tx = (cp.0 + d.off.0).clamp(margin, c.w - margin);
                     let ty = (cp.1 + d.off.1).clamp(h * u, c.h);
@@ -3076,11 +3745,21 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
                 play::unmount(t);
                 // it swings as it's carried
                 t.wob.x = (-cv.0 / (sc * 300.0)).clamp(-2.5, 2.5) * 0.3 + t.wob.x * 0.7;
-                y.play.snap = play::candidate(y, Target::Thing(id), sc, stack);
+                y.play.snap = if feeding { play::feed_candidate(y, Target::Thing(id), sc) } else { play::candidate(y, Target::Thing(id), sc, stack) };
+                if let Some(s) = y.play.snap.filter(|s| s.spot == play::FEED) {
+                    offer(y, s);
+                }
             } else if !held {
                 if d.moved {
                     if let Some(snap) = y.play.snap.take() {
                         t.held = false;
+                        if snap.spot == play::FEED {
+                            feed(y, id, snap);
+                            y.hover = None;
+                            y.drag = None;
+                            sh.save_due = true;
+                            return;
+                        }
                         play::attach(y, Target::Thing(id), snap, rng, &sh.palette, sc);
                     } else {
                         t.drop_from_hand((cv.0 * 0.4).clamp(-400.0 * sc, 400.0 * sc), (cv.1 * 0.4).clamp(-400.0 * sc, 400.0 * sc));
@@ -3149,8 +3828,53 @@ fn hover_and_click(sh: &mut Shared, y: &mut Win, rng: &mut Rng, c: &Ctx) {
     y.drag = Some(d);
 }
 
+/// Ctrl and Alt, for a test to press.
+#[cfg(test)]
+thread_local! {
+    static TEST_KEYS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+    static TEST_HELD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Food's being held up to someone: they open wide.
+fn offer(y: &mut Win, s: play::Snap) {
+    match play::host_of(&decor::Mount { to: s.to, kind: s.kind, ..Default::default() }) {
+        Some(Target::Thing(id)) => y.things.iter_mut().filter(|t| t.id == id).for_each(|t| t.offered = true),
+        Some(Target::Pet(id)) => y.pets.iter_mut().filter(|p| p.id == id).for_each(|p| p.offered = true),
+        Some(Target::Man(id)) => y.men.iter_mut().filter(|m| m.id == id).for_each(|m| m.offered = true),
+        _ => {}
+    }
+}
+
+/// Is an Alt key down right now?
+fn alt_down() -> bool {
+    #[cfg(test)]
+    if let Some(keys) = TEST_KEYS.get() {
+        return keys.1;
+    }
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+    unsafe { GetAsyncKeyState(VK_MENU.0 as i32) < 0 }
+}
+
+/// Alt pressed and let go of by itself opens the menu bar of whatever app is in front.
+/// Pressing a key that means nothing in between stops that.
+fn hush_alt() {
+    #[cfg(test)]
+    if TEST_KEYS.get().is_some() {
+        return;
+    }
+    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP};
+    unsafe {
+        keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
 /// Is a Ctrl key down right now?
 fn ctrl_down() -> bool {
+    #[cfg(test)]
+    if let Some(keys) = TEST_KEYS.get() {
+        return keys.0;
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
     unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
 }
@@ -3221,14 +3945,14 @@ pub fn draw_back(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx, carried_elsewhere
     play::draw_hooks(ink, gpu, y, sc);
 }
 
-/// One thing in the yard, drawn live (outlined in gold if what's being carried would
+/// One thing in the yard, drawn live (outlined, in gold or in pink to be fed, if what's being carried would
 /// go onto it).
 #[allow(clippy::too_many_arguments)]
 fn draw_one(ink: &mut Ink, gpu: &Gpu, y: &Win, what: Target, sc: f32, line: f32, pal: &[Rgba], candles: u8, shift: (f32, f32)) {
     ink.figure_transform = play::attachment_transform(y, what);
     let line = line * ink.figure_transform.map_or(1.0, |xf| xf.a);
     if play::outlined(y) == Some(what) {
-        ink.halo = Some((hex(0xffd75e), 2.6 * sc));
+        ink.halo = Some((hex(if play::feeding(y) { play::FEED_PINK } else { 0xffd75e }), 2.6 * sc));
         draw_figure(ink, gpu, y, what, sc, line, pal, candles, shift);
         ink.halo = None;
     }
@@ -3278,7 +4002,7 @@ pub fn draw_carried(sh: &mut Shared, y: &Win, gpu: &Gpu, scale: f32, pointer: (f
 #[allow(clippy::too_many_arguments)]
 fn draw_man(ink: &mut Ink, gpu: &Gpu, m: &Man, t: f32, line: f32, pal: &[Rgba], at: (f32, f32), hat_off: bool) {
     {
-        let pose = snowman::Pose {
+        let mut pose = snowman::Pose {
             t,
             lean: m.lean.x,
             head_tilt: m.tilt.x,
@@ -3294,7 +4018,11 @@ fn draw_man(ink: &mut Ink, gpu: &Gpu, m: &Man, t: f32, line: f32, pal: &[Rgba], 
             born: m.born,
             melt: m.melt,
             twinkle: 1.0,
+            act: feast::Act::default(),
         };
+        if let Some(meal) = &m.meal {
+            feast::perform_man(meal, &mut pose, m.r[2]);
+        }
         // wearing a hat of its own from the yard: its own goes
         let mut parts = m.parts;
         if hat_off {
@@ -3374,6 +4102,12 @@ pub fn draw_front(sh: &mut Shared, y: &Win, gpu: &Gpu, c: &Ctx) {
         ink.details(false);
         ink.flush(gpu);
     }
+    // a bit of food that would come off, under the cursor
+    if let Some((at, r)) = y.part_hover {
+        ink.begin(Xf::ID, hex(0x24170f), 1.25 * sc, 1.0);
+        ink.glow(at.0, at.1, r * 2.4, hex(0xffd75e), 0.75 + 0.2 * (y.t * 6.0).sin());
+        ink.flush(gpu);
+    }
     // the residents' little reactions, thrown snowballs, where a dragged thing would go,
     // and the scene stage's caption
     play::draw_front(ink, gpu, y, c, pal);
@@ -3443,7 +4177,7 @@ fn pet_pose(p: &Pet, t: f32, sc: f32, at: (f32, f32)) -> (Xf, critter::Pose) {
     let sx = if tx.abs() < 0.12 { 0.12 * if tx < 0.0 { -1.0 } else { 1.0 } } else { tx };
     let turn_hop = (1.0 - tx.abs()).max(0.0) * 3.0 * unit;
     let xf = Xf { x: at.0, y: at.1 - turn_hop, ..Xf::ID }.then(&Xf { a: sx * unit, d: unit, ..Xf::ID });
-    let pose = critter::Pose {
+    let mut pose = critter::Pose {
         phase: p.phase,
         run,
         amp,
@@ -3462,8 +4196,16 @@ fn pet_pose(p: &Pet, t: f32, sc: f32, at: (f32, f32)) -> (Xf, critter::Pose) {
         hop: p.hop.x / unit,
         t,
         seed: p.seed,
+        act: feast::Act::default(),
     };
-    (xf, pose)
+    if let Some(m) = &p.meal {
+        feast::perform_pet(p.breed, m, &mut pose);
+    } else if p.hope.x > 0.01 {
+        // up on its toes for it, mouth open
+        let k = p.hope.x.clamp(0.0, 1.0);
+        pose.act = feast::Act { on: true, open: 0.9 * k, hr: -0.12 * k, ..Default::default() };
+    }
+    (xf.then(&pose.act.root()), pose)
 }
 
 fn draw_gift(ink: &mut Ink, gpu: &Gpu, g: &Gift, pal: &[Rgba], t: f32, line: f32, sc: f32, at: (f32, f32)) {
@@ -3607,4 +4349,72 @@ fn star(ink: &mut Ink, x: f32, y: f32, r: f32, col: Rgba) {
         pts.push((x + a.cos() * rr, y + a.sin() * rr));
     }
     ink.poly(&pts, col);
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    /// HL_BENCH=1: a full yard, stepped and drawn (best of several rounds).
+    #[test]
+    fn bench_a_full_yard() {
+        if std::env::var_os("HL_BENCH").is_none() {
+            return;
+        }
+        let gpu = Gpu::new().unwrap();
+        let (w, h) = (1920.0f32, 1080.0f32);
+        let target = gpu.target_bitmap(w as u32, h as u32).unwrap();
+        let mut sh = Shared::new();
+        sh.saved = Saved::default();
+        let mut pile = Pile::for_test(w, h, 1.0);
+        let mut y = Win::new();
+        let mut rng = Rng(4);
+        for k in 0..71u8 {
+            let mut t = Thing::new(sh.id(), Deco::from_u8(k), 3, 25.0 + 26.0 * k as f32);
+            t.y = h;
+            y.things.push(t);
+        }
+        for (i, b) in [Breed::Reindeer, Breed::BlackDog, Breed::ConePup, Breed::Moose].into_iter().enumerate() {
+            let mut p = Pet::new(sh.id(), b, 3, 200.0 + 400.0 * i as f32, &mut rng);
+            p.y = h;
+            y.pets.push(p);
+        }
+        for i in 0..4 {
+            let (r, parts) = snowman::from_gift(i * 7);
+            y.men.push(Man::new(sh.id(), 150.0 + 420.0 * i as f32, r, parts, &mut rng));
+        }
+        let s = Snow::default();
+        let mut puffs = Vec::new();
+        let (mut steps, mut draws) = (vec![], vec![]);
+        for round in 0..14 {
+            let (mut a, mut b) = (0.0, 0.0);
+            for i in 0..60 {
+                sh.sleigh_in = 999.0;
+                let cur = (100.0 + 28.0 * i as f32, h - 25.0);
+                let c = Ctx { s: &s, dt: 0.033, w, h, sc: 1.0, cursor: Some(cur), hwnd: 0, origin: (0, 0), wind: 0.0 };
+                let t0 = std::time::Instant::now();
+                step(&mut sh, &mut y, &mut pile, &mut puffs, &c, false);
+                a += t0.elapsed().as_secs_f64();
+                let t0 = std::time::Instant::now();
+                unsafe {
+                    gpu.dc.SetTarget(&target);
+                    gpu.dc.BeginDraw();
+                }
+                draw_back(&mut sh, &y, &gpu, &c, false);
+                draw_front(&mut sh, &y, &gpu, &c);
+                unsafe {
+                    let _ = gpu.dc.EndDraw(None, None);
+                    gpu.dc.SetTarget(None);
+                }
+                b += t0.elapsed().as_secs_f64();
+            }
+            if round > 1 {
+                steps.push(a / 60.0 * 1e6);
+                draws.push(b / 60.0 * 1e6);
+            }
+        }
+        for v in [&mut steps, &mut draws] {
+            v.sort_by(|a, b| a.total_cmp(b));
+        }
+        println!("step median {:.0}us best {:.0}us   draw median {:.0}us best {:.0}us", steps[6], steps[0], draws[6], draws[0]);
+    }
 }

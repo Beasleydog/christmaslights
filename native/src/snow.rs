@@ -152,6 +152,11 @@ pub(crate) struct Pile {
 }
 
 impl Pile {
+    #[cfg(test)]
+    pub fn for_test(w: f32, h: f32, scale: f32) -> Pile {
+        Pile::new(w, h, scale)
+    }
+
     fn new(w: f32, h: f32, scale: f32) -> Pile {
         let col_w = (2.0 * scale).max(1.0);
         let n = (w / col_w).ceil() as usize + 1;

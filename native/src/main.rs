@@ -11,6 +11,7 @@ mod snow;
 mod album;
 mod advent;
 mod decor;
+mod feast;
 mod trinkets;
 mod ground;
 mod ink;

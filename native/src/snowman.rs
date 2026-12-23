@@ -17,7 +17,7 @@ pub struct Parts {
     pub hat: u8,
     /// 0 coal, 1 pebbles, 2 buttons
     pub face: u8,
-    /// 0 carrot, 1 crooked carrot
+    /// 0 carrot, 1 crooked carrot, 2 none (someone pulled it off)
     pub nose: u8,
     /// 0 nothing, 1 scarf, 2 mittens, 3 broom, 4 string of lights
     pub extra: u8,
@@ -91,6 +91,8 @@ pub struct Pose {
     pub melt: f32,
     /// glow of the string of lights
     pub twinkle: f32,
+    /// what eating does to it
+    pub act: crate::feast::Act,
 }
 
 const SNOW: u32 = 0xf4f7fb;
@@ -220,9 +222,14 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
         }
     }
 
-    // the three balls, bottom up
-    ball(ink, cs[0].0, cs[0].1, r[0], parts.body, parts.seed, 0);
-    ball(ink, b1x, b1y, r[1], parts.body, parts.seed, 1);
+    // the three balls, bottom up; a swallow bulges each in turn on its way down, and
+    // the lot of them wobble with pleasure after
+    let bulge = |k: f32| {
+        let u = (p.act.gulp * 1.6 - k * 0.6).clamp(0.0, 1.0);
+        1.0 + 0.13 * (u * PI).sin() + 0.05 * p.act.up * (p.act.t * 17.0 + k * 2.0).sin()
+    };
+    ball(ink, cs[0].0, cs[0].1, r[0] * bulge(1.0), parts.body, parts.seed, 0);
+    ball(ink, b1x, b1y, r[1] * bulge(0.0), parts.body, parts.seed, 1);
     seam(ink, b1x, b1y, r[1]);
     ball(ink, hx, hy, r[2], parts.body, parts.seed, 2);
     seam(ink, hx, hy, r[2]);
@@ -318,6 +325,7 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
     ink.save();
     ink.translate(hx, hy);
     ink.rotate(p.head_tilt);
+    let face = ink.xf;
     let rh = r[2];
     let (lx, ly) = (p.look.0 * rh * 0.09, p.look.1 * rh * 0.07);
     ink.details(true);
@@ -327,6 +335,10 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
             let x = side * rh * 0.3 + lx - side * p.cross * rh * 0.07;
             let y = -rh * 0.16 + ly;
             let er = rh * 0.105 * ek;
+            if p.act.joy {
+                crate::feast::happy_eye(ink, x, y, er * 1.35, hex(COAL));
+                continue;
+            }
             if p.blink {
                 ink.line(x - er, y, x + er, y, er * 0.55, hex(COAL));
                 continue;
@@ -369,7 +381,7 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
     ink.details(false);
     // carrot nose
     let nk = at(0.3);
-    if nk > 0.01 {
+    if nk > 0.01 && parts.nose < 2 {
         let dir = if hash(parts.seed, 70) < 0.5 { -1.0 } else { 1.0 };
         let len = rh * 0.75 * nk;
         let (nx, ny) = (lx * 0.6, rh * 0.06 + ly);
@@ -406,6 +418,13 @@ pub fn draw(ink: &mut Ink, gpu: &Gpu, r: [f32; 3], parts: &Parts, p: &Pose, pale
     }
     ink.restore();
     ink.flush(gpu);
+    if p.act.on {
+        let outer = ink.figure_transform.take();
+        ink.begin(face, ink.ink, ink.line, ink.fade);
+        crate::feast::garnish_man(ink, &p.act, rh, palette);
+        ink.flush(gpu);
+        ink.figure_transform = outer;
+    }
 }
 
 fn hat(ink: &mut Ink, kind: u8, r: f32, c0: Rgba, c1: Rgba) {

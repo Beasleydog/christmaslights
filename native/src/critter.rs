@@ -118,6 +118,8 @@ pub struct Pose {
     pub t: f32,
     /// per-animal variety
     pub seed: u32,
+    /// what eating does to it
+    pub act: crate::feast::Act,
 }
 
 struct Leg {
@@ -267,7 +269,7 @@ pub fn head_xf(b: Breed, p: &Pose) -> Xf {
     let head_rot = lerp(if dog { 0.0 } else { 0.22 }, if dog { 0.75 } else { 1.15 }, g) + p.look + p.run * p.amp * 0.12;
     let head = bf.apply(hx, hy);
     let (s, c) = head_rot.sin_cos();
-    Xf { x: head.0, y: head.1, ..Xf::ID }.then(&Xf { a: c, b: s, c: -s, d: c, x: 0.0, y: 0.0 })
+    Xf { x: head.0, y: head.1, ..Xf::ID }.then(&Xf { a: c, b: s, c: -s, d: c, x: 0.0, y: 0.0 }).then(&p.act.head())
 }
 
 /// The middle of the back, where something could ride, in the root's units.
@@ -440,6 +442,7 @@ pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool)
         ink.xf = root;
         ink.translate(head.0, head.1);
         ink.rotate(head_rot);
+        p.act.nod(ink, 0.0, 0.0);
         if dog {
             draw_dog_head(ink, b, &lk, p);
         } else {
@@ -461,6 +464,7 @@ pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool)
         ink.begin(root, lk.ink, line, fade);
         ink.translate(head.0, head.1);
         ink.rotate(head_rot);
+        p.act.nod(ink, 0.0, 0.0);
         ink.details(true);
         let cone = [(-0.5, -6.8), (-0.5, 6.8), (11.0, 12.0), (11.0, -12.5)];
         ink.poly(&cone, [0.86, 0.92, 0.97, 0.30]);
@@ -471,11 +475,20 @@ pub fn draw(ink: &mut Ink, gpu: &crate::gfx::Gpu, b: Breed, p: &Pose, far: bool)
         ink.line(-0.5, -6.8, -0.5, 6.8, 1.0, ink::alpha(rim, 0.8));
         ink.flush(gpu);
     }
+    if p.act.on {
+        let outer = ink.figure_transform.take();
+        ink.begin(root, lk.ink, line * 0.85, fade);
+        crate::feast::garnish_pet(ink, b, p, &[]);
+        ink.flush(gpu);
+        ink.figure_transform = outer;
+    }
     ink.xf = root;
 }
 
-fn eye(ink: &mut Ink, x: f32, y: f32, r: f32, col: Rgba, blink: bool) {
-    if blink {
+fn eye(ink: &mut Ink, x: f32, y: f32, r: f32, col: Rgba, p: &Pose) {
+    if p.act.joy {
+        crate::feast::happy_eye(ink, x, y, r * 1.35, col);
+    } else if p.blink {
         ink.line(x - r, y, x + r, y, r * 0.6, col);
     } else {
         ink.circle(x, y, r, col);
@@ -504,6 +517,11 @@ fn draw_deer_head(ink: &mut Ink, b: Breed, lk: &Look, p: &Pose, var: f32) {
     ink.ell_rot(-3.4, -2.6, 3.4, 1.5, -0.45 + p.ear, lk.coat);
     ink.ell(0.0, 0.0, 5.6, 4.4, lk.coat);
     ink.ell(5.0, 1.6, 3.8, 2.9, lk.coat);
+    if p.act.cheek > 0.05 {
+        // a cheekful
+        let r = 2.8 * p.act.cheek * (1.0 + 0.12 * (p.act.t * 13.0).sin());
+        ink.circle(2.2, 2.6, r, lk.coat);
+    }
     ink.details(true);
     ink.ell(5.6, 2.1, 3.0, 2.0, shade(lk.coat, 0.82));
     if b == Breed::Rudolph {
@@ -515,7 +533,7 @@ fn draw_deer_head(ink: &mut Ink, b: Breed, lk: &Look, p: &Pose, var: f32) {
     } else {
         ink.ell(8.4, 1.0, 1.6, 1.35, lk.dark);
     }
-    eye(ink, 1.3, -1.3, 1.1, lk.eye, p.blink);
+    eye(ink, 1.3, -1.3, 1.1, lk.eye, p);
     ink.details(false);
 }
 
@@ -557,10 +575,15 @@ fn draw_moose_head(ink: &mut Ink, lk: &Look, p: &Pose, var: f32) {
     ink.ell(1.5, 6.5, 1.6, 3.4, lk.coat);
     ink.ell(0.0, 0.0, 6.0, 4.8, lk.coat);
     ink.ell_rot(7.0, 2.6, 5.0, 3.4, 0.25, lk.coat);
+    if p.act.cheek > 0.05 {
+        // a cheekful
+        let r = 3.4 * p.act.cheek * (1.0 + 0.12 * (p.act.t * 13.0).sin());
+        ink.circle(3.6, 3.8, r, lk.coat);
+    }
     ink.details(true);
     ink.ell_rot(8.5, 3.8, 3.0, 1.8, 0.25, shade(lk.coat, 0.75));
     ink.ell(10.6, 3.2, 0.9, 0.7, lk.dark);
-    eye(ink, 1.4, -1.6, 1.05, lk.eye, p.blink);
+    eye(ink, 1.4, -1.6, 1.05, lk.eye, p);
     ink.details(false);
 }
 
@@ -569,6 +592,11 @@ fn draw_dog_head(ink: &mut Ink, b: Breed, lk: &Look, p: &Pose) {
     ink.circle(-2.2, -4.4, 2.7, lk.coat);
     ink.circle(1.6, -5.0, 2.5, lk.coat);
     ink.ell(5.2, 1.8, 3.5, 2.8, lk.coat);
+    if p.act.cheek > 0.05 {
+        // a cheekful
+        let r = 3.0 * p.act.cheek * (1.0 + 0.12 * (p.act.t * 13.0).sin());
+        ink.circle(2.8, 3.0, r, lk.coat);
+    }
     ink.details(true);
     ink.circle(-1.6, -4.6, 1.3, lk.curl);
     ink.circle(1.8, -4.8, 1.1, lk.curl);
@@ -578,7 +606,7 @@ fn draw_dog_head(ink: &mut Ink, b: Breed, lk: &Look, p: &Pose) {
         ink.ell(5.4, 1.4, 2.6, 2.0, ink::mix(lk.coat, hex(0xe9d7bd), 0.5));
     }
     ink.ell(8.5, 1.1, 1.45, 1.2, lk.dark);
-    eye(ink, 2.2, -0.9, 1.15, lk.eye, p.blink);
+    eye(ink, 2.2, -0.9, 1.15, lk.eye, p);
     ink.details(false);
     // floppy ear swings with every step
     ink.ell_rot(-2.4, 2.6, 2.9, 5.6, 0.22 + p.ear, lk.curl);

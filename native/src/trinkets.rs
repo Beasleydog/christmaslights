@@ -10,7 +10,8 @@
 
 use crate::anim::hash;
 use crate::decor::{cap, every, flicker, pc, walk_bob, Deco, Pose, GOLD, GREEN, IRON, RED, SKIN, SNOW, SNOW_SHADE, WARM, WOOD};
-use crate::ink::{alpha, hex, mix, shade, smoothstep, Ink, Rgba};
+use crate::feast::{self, gone, happy_eye};
+use crate::ink::{alpha, hex, lerp, mix, shade, smoothstep, Ink, Rgba};
 use std::f32::consts::{PI, TAU};
 
 const WHITE: u32 = 0xffffff;
@@ -107,6 +108,9 @@ pub fn colors(kind: Deco) -> u32 {
         Deco::GiftSack => SACK.len(),
         Deco::Kettle => KETTLE.len(),
         Deco::Fox => SCARF.len(),
+        Deco::Gumdrop => feast::GUMDROPS.len(),
+        Deco::Berry => 2,
+        Deco::Sweet => 4,
         _ => 1,
     }) as u32
 }
@@ -165,6 +169,13 @@ pub fn size(kind: Deco) -> (f32, f32) {
         Deco::GiftSack => (12.0, 31.0),
         Deco::Kettle => (12.0, 26.0),
         Deco::Grinch => (10.0, 42.0),
+        Deco::Marshmallow => (3.4, 5.6),
+        Deco::Cookie => (5.8, 11.4),
+        Deco::Gumdrop => (3.9, 6.6),
+        Deco::Sweet => (3.2, 6.2),
+        Deco::Berry => (2.8, 5.4),
+        Deco::Carrot => (9.0, 6.0),
+        Deco::Milk => (3.6, 14.8),
         _ => (8.0, 20.0),
     }
 }
@@ -222,6 +233,13 @@ pub fn draw(ink: &mut Ink, kind: Deco, p: &Pose, pal: &[Rgba]) {
         Deco::GiftSack => gift_sack(ink, p),
         Deco::Kettle => kettle(ink, p),
         Deco::Grinch => grinch(ink, p),
+        Deco::Marshmallow => marshmallow(ink, p),
+        Deco::Cookie => cookie(ink, 0.0, -5.6, 5.6, 1.0),
+        Deco::Gumdrop => gumdrop(ink, p, 0.0, 0.0, p.seed as usize % 6),
+        Deco::Sweet => sweet(ink, pc(pal, p.seed)),
+        Deco::Berry => berry(ink, p),
+        Deco::Carrot => carrot(ink, p),
+        Deco::Milk => milk(ink, 0.0, -0.2),
         _ => {}
     }
 }
@@ -373,12 +391,19 @@ fn holly_leaf(ink: &mut Ink, x: f32, y: f32, len: f32, wid: f32, a: f32, col: Rg
 
 /// Three holly berries round (x, y).
 fn berries(ink: &mut Ink, x: f32, y: f32, r: f32) {
-    for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.15), (0.05, -1.1)] {
-        ink.circle(x + dx * r * 0.85, y + dy * r * 0.85, r, hex(BERRY));
+    berries_left(ink, x, y, r, 0);
+}
+
+/// The berries of a cluster that haven't been picked.
+fn berries_left(ink: &mut Ink, x: f32, y: f32, r: f32, taken: u16) {
+    let spots = feast::berry_spots(x, y, r);
+    let left = || spots.iter().enumerate().filter(|(k, _)| !gone(taken, *k)).map(|(_, s)| *s);
+    for (x, y) in left() {
+        ink.circle(x, y, r, hex(BERRY));
     }
     ink.details(true);
-    for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.15), (0.05, -1.1)] {
-        ink.circle(x + dx * r * 0.85 - r * 0.35, y + dy * r * 0.85 - r * 0.35, r * 0.3, alpha(hex(WHITE), 0.7));
+    for (x, y) in left() {
+        ink.circle(x - r * 0.35, y - r * 0.35, r * 0.3, alpha(hex(WHITE), 0.7));
     }
     ink.details(false);
 }
@@ -558,6 +583,94 @@ fn yule_log(ink: &mut Ink, p: &Pose) {
     berries(ink, 6.4, -14.6, 1.1);
 }
 
+// ---- bits of food pulled off bigger things
+
+fn marshmallow(ink: &mut Ink, p: &Pose) {
+    // soft: a click squashes it
+    let sq = 0.25 * jiggle(p, 1.2, 12.0);
+    ink.scale(1.0 + sq * 0.6, 1.0 - sq);
+    ink.rect(-3.1, -5.4, 6.2, 5.4, 1.9, hex(0xfffdf8));
+    ink.details(true);
+    ink.ell(0.0, -4.4, 2.3, 0.7, hex(0xf3ece6));
+    ink.line(-1.9, -2.8, -1.9, -1.6, 0.6, hex(WHITE));
+    ink.details(false);
+}
+
+/// A chocolate chip cookie seen face on, `r` across its middle.
+fn cookie(ink: &mut Ink, x: f32, y: f32, r: f32, bright: f32) {
+    let c = shade(hex(0xc98a4b), bright);
+    ink.circle(x, y, r, c);
+    ink.details(true);
+    let k = r / 5.6;
+    ink.ell(x - 0.8 * k, y - 1.0 * k, r * 0.7, r * 0.6, shade(c, 1.07));
+    for (dx, dy) in [(-2.4f32, -1.6f32), (1.6, -2.8), (0.6, 1.0), (-1.8, 1.8), (2.8, 0.2)] {
+        ink.circle(x + dx * k, y + dy * k, 0.78 * k, hex(0x4a2a18));
+    }
+    ink.details(false);
+}
+
+/// One sugared gumdrop standing on (x, y).
+fn gumdrop(ink: &mut Ink, p: &Pose, x: f32, y: f32, k: usize) {
+    let c = hex(feast::GUMDROPS[k]);
+    // domes: a round top on a flat, sugared bottom
+    ink.rect(x - 3.6, y - 3.4, 7.2, 3.4, 0.9, c);
+    ink.ell(x, y - 3.4, 3.6, 3.0, c);
+    ink.details(true);
+    ink.ell_rot(x - 1.4, y - 4.4, 1.2, 0.7, -0.5, alpha(hex(WHITE), 0.6));
+    for j in 0..3 {
+        let (a, b) = (hash(p.seed.wrapping_add(k as u32), j), hash(p.seed.wrapping_add(k as u32), j + 9));
+        ink.circle(x - 2.2 + a * 4.4, y - 5.4 + b * 4.2, 0.35, alpha(hex(WHITE), 0.85));
+    }
+    ink.details(false);
+}
+
+/// A round boiled sweet off a gingerbread house, icing still on its bottom.
+fn sweet(ink: &mut Ink, c: Rgba) {
+    ink.ell(0.0, -0.7, 2.5, 0.9, hex(ICING));
+    ink.circle(0.0, -3.2, 3.0, c);
+    ink.details(true);
+    ink.path(&arc(0.0, -3.2, 1.7, 1.7, 0.2, 1.9, 6), 0.5, shade(c, 0.78));
+    ink.ell_rot(-1.0, -4.4, 1.0, 0.6, -0.6, alpha(hex(WHITE), 0.75));
+    ink.details(false);
+}
+
+fn berry(ink: &mut Ink, p: &Pose) {
+    let white = p.seed % 2 == 1;
+    ink.circle(0.0, -2.6, 2.6, hex(if white { 0xf6f3e8 } else { BERRY }));
+    ink.details(true);
+    ink.circle(-0.9, -3.5, 0.75, alpha(hex(WHITE), 0.8));
+    ink.circle(0.8, -1.5, 0.5, if white { alpha(hex(0x9aa0a8), 0.6) } else { hex(0x7a1018) });
+    ink.details(false);
+}
+
+/// A snowman's nose, lying on its side.
+fn carrot(ink: &mut Ink, p: &Pose) {
+    let c = hex(0xee7d2a);
+    ink.rotate(0.12 * jiggle(p, 1.4, 11.0));
+    for (dx, dy) in [(-3.0f32, -2.6f32), (-3.4, -0.6), (-2.6, 1.2)] {
+        ink.line(-6.0, -2.8, -6.0 + dx, -2.8 + dy, 1.1, hex(0x4a9a52));
+    }
+    ink.line(-4.6, -2.8, -3.0, -2.8, 5.2, c);
+    ink.line(-3.0, -2.7, 2.6, -2.3, 4.0, c);
+    ink.line(2.0, -2.2, 6.4, -1.7, 2.4, c);
+    ink.line(6.0, -1.7, 8.2, -1.4, 1.2, c);
+    ink.details(true);
+    ink.line(-3.4, -4.8, -2.8, -3.2, 0.6, shade(c, 0.75));
+    ink.line(0.2, -1.0, 0.6, -2.4, 0.6, shade(c, 0.75));
+    ink.line(3.2, -3.0, 3.5, -2.0, 0.5, shade(c, 0.75));
+    ink.line(-4.2, -4.4, 1.0, -3.6, 0.5, shade(c, 1.25));
+    ink.details(false);
+}
+
+/// A glass of milk standing at (x, y).
+fn milk(ink: &mut Ink, x: f32, y: f32) {
+    ink.rect(x - 3.25, y - 14.5, 6.5, 14.5, 1.6, hex(0xfafafa));
+    ink.details(true);
+    ink.rect(x - 3.25, y - 14.5, 6.5, 2.8, 1.2, [0.82, 0.90, 1.0, 0.7]);
+    ink.line(x - 1.85, y - 10.5, x - 1.85, y - 2.0, 0.8, alpha(hex(0xd6e0ec), 0.9));
+    ink.details(false);
+}
+
 fn cocoa(ink: &mut Ink, p: &Pose) {
     let mug = hex(pick(p, &MUG));
     // steam: wavy wisps rising and fading
@@ -581,7 +694,10 @@ fn cocoa(ink: &mut Ink, p: &Pose) {
     ink.details(false);
     // marshmallows bobbing; a click dunks them
     let dunk = jiggle(p, 1.5, 8.0).abs() * 1.2;
-    for (k, x) in [-3.6f32, 0.3, 3.6].iter().enumerate() {
+    for (k, x) in feast::MALLOWS.iter().enumerate() {
+        if gone(p.taken, k) {
+            continue;
+        }
         let bob = 0.35 * (p.t * 1.5 + k as f32 * 2.1).sin() + dunk;
         ink.rect(x - 1.5, -20.4 + bob - if k == 1 { 0.6 } else { 0.0 }, 3.0, 2.6, 0.9, hex(0xfffdf8));
     }
@@ -597,38 +713,36 @@ fn cocoa(ink: &mut Ink, p: &Pose) {
 }
 
 fn cookie_plate(ink: &mut Ink, p: &Pose) {
-    let cookie = hex(0xc98a4b);
-    let chip = hex(0x4a2a18);
-    // a glass of milk
-    ink.rect(9.0, -16.5, 6.5, 14.5, 1.6, hex(0xfafafa));
-    ink.details(true);
-    ink.rect(9.0, -16.5, 6.5, 2.8, 1.2, [0.82, 0.90, 1.0, 0.7]);
-    ink.line(10.4, -12.5, 10.4, -4.0, 0.8, alpha(hex(0xd6e0ec), 0.9));
-    ink.details(false);
+    if !gone(p.taken, 3) {
+        milk(ink, 12.25, -2.0);
+    }
     ink.ell(0.0, -2.4, 15.5, 3.0, hex(0xf7f5f1));
     ink.details(true);
     ink.ell(0.0, -2.6, 11.5, 1.9, hex(0xe9e6e0));
     ink.details(false);
     // cookies standing up, one in front of the other; a click knocks the front one
     let knock = 0.18 * jiggle(p, 1.6, 10.0);
-    ink.circle(-4.2, -9.4, 6.4, cookie);
-    ink.save();
-    ink.translate(3.0, -2.0);
-    ink.rotate(knock);
-    ink.circle(0.0, -5.4, 5.6, shade(cookie, 1.05));
-    ink.details(true);
-    for (x, y) in [(-2.4f32, -7.0f32), (1.6, -8.2), (0.6, -4.4), (-1.8, -3.6), (2.8, -5.2)] {
-        ink.circle(x, y, 0.75, chip);
+    if !gone(p.taken, 0) {
+        cookie(ink, -4.2, -9.4, 6.4, 1.0);
     }
-    ink.details(false);
-    ink.restore();
-    ink.details(true);
-    for (x, y) in [(-7.6f32, -11.0f32), (-4.6, -13.4), (-2.0, -11.4), (-7.0, -7.6)] {
-        ink.circle(x, y, 0.8, chip);
+    if !gone(p.taken, 1) {
+        ink.save();
+        ink.translate(3.0, -2.0);
+        ink.rotate(knock);
+        cookie(ink, 0.0, -5.4, 5.6, 1.05);
+        ink.restore();
     }
-    ink.details(false);
     // and one lying flat in front
-    ink.ell(-9.0, -3.4, 4.6, 1.7, shade(cookie, 0.95));
+    if !gone(p.taken, 2) {
+        ink.ell(-9.0, -3.4, 4.6, 1.7, shade(hex(0xc98a4b), 0.95));
+    } else if p.taken & 0b111 == 0b111 {
+        // only crumbs left
+        ink.details(true);
+        for (x, y) in [(-6.0f32, -2.8f32), (-2.0, -2.2), (1.5, -3.0), (4.6, -2.4), (-3.6, -3.2)] {
+            ink.circle(x, y, 0.5, hex(0xc98a4b));
+        }
+        ink.details(false);
+    }
 }
 
 // ---- cosy things
@@ -654,7 +768,7 @@ fn candle(ink: &mut Ink, p: &Pose) {
     // a sprig of holly at its foot
     ink.ell_rot(-3.0, -1.6, 3.2, 1.4, -0.3, hex(GREEN));
     ink.ell_rot(3.2, -1.6, 3.2, 1.4, 0.3, hex(GREEN));
-    berries(ink, 0.0, -2.0, 1.1);
+    berries_left(ink, 0.0, -2.0, 1.1, p.taken);
 }
 
 fn stocking(ink: &mut Ink, p: &Pose) {
@@ -663,12 +777,14 @@ fn stocking(ink: &mut Ink, p: &Pose) {
     ink.rotate(sway(p, 0.035, 0.9) + 0.1 * jiggle(p, 1.6, 10.0));
     // a candy cane poking out the top
     let peek = 0.8 * jiggle(p, 1.6, 10.0).abs();
-    let cane = [(2.6, -26.0), (2.6, -33.0 - peek), (3.3, -34.6 - peek), (4.8, -35.0 - peek), (6.0, -34.0 - peek)];
-    ink.path(&cane, 1.8, hex(0xfbf7f2));
-    ink.details(true);
-    ink.line(2.6, -29.0, 2.6, -30.6 - peek, 1.8, hex(BERRY));
-    ink.line(3.3, -34.6 - peek, 4.8, -35.0 - peek, 1.8, hex(BERRY));
-    ink.details(false);
+    if !gone(p.taken, 0) {
+        let cane = [(2.6, -26.0), (2.6, -33.0 - peek), (3.3, -34.6 - peek), (4.8, -35.0 - peek), (6.0, -34.0 - peek)];
+        ink.path(&cane, 1.8, hex(0xfbf7f2));
+        ink.details(true);
+        ink.line(2.6, -29.0, 2.6, -30.6 - peek, 1.8, hex(BERRY));
+        ink.line(3.3, -34.6 - peek, 4.8, -35.0 - peek, 1.8, hex(BERRY));
+        ink.details(false);
+    }
     // the boot: two fat strokes, round at heel and toe
     ink.line(0.0, -24.0, 0.0, -8.0, 10.0, red);
     ink.line(0.0, -5.0, 5.5, -5.0, 9.5, red);
@@ -943,7 +1059,7 @@ fn holly(ink: &mut Ink, p: &Pose) {
     ink.line(0.0, 0.0, 0.0, -6.0, 1.2, hex(0x6b4126));
     holly_leaf(ink, -0.6, -5.4, 12.0, 3.6, -0.95, g0);
     holly_leaf(ink, 0.6, -5.4, 12.0, 3.6, 0.85, g1);
-    berries(ink, 0.0, -7.6, 2.0);
+    berries_left(ink, 0.0, -7.6, 2.0, p.taken);
 }
 
 fn mistletoe(ink: &mut Ink, p: &Pose) {
@@ -967,11 +1083,12 @@ fn mistletoe(ink: &mut Ink, p: &Pose) {
     }
     ink.details(false);
     // pearly berries
-    for (x, y) in [(-1.6f32, -10.8f32), (1.6, -11.2), (0.0, -9.0), (-3.2, -8.8), (3.0, -9.0)] {
+    let pearls: Vec<(f32, f32)> = feast::PEARLS.iter().enumerate().filter(|(k, _)| !gone(p.taken, *k)).map(|(_, s)| *s).collect();
+    for &(x, y) in &pearls {
         ink.circle(x, y, 1.45, hex(0xf6f3e8));
     }
     ink.details(true);
-    for (x, y) in [(-1.6f32, -10.8f32), (1.6, -11.2), (0.0, -9.0), (-3.2, -8.8), (3.0, -9.0)] {
+    for &(x, y) in &pearls {
         ink.circle(x - 0.4, y - 0.4, 0.4, hex(WHITE));
         ink.circle(x + 0.3, y + 0.5, 0.35, alpha(hex(0x9aa0a8), 0.6));
     }
@@ -1014,7 +1131,7 @@ fn angel(ink: &mut Ink, p: &Pose) {
     let gown = hex(0xfbf8f1);
     let wing = hex(0xeef0f6);
     let hair = hex(0xe9c46a);
-    let flap = 0.08 * (p.t * 1.3).sin() + 0.3 * jiggle(p, 2.0, 7.0);
+    let flap = 0.08 * (p.t * 1.3).sin() + 0.3 * jiggle(p, 2.0, 7.0) - p.act.up * (0.25 + 0.3 * (p.act.t * 15.0).sin());
     for s in [-1.0f32, 1.0] {
         ink.ell_rot(s * 6.2, -17.5, 4.0, 7.6, s * (0.65 + flap), wing);
     }
@@ -1032,9 +1149,16 @@ fn angel(ink: &mut Ink, p: &Pose) {
     ink.line(-2.6, -17.8, 2.6, -17.8, 0.8, hex(GOLD));
     ink.details(false);
     for s in [-1.0f32, 1.0] {
-        ink.line(s * 2.6, -18.4, s * 0.9, -13.8, 2.4, gown);
+        // hands together, or up to its mouth, or thrown wide
+        let (hx, hy) = (lerp(lerp(0.9, 1.3, p.act.arm), 8.0, p.act.ext), lerp(lerp(-13.8, -18.6, p.act.arm), -22.0, p.act.ext));
+        ink.line(s * 2.6, -18.4, s * hx, hy, 2.4, gown);
+        if p.act.on {
+            ink.circle(s * hx, hy, 1.1, hex(SKIN));
+        }
     }
-    ink.circle(0.0, -13.4, 1.3, hex(SKIN));
+    if !p.act.on {
+        ink.circle(0.0, -13.4, 1.3, hex(SKIN));
+    }
     ink.ell(0.0, -24.4, 4.2, 3.4, hair);
     ink.circle(0.0, -23.2, 3.5, hex(SKIN));
     ink.details(true);
@@ -1045,8 +1169,10 @@ fn angel(ink: &mut Ink, p: &Pose) {
     }
     ink.details(false);
     let pulse = 0.8 + 0.2 * (p.t * 1.5).sin();
-    ink.path(&arc(0.0, -29.4, 3.4, 1.0, 0.0, TAU, 14), 1.0, hex(0xf5c842));
-    ink.glow(0.0, -29.4, 8.0 * pulse, hex(0xffe08a), 0.55 * pulse);
+    let halo = -29.4 - 1.6 * p.act.ext;
+    let tip = 1.0 + 1.6 * p.act.ext * (p.act.t * 9.0).sin().abs();
+    ink.path(&arc(0.0, halo, 3.4, tip, 0.0, TAU, 14), 1.0, hex(0xf5c842));
+    ink.glow(0.0, halo, (8.0 + 8.0 * p.act.ext) * pulse, hex(0xffe08a), 0.55 * pulse);
     ink.glow(0.0, -14.0, 18.0, hex(0xfff3c4), 0.18 * pulse);
 }
 
@@ -1056,7 +1182,7 @@ fn nutcracker(ink: &mut Ink, p: &Pose) {
     let red = hex(pick(p, &COAT));
     let black = hex(0x23232b);
     let white = hex(0xf2f0ea);
-    let chomp = jiggle(p, 1.6, 14.0).abs() * 1.6 + every(p.t, 6.0, 0.5, p.seed) * 0.8;
+    let chomp = if p.act.on { p.act.open * 3.4 } else { jiggle(p, 1.6, 14.0).abs() * 1.6 + every(p.t, 6.0, 0.5, p.seed) * 0.8 };
     // a stiff, knees-up march when it's walking
     let (fa, fb) = strides(p);
     for (x, st) in [(-2.2f32, fa), (2.2, fb)] {
@@ -1067,6 +1193,9 @@ fn nutcracker(ink: &mut Ink, p: &Pose) {
     }
     ink.translate(0.0, walk_bob(p, 1.0));
     for (s, st) in [(-1.0f32, fb), (1.0, fa)] {
+        if s > 0.0 && p.act.arm.max(p.act.up) > 0.0 {
+            continue;
+        }
         let hand = (s * 6.7 + st * 1.8, -12.0);
         ink.line(s * 6.7, -19.8, hand.0, hand.1, 2.6, red);
         ink.circle(hand.0, hand.1 + 0.4, 1.3, hex(SKIN));
@@ -1091,7 +1220,9 @@ fn nutcracker(ink: &mut Ink, p: &Pose) {
     ink.line(-2.0, -23.4 + chomp * 0.5, 2.0, -23.4 + chomp * 0.5, 0.7 + chomp * 0.6, hex(DARK));
     for s in [-1.0f32, 1.0] {
         ink.rect(s * 4.2 - if s < 0.0 { 0.0 } else { 1.4 }, -28.4, 1.4, 5.0, 0.4, white);
-        if p.blink {
+        if p.act.joy {
+            happy_eye(ink, s * 1.8, -26.6, 1.0, hex(DARK));
+        } else if p.blink {
             ink.line(s * 1.8 - 0.6, -26.8, s * 1.8 + 0.6, -26.8, 0.5, hex(DARK));
         } else {
             ink.circle(s * 1.8, -26.8, 0.7, hex(DARK));
@@ -1101,20 +1232,32 @@ fn nutcracker(ink: &mut Ink, p: &Pose) {
     }
     ink.circle(0.0, -25.4, 0.8, shade(hex(SKIN), 0.85));
     ink.details(false);
-    // the tall hat with its plume
+    // the tall hat with its plume, blown off a moment by a good crack
+    ink.save();
+    ink.translate(0.0, -p.act.ext);
+    ink.rotate(p.act.ext * 0.05);
     ink.ell(0.0, -38.6, 1.5, 2.2, red);
     ink.rect(-4.6, -37.0, 9.2, 7.8, 1.0, black);
     ink.details(true);
     ink.rect(-4.6, -31.4, 9.2, 1.4, 0.0, hex(GOLD));
     ink.circle(0.0, -34.4, 1.2, hex(GOLD));
     ink.details(false);
+    ink.restore();
+    // his right arm: feeding himself, or a smart salute
+    if p.act.arm.max(p.act.up) > 0.0 {
+        if let Some(h) = crate::decor::hand_xf(Deco::Nutcracker, p, false) {
+            let (x, y) = (h.x, h.y - walk_bob(p, 1.0));
+            feast::bent(ink, (6.2, -19.8), (x, y), 9.0, -1.0, 2.6, red);
+            ink.circle(x, y, 1.4, hex(SKIN));
+        }
+    }
 }
 
 fn rocking_horse(ink: &mut Ink, p: &Pose) {
     let horse = hex(0xf2e6d8);
     let red = hex(RED);
     let wood = hex(0x8a4f2a);
-    let rock = 0.06 * (p.t * 1.6).sin() + 0.22 * jiggle(p, 3.0, 4.5);
+    let rock = 0.06 * (p.t * 1.6).sin() + 0.22 * jiggle(p, 3.0, 4.5) + p.act.ext;
     // it rolls along its rockers as it tips
     let r = 34.0;
     ink.translate(r * rock, -r);
@@ -1130,8 +1273,11 @@ fn rocking_horse(ink: &mut Ink, p: &Pose) {
     ink.path(&[(-9.2, -13.6), (-12.4, -10.6), (-13.0, -6.4)], 2.2, red);
     ink.ell(0.0, -13.0, 9.5, 4.6, horse);
     ink.line(6.4, -15.0, 9.4, -22.0, 4.4, horse);
+    ink.save();
+    p.act.nod(ink, 11.6, -22.4);
     ink.ell_rot(9.8, -26.0, 0.9, 1.8, -0.2, horse);
     ink.ell_rot(11.6, -22.4, 4.2, 2.6, 0.5, horse);
+    ink.restore();
     ink.path(&[(5.4, -16.6), (7.0, -21.0), (8.6, -25.0)], 1.8, red);
     ink.rect(-3.6, -17.8, 7.2, 3.2, 1.2, red);
     ink.details(true);
@@ -1139,8 +1285,13 @@ fn rocking_horse(ink: &mut Ink, p: &Pose) {
     for (x, y) in [(-5.0f32, -12.0f32), (-1.6, -11.0), (2.6, -12.4), (-3.4, -14.6)] {
         ink.circle(x, y, 0.9, alpha(hex(0x9a8e86), 0.45));
     }
+    p.act.nod(ink, 11.6, -22.4);
     ink.path(&[(9.4, -23.6), (12.0, -21.0), (14.2, -20.8)], 0.6, hex(GOLD));
-    ink.circle(11.0, -23.4, 0.65, hex(DARK));
+    if p.act.joy {
+        happy_eye(ink, 11.0, -23.4, 0.9, hex(DARK));
+    } else {
+        ink.circle(11.0, -23.4, 0.65, hex(DARK));
+    }
     ink.circle(14.6, -20.4, 0.4, hex(DARK));
     ink.details(false);
 }
@@ -1170,13 +1321,14 @@ fn drum(ink: &mut Ink, p: &Pose) {
 fn jack_in_box(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     let boing = jiggle(p, 3.0, 9.0);
     let air = if p.air { p.climb } else { 0.0 };
-    let ext = (7.0 + 0.6 * (p.t * 2.2).sin() + 4.0 * boing - 2.5 * air.max(0.0) + 4.0 * (-air).max(0.0) - 2.5 * p.crouch).max(2.0);
+    let ext = (7.0 + 0.6 * (p.t * 2.2).sin() + 4.0 * boing - 2.5 * air.max(0.0) + 4.0 * (-air).max(0.0) - 2.5 * p.crouch).max(2.0) + p.act.ext;
     let top = -16.0 - ext;
     let lean = 0.05 * (p.t * 1.6).sin() + 0.1 * boing - 0.25 * air;
     // the lid, open behind
     ink.save();
     ink.translate(-9.0, -16.0);
-    ink.rotate(-2.0);
+    // (it shuts while he's down there eating)
+    ink.rotate(-2.0 * (1.0 - p.act.up));
     let boxc = hex(pick(p, &JACK));
     ink.rect(0.0, -1.8, 18.0, 1.8, 0.5, shade(boxc, 0.85));
     ink.restore();
@@ -1184,12 +1336,16 @@ fn jack_in_box(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     ink.translate(0.0, -16.0);
     ink.rotate(lean);
     ink.translate(0.0, 16.0);
+    ink.xf = ink.xf.then(&crate::decor::grown(Deco::JackInBox, p));
     let spring: Vec<(f32, f32)> = (0..=8).map(|i| {
         let u = i as f32 / 8.0;
         (if i % 2 == 0 { -2.4 } else { 2.4 }, -16.0 - ext * u)
     }).collect();
     ink.path(&spring, 1.0, hex(0xb8bec8));
-    // ruff, head and hat
+    // ruff, head and hat, squeezed small to fit back in
+    ink.translate(0.0, top);
+    ink.scale(1.0, 1.0 - 0.7 * p.act.up);
+    ink.translate(0.0, -top);
     let ruff = pc(pal, p.seed + 1);
     for k in 0..5 {
         ink.circle(-4.0 + k as f32 * 2.0, top - 0.4, 1.4, if k % 2 == 0 { ruff } else { hex(WHITE) });
@@ -1200,7 +1356,9 @@ fn jack_in_box(ink: &mut Ink, p: &Pose, pal: &[Rgba]) {
     ink.circle(0.0, hy, 4.6, hex(SKIN));
     ink.details(true);
     for s in [-1.0f32, 1.0] {
-        if p.blink {
+        if p.act.joy {
+            happy_eye(ink, s * 1.7, hy - 1.2, 1.0, hex(DARK));
+        } else if p.blink {
             ink.line(s * 1.7 - 0.6, hy - 1.2, s * 1.7 + 0.6, hy - 1.2, 0.5, hex(DARK));
         } else {
             ink.circle(s * 1.7, hy - 1.2, 0.7, hex(DARK));
@@ -1372,7 +1530,10 @@ fn partridge(ink: &mut Ink, p: &Pose) {
     ink.details(false);
     // big pears hanging below the leaves, swinging a little
     let swing = 0.07 * (p.t * 1.2).sin() + 0.15 * jiggle(p, 2.0, 7.0);
-    for (k, (x, y, s)) in [(-7.2f32, -21.0f32, 1.05f32), (7.4, -21.6, 1.1), (-0.6, -20.6, 0.9)].iter().enumerate() {
+    for (k, (x, y, s)) in feast::PEARS.iter().enumerate() {
+        if gone(p.taken, k) {
+            continue;
+        }
         ink.save();
         ink.translate(*x, *y);
         ink.rotate(if k == 1 { -swing } else { swing });
@@ -1380,14 +1541,32 @@ fn partridge(ink: &mut Ink, p: &Pose) {
         ink.restore();
     }
     // the partridge, round and perched on top, bobbing and blinking
-    let bob = every(p.t, 5.0, 0.8, p.seed) + jiggle(p, 1.4, 12.0).abs() * 1.5;
+    ink.xf = ink.xf.then(&crate::decor::grown(Deco::Partridge, p));
+    let bob = if p.act.on { 0.0 } else { every(p.t, 5.0, 0.8, p.seed) + jiggle(p, 1.4, 12.0).abs() * 1.5 };
+    let puff = 1.0 + p.act.ext;
     let (bx, by) = (1.4, -40.0);
     let k = 1.25;
     ink.line(bx - 3.6 * k, by - 0.6 * k, bx - 6.8 * k, by - 3.0 * k, 2.4 * k, hex(0x8c6038));
-    ink.ell(bx, by, 4.6 * k, 3.8 * k, hex(0xa07048));
-    let (hx, hy) = (bx + 3.6 * k, by - 3.2 * k + bob * 0.6);
+    ink.ell(bx, by - 3.8 * k * (puff - 1.0), 4.6 * k * puff, 3.8 * k * puff, hex(0xa07048));
+    if p.act.up > 0.02 {
+        let beat = p.act.up * (1.1 + 0.7 * (p.act.t * 24.0).sin());
+        ink.ell_rot(bx - 4.0 * k, by - 3.4 * k, 4.6 * k, 1.9 * k, beat, hex(0x8c6038));
+    }
+    let (hx, hy) = (bx + 3.6 * k + p.act.hx, by - 3.2 * k + bob * 0.6 + p.act.hy - 3.0 * p.act.ext);
+    let turned = |ink: &mut Ink| {
+        ink.translate(hx, hy);
+        ink.rotate(p.act.hr);
+        ink.translate(-hx, -hy);
+    };
+    ink.save();
+    turned(ink);
     ink.circle(hx, hy, 2.5 * k, hex(0xc8743a));
-    ink.line(hx + 2.3 * k, hy + 0.3, hx + 3.6 * k, hy + 0.8, 1.0 * k, hex(0x6b4a2a));
+    let o = p.act.open;
+    ink.line(hx + 2.3 * k, hy + 0.3 - 0.4 * o, hx + 3.6 * k, hy + 0.8 - 1.6 * o, (1.0 - 0.2 * o) * k, hex(0x6b4a2a));
+    if o > 0.05 {
+        ink.line(hx + 2.2 * k, hy + 1.1, hx + 3.3 * k, hy + 1.2 + 1.0 * o, 0.8 * k, hex(0x6b4a2a));
+    }
+    ink.restore();
     for fx in [-1.2f32, 1.4] {
         ink.line(bx + fx, by + 3.4 * k, bx + fx, by + 4.8 * k, 0.6, hex(0x6b4a2a));
     }
@@ -1397,7 +1576,10 @@ fn partridge(ink: &mut Ink, p: &Pose) {
         let x = bx - 2.6 * k + j as f32 * 1.5 * k;
         ink.line(x, by - 1.4 * k, x + 0.9 * k, by + 0.9 * k, 0.55, hex(0x6b4a2a));
     }
-    if p.blink {
+    turned(ink);
+    if p.act.joy {
+        happy_eye(ink, hx + 1.0 * k, hy - 0.5, 1.0, hex(DARK));
+    } else if p.blink {
         ink.line(hx + 0.4, hy - 0.5, hx + 1.6, hy - 0.5, 0.5, hex(DARK));
     } else {
         ink.circle(hx + 1.0 * k, hy - 0.5, 0.6 * k, hex(DARK));
@@ -1407,7 +1589,8 @@ fn partridge(ink: &mut Ink, p: &Pose) {
 
 fn doves(ink: &mut Ink, p: &Pose) {
     let col = hex(0xcdc3cb);
-    let nuzzle = every(p.t, 6.0, 2.0, p.seed) + jiggle(p, 2.4, 3.0).abs();
+    let nuzzle = if p.act.on { p.act.ext } else { every(p.t, 6.0, 2.0, p.seed) + jiggle(p, 2.4, 3.0).abs() };
+    let sharing = if p.act.meal.is_some() { smoothstep(0.0, 0.3, p.act.t) * (1.0 - smoothstep(1.45, 1.8, p.act.t)) } else { 0.0 };
     for s in [-1.0f32, 1.0] {
         let x = s * 6.5;
         let c = if s < 0.0 { col } else { shade(col, 0.95) };
@@ -1416,12 +1599,15 @@ fn doves(ink: &mut Ink, p: &Pose) {
             ink.line(x + fx, -2.4, x + fx + 0.2, -0.4, 0.7, hex(0xd77a7a));
         }
         ink.ell(x, -6.2, 6.0, 4.6, c);
-        let (hx, hy) = (x - s * (3.6 + nuzzle * 0.7), -11.4 + nuzzle * 0.9);
+        // sharing something: back from it, and in for a peck in turn
+        let peck = if s < 0.0 { p.act.hx } else { p.act.hy };
+        let back = sharing * (3.8 - 2.6 * peck);
+        let (hx, hy) = (x - s * (3.6 + nuzzle * 0.7 - back), -11.4 + nuzzle * 0.9 + 0.8 * peck);
         ink.circle(hx, hy, 3.0, c);
         ink.line(hx - s * 2.8, hy + 0.3, hx - s * 4.0, hy + 0.8, 1.0, hex(0x6b4a3a));
         if p.air {
             // wings up for the hop
-            ink.ell_rot(x + s * 2.2, -10.4, 4.4, 2.0, s * (0.9 + 0.3 * p.climb), shade(c, 0.86));
+            ink.ell_rot(x + s * 2.2, -10.4, 4.4, 2.0, s * (0.9 + 0.3 * p.climb + if p.act.on { 0.5 * (p.act.t * 24.0).sin() } else { 0.0 }), shade(c, 0.86));
         }
         ink.details(true);
         if !p.air {
@@ -1431,7 +1617,9 @@ fn doves(ink: &mut Ink, p: &Pose) {
             ink.line(hx + s * 1.6, hy + 1.4 + k as f32 * 0.7, hx + s * 2.8, hy + 1.6 + k as f32 * 0.7, 0.4, hex(0x3a3238));
         }
         ink.ell(x - s * 1.0, -4.6, 3.0, 1.8, alpha(hex(0xe9c9c4), 0.6));
-        if p.blink || nuzzle > 0.6 {
+        if p.act.joy {
+            happy_eye(ink, hx - s * 1.1, hy - 0.5, 0.9, hex(DARK));
+        } else if p.blink || nuzzle > 0.6 {
             ink.line(hx - s * 1.6, hy - 0.5, hx - s * 0.6, hy - 0.5, 0.45, hex(DARK));
         } else {
             ink.circle(hx - s * 1.1, hy - 0.5, 0.55, hex(DARK));
@@ -1474,41 +1662,72 @@ fn rings(ink: &mut Ink, p: &Pose) {
     }
 }
 
+/// A swallowed lump on its way down a neck (the last point's the head): `g` 0..1.
+fn swallow(ink: &mut Ink, neck: &[(f32, f32)], g: f32, r: f32, col: Rgba) {
+    if g > 0.0 && g < 1.0 {
+        let u = (1.0 - g) * (neck.len() - 1) as f32;
+        let i = (u as usize).min(neck.len() - 2);
+        let f = u - i as f32;
+        ink.circle(lerp(neck[i].0, neck[i + 1].0, f), lerp(neck[i].1, neck[i + 1].1, f), r * (0.6 + 0.4 * (g * PI).sin()), col);
+    }
+}
+
 fn goose(ink: &mut Ink, p: &Pose) {
     let white = hex(0xf7f5ef);
     let orange = hex(0xf0932b);
     let egg = hex(0xf2c14e);
     // now and then it dips its head to admire the egg
-    let dip = every(p.t, 6.5, 1.6, p.seed) + jiggle(p, 1.6, 8.0).abs();
+    let dip = if p.act.on { 0.0 } else { every(p.t, 6.5, 1.6, p.seed) + jiggle(p, 1.6, 8.0).abs() };
     // a waddle: feet slap along, the body rocks from side to side
     let (fa, fb) = strides(p);
+    ink.save();
+    ink.xf = ink.xf.then(&crate::decor::grown(Deco::Goose, p));
     for (x, st) in [(-6.0f32, fa), (-2.2, fb)] {
         let (fx, lift) = (x + st * 1.8, st.max(0.0) * 1.2);
         ink.line(x, -3.4, fx - 0.2, -0.5 - lift, 1.2, orange);
         ink.line(fx - 0.2, -0.5 - lift, fx + 1.6, -0.4 - lift, 1.0, orange);
     }
-    ink.translate(-4.0, -1.0);
-    ink.rotate((p.phase * TAU).sin() * 0.1 * p.moving);
-    ink.translate(4.0, 1.0 + walk_bob(p, 0.8));
+    ink.xf = ink.xf.then(&crate::decor::goose_rock(p));
     ink.ell_rot(-12.0, -10.2, 3.0, 1.6, -0.5, white);
     ink.ell(-4.5, -8.0, 8.0, 5.6, white);
-    let (hx, hy) = (2.4 + dip * 1.8, -21.4 + dip * 3.0);
-    ink.path(&[(0.0, -11.0), (1.6, -15.5), (1.4 + dip * 0.8, -19.0 + dip * 1.6), (hx - 0.6, hy + 0.6)], 3.6, white);
+    let a = &p.act;
+    let (hx, hy) = (2.4 + dip * 1.8 + a.hx, -21.4 + dip * 3.0 + a.hy);
+    let neck = [(0.0, -11.0), (1.6 + a.hx * 0.3, -15.5 + a.hy * 0.3), (1.4 + dip * 0.8 + a.hx * 0.7, -19.0 + dip * 1.6 + a.hy * 0.75), (hx - 0.6, hy + 0.6)];
+    ink.path(&neck, 3.6, white);
+    swallow(ink, &neck, a.gulp, 2.9, white);
+    if a.up > 0.02 {
+        // wings out and beating
+        let beat = a.up * (0.9 + 0.45 * (a.t * 21.0).sin());
+        ink.ell_rot(-8.0, -13.0 - 3.0 * a.up, 7.0, 2.8, beat, shade(white, 0.92));
+    }
     ink.ell(hx, hy, 3.0, 2.5, white);
-    ink.ell_rot(hx + 3.2, hy + 0.5 + dip * 0.4, 2.2, 1.0, 0.15 + dip * 0.3, orange);
+    ink.save();
+    ink.translate(hx, hy);
+    ink.rotate(a.hr);
+    if a.open > 0.05 {
+        ink.ell_rot(3.3, -0.2 - 0.6 * a.open, 2.2, 0.8, 0.1 - 0.35 * a.open, orange);
+        ink.ell_rot(3.0, 1.0 + 0.7 * a.open, 1.9, 0.7, 0.2 + 0.4 * a.open, shade(orange, 0.85));
+    } else {
+        ink.ell_rot(3.2, 0.5 + dip * 0.4, 2.2, 1.0, 0.15 + dip * 0.3, orange);
+    }
+    ink.restore();
     ink.details(true);
     ink.ell_rot(-5.6, -8.6, 5.2, 3.0, -0.12, hex(0xe4e2dc));
     for k in 0..3 {
         let x = -9.0 + k as f32 * 2.2;
         ink.line(x, -8.0, x + 2.4, -6.6, 0.45, hex(0xc9c6be));
     }
-    if p.blink {
+    if p.act.joy {
+        happy_eye(ink, hx + 0.9, hy - 0.6, 0.9, hex(DARK));
+    } else if p.blink {
         ink.line(hx + 0.4, hy - 0.6, hx + 1.4, hy - 0.6, 0.45, hex(DARK));
     } else {
         ink.circle(hx + 0.9, hy - 0.6, 0.55, hex(DARK));
     }
     ink.details(false);
-    // the golden egg, glowing
+    // the golden egg, glowing (it's the goose that grows, not the egg)
+    ink.restore();
+    ink.xf = ink.xf.then(&crate::decor::goose_rock(p));
     ink.ell(9.6, -7.0, 5.0, 6.6, egg);
     ink.details(true);
     ink.ell_rot(7.8, -10.0, 1.4, 2.6, 0.3, alpha(hex(WHITE), 0.7));
@@ -1530,15 +1749,36 @@ fn swan(ink: &mut Ink, p: &Pose) {
     ink.ell(-1.5, -6.5, 10.0, 5.6, white);
     ink.ell_rot(-3.0, -10.0, 7.5, 4.0, -0.25, white);
     let nod = bob * 0.5;
-    ink.path(&[(6.0, -9.0), (8.0, -13.0), (7.6, -17.5), (5.4, -21.0 + nod * 0.3), (5.6, -24.0 + nod * 0.6), (7.4, -25.4 + nod)], 3.0, white);
-    let (hx, hy) = (8.6, -25.2 + nod);
+    let a = &p.act;
+    let bend = |x: f32, y: f32, k: f32| (x + a.hx * k, y + (a.hy + nod) * k);
+    let neck = [bend(6.0, -9.0, 0.0), bend(8.0, -13.0, 0.05), bend(7.6, -17.5, 0.2), bend(5.4, -21.0, 0.4), bend(5.6, -24.0, 0.75), bend(7.4, -25.4, 1.0)];
+    ink.path(&neck, 3.0, white);
+    swallow(ink, &neck, a.gulp, 2.5, white);
+    if a.up > 0.02 {
+        // wings arched up like a heart behind her
+        ink.ell_rot(-6.0, -13.0 - 3.0 * a.up, 7.0, 3.4, 0.55 * a.up + 0.08 * (a.t * 7.0).sin() * a.up, shade(white, 0.95));
+        ink.ell_rot(-3.0, -13.0 - 4.0 * a.up, 7.0, 3.4, 0.85 * a.up, white);
+    }
+    let (hx, hy) = bend(8.6, -25.2, 1.0);
+    ink.save();
+    ink.translate(hx, hy);
+    ink.rotate(a.hr);
+    ink.translate(-hx, -hy);
     ink.ell(hx, hy, 2.6, 2.0, white);
-    ink.ell_rot(hx + 2.8, hy + 0.8, 2.4, 0.95, 0.35, orange);
+    if a.open > 0.05 {
+        ink.ell_rot(hx + 2.9, hy + 0.4 - 0.4 * a.open, 2.4, 0.75, 0.3 - 0.3 * a.open, orange);
+        ink.ell_rot(hx + 2.5, hy + 1.3 + 0.5 * a.open, 2.0, 0.65, 0.45 + 0.35 * a.open, shade(orange, 0.85));
+    } else {
+        ink.ell_rot(hx + 2.8, hy + 0.8, 2.4, 0.95, 0.35, orange);
+    }
     ink.details(true);
     ink.circle(hx + 1.4, hy + 0.2, 1.0, hex(0x2a2a2a));
-    if !p.blink {
+    if p.act.joy {
+        happy_eye(ink, hx + 0.2, hy - 0.6, 0.8, hex(DARK));
+    } else if !p.blink {
         ink.circle(hx + 0.4, hy - 0.6, 0.5, hex(DARK));
     }
+    ink.restore();
     for k in 0..4 {
         let x = -8.0 + k as f32 * 2.6;
         ink.path(&[(x, -11.0), (x + 1.6, -9.6), (x + 3.2, -10.4)], 0.5, hex(0xd8dbe2));
@@ -1577,22 +1817,30 @@ fn piper(ink: &mut Ink, p: &Pose) {
     ink.circle(1.9, -21.6, 1.3, alpha(hex(0xf08a8a), 0.6));
     ink.details(false);
     // the pipe at the lips, both hands on it
-    ink.line(2.8, -22.0, 12.0, -18.0, 1.4, hex(0xc69a5a));
-    ink.circle(12.2, -17.9, 1.2, hex(0xc69a5a));
-    ink.line(-2.0, -18.0, 6.0, -20.2, 2.6, coat);
-    ink.line(2.8, -17.0, 9.2, -19.0, 2.6, coat);
-    ink.circle(6.2, -20.4, 1.2, skin);
-    ink.circle(9.4, -19.2, 1.2, skin);
+    // (hanging down in one of them, while he eats out of the other)
+    let down = p.act.ext;
+    let (a, b) = ((lerp(2.8, 6.4, down), lerp(-22.0, -15.0, down)), (lerp(12.0, 9.8, down), lerp(-18.0, -6.0, down)));
+    let along = |u: f32| (lerp(a.0, b.0, u), lerp(a.1, b.1, u));
+    ink.line(a.0, a.1, b.0, b.1, 1.4, hex(0xc69a5a));
+    ink.circle(b.0 + 0.2, b.1 + 0.1, 1.2, hex(0xc69a5a));
+    let (h1, h2) = (along(0.36), along(lerp(0.7, 0.2, down)));
+    let m = p.act.arm;
+    let h1 = (lerp(h1.0, 3.4, m), lerp(h1.1, -20.0, m));
+    ink.line(2.8, -17.0, h2.0 - 0.2, h2.1 + 0.2, 2.6, coat);
+    ink.line(lerp(-2.0, -1.0, m), -18.0 + 1.2 * m, h1.0 - 0.2, h1.1 + 0.2, 2.6, coat);
+    ink.circle(h1.0, h1.1, 1.2, skin);
+    ink.circle(h2.0, h2.1, 1.2, skin);
     ink.details(true);
     for k in 0..3 {
         let u = 0.62 + k as f32 * 0.1;
-        ink.circle(2.8 + 9.2 * u, -22.0 + 4.0 * u - 0.3, 0.35, hex(DARK));
+        let (x, y) = along(u);
+        ink.circle(x, y - 0.3 * (1.0 - down), 0.35, hex(DARK));
     }
     ink.details(false);
     // notes drift up from the end of the pipe
     for k in 0..2 {
         let s = (p.t * (0.5 + 0.4 * quick) + k as f32 * 0.5).fract();
-        let a = (1.0 - s) * (s / 0.15).min(1.0);
+        let a = (1.0 - s) * (s / 0.15).min(1.0) * if p.act.on { 0.0 } else { 1.0 };
         ink.details(true);
         note(ink, 13.0 + s * 3.0 + (s * 9.0).sin() * 1.2, -21.0 - s * 12.0, 0.9, alpha(hex(0xd29b2a), a));
         ink.details(false);
@@ -1605,9 +1853,11 @@ fn drummer(ink: &mut Ink, p: &Pose) {
     let white = hex(0xf2f0ea);
     let skin = hex(SKIN);
     let quick = 1.0 - smoothstep(0.0, 4.0, p.poked.min(4.0));
-    let beat = p.t * (2.2 + 3.0 * quick);
-    let lift_l = (beat * TAU).sin().max(0.0);
-    let lift_r = (-(beat * TAU).sin()).max(0.0);
+    // (eating, he stops; then it's a solo)
+    let solo = smoothstep(1.75, 1.95, p.act.t) * (1.0 - smoothstep(2.95, 3.05, p.act.t));
+    let (beat, loud) = if p.act.meal.is_some() { (p.act.t * 5.5, solo * 1.7) } else { (p.t * (2.2 + 3.0 * quick), 1.0) };
+    let lift_l = (beat * TAU).sin().max(0.0) * loud;
+    let lift_r = (-(beat * TAU).sin()).max(0.0) * loud;
     let bounce = (lift_l + lift_r) * 0.3;
     let (fa, fb) = strides(p);
     for (x, st) in [(-2.2f32, fa), (2.2, fb)] {
@@ -1622,13 +1872,18 @@ fn drummer(ink: &mut Ink, p: &Pose) {
     ink.line(-4.6, -19.6, 4.0, -9.0, 0.9, white);
     ink.line(4.6, -19.6, -4.0, -9.0, 0.9, white);
     ink.details(false);
+    ink.save();
+    p.act.nod(ink, 0.0, -24.5);
     ink.circle(0.0, -24.5, 4.0, skin);
-    ink.rect(-4.0, -33.6, 8.0, 6.4, 1.0, blue);
-    ink.line(-4.6, -27.4, 4.6, -27.4, 1.0, hex(0x23232b));
+    let hat = p.act.ext;
+    ink.rect(-4.0, -33.6 - hat, 8.0, 6.4, 1.0, blue);
+    ink.line(-4.6, -27.4 - hat, 4.6, -27.4 - hat, 1.0, hex(0x23232b));
     ink.details(true);
-    ink.circle(0.0, -30.4, 1.2, hex(GOLD));
+    ink.circle(0.0, -30.4 - hat, 1.2, hex(GOLD));
     for s in [-1.0f32, 1.0] {
-        if p.blink {
+        if p.act.joy {
+            happy_eye(ink, s * 1.5, -24.4, 0.9, hex(DARK));
+        } else if p.blink {
             ink.line(s * 1.5 - 0.5, -24.6, s * 1.5 + 0.5, -24.6, 0.45, hex(DARK));
         } else {
             ink.circle(s * 1.5, -24.6, 0.6, hex(DARK));
@@ -1637,6 +1892,7 @@ fn drummer(ink: &mut Ink, p: &Pose) {
     }
     ink.path(&arc(0.0, -23.2, 1.2, 0.8, 0.3, PI - 0.3, 4), 0.45, hex(DARK));
     ink.details(false);
+    ink.restore();
     // the drum hung in front
     ink.ell(0.0, -8.4, 6.6, 1.8, white);
     ink.rect(-6.6, -15.0, 13.2, 6.6, 0.5, hex(BRASS));
@@ -1648,9 +1904,16 @@ fn drummer(ink: &mut Ink, p: &Pose) {
     // arms and sticks, beating in turn
     for (s, lift) in [(-1.0f32, lift_l), (1.0, lift_r)] {
         let (hx, hy) = (s * 3.4, -17.6 - lift * 2.4);
+        let tip = (hx - s * 2.6, hy + 1.8 - lift * 1.6);
+        // food held between the ends of both, like chopsticks; or both thrown up for
+        // the last crash
+        let (m, u) = (p.act.arm, p.act.up);
+        let to = |a: f32, b: f32, c: f32| lerp(lerp(a, b, m), c, u);
+        let (hx, hy) = (to(hx, s * 5.6, s * 7.4), to(hy, -18.4, -25.0));
+        let tip = (to(tip.0, s * 2.0, s * 6.0), to(tip.1, -21.2, -31.0));
         ink.line(s * 4.8, -19.4, hx, hy, 2.4, red);
         ink.circle(hx, hy, 1.1, skin);
-        ink.line(hx, hy, hx - s * 2.6, hy + 1.8 - lift * 1.6, 0.9, hex(0xc69a5a));
+        ink.line(hx, hy, tip.0, tip.1, 0.9, hex(0xc69a5a));
     }
 }
 
@@ -1665,25 +1928,19 @@ fn big_pear(ink: &mut Ink, p: &Pose) {
 // ---- the last ten: more sweets and cosy things, and a few that get about
 
 fn gumdrops(ink: &mut Ink, p: &Pose) {
-    let cols = [0xd8232f, 0x2f9a55, 0xf08a24, 0xf2c838, SET_PURPLE, 0xe8559a];
     let bounce = jiggle(p, 1.6, 12.0).abs() * 2.2;
-    // a little pile: three on the bottom, two on those, one on top
-    let drops = [(-7.0f32, 0.0f32, 0usize), (0.0, 0.0, 1), (7.0, 0.0, 2), (-3.5, -5.4, 3), (3.5, -5.4, 4), (0.0, -10.8 - bounce, 5)];
-    // domes: a round top on a flat, sugared bottom
+    // a little pile: three on the bottom, two on those, one on top (fewer once some
+    // have been taken)
+    // (whatever's put in their places holds up the rest)
+    let mut drops = feast::drops(p.taken & !p.filled);
+    let top = drops.iter().map(|d| d.1).fold(0.0, f32::min);
+    drops.retain(|d| !gone(p.taken, d.2));
     for (x, y, k) in drops {
-        ink.rect(x - 3.6, y - 3.4, 7.2, 3.4, 0.9, hex(cols[k]));
-        ink.ell(x, y - 3.4, 3.6, 3.0, hex(cols[k]));
+        gumdrop(ink, p, x, if y == top && y < 0.0 { y - bounce } else { y }, k);
     }
-    ink.details(true);
-    for (x, y, k) in drops {
-        ink.ell_rot(x - 1.4, y - 4.4, 1.2, 0.7, -0.5, alpha(hex(WHITE), 0.6));
-        for j in 0..3 {
-            let (a, b) = (hash(p.seed + k as u32, j), hash(p.seed + k as u32, j + 9));
-            ink.circle(x - 2.2 + a * 4.4, y - 5.4 + b * 4.2, 0.35, alpha(hex(WHITE), 0.85));
-        }
+    if top < 0.0 {
+        glint(ink, p, -1.0, top - 4.2, 4.0, 4.0);
     }
-    ink.details(false);
-    glint(ink, p, -1.0, -15.0, 4.0, 4.0);
 }
 
 fn snow_fort(ink: &mut Ink, p: &Pose) {
@@ -1868,7 +2125,7 @@ fn fox(ink: &mut Ink, p: &Pose) {
     walk_legs_at(ink, p, 4.6, -7.0, 1.6, 7.0, 1.7, 3.2, dark, shade(dark, 0.8), &foot, 0.5);
     ink.translate(0.0, bob);
     // the big tail, swishing
-    let swish = 0.15 * (p.t * (1.6 + 4.0 * p.moving)).sin() + 0.4 * jiggle(p, 1.8, 9.0);
+    let swish = 0.15 * (p.t * (1.6 + 4.0 * p.moving)).sin() + 0.4 * jiggle(p, 1.8, 9.0) + p.act.ext * (0.25 + 0.4 * (p.act.t * 17.0).sin());
     ink.save();
     ink.translate(-7.0, -9.5);
     ink.rotate(-0.35 + swish);
@@ -1882,6 +2139,7 @@ fn fox(ink: &mut Ink, p: &Pose) {
     ink.save();
     ink.translate(7.6, -14.2);
     ink.rotate(look);
+    p.act.nod(ink, 0.0, 0.0);
     ink.ell_rot(-1.8, -3.6, 1.3, 2.6, -0.25, fur);
     ink.ell_rot(1.4, -3.8, 1.3, 2.6, 0.25, fur);
     ink.circle(0.0, 0.0, 3.8, fur);
@@ -1890,7 +2148,9 @@ fn fox(ink: &mut Ink, p: &Pose) {
     ink.ell_rot(-1.8, -4.6, 0.7, 1.2, -0.25, dark);
     ink.ell_rot(1.4, -4.8, 0.7, 1.2, 0.25, dark);
     ink.ell(-1.4, 1.6, 1.6, 1.2, white);
-    if p.blink {
+    if p.act.joy {
+        happy_eye(ink, 1.4, -0.8, 1.1, hex(DARK));
+    } else if p.blink {
         ink.line(0.6, -0.8, 2.0, -0.8, 0.5, hex(DARK));
     } else {
         ink.circle(1.4, -0.8, 0.7, hex(DARK));
@@ -2004,11 +2264,13 @@ fn gift_sack(ink: &mut Ink, p: &Pose) {
     let sack = hex(pick(p, &SACK));
     let pop = jiggle(p, 2.0, 9.0).abs() * 3.0;
     // toys poking out of the top
-    ink.path(&[(-2.6, -20.0), (-2.6, -28.0 - pop), (-1.8, -29.6 - pop), (-0.2, -29.8 - pop), (0.8, -28.6 - pop)], 1.6, hex(0xfbf7f2));
-    ink.details(true);
-    ink.line(-2.6, -23.0, -2.6, -24.6 - pop * 0.5, 1.6, hex(BERRY));
-    ink.line(-1.8, -29.6 - pop, -0.2, -29.8 - pop, 1.6, hex(BERRY));
-    ink.details(false);
+    if !gone(p.taken, 0) {
+        ink.path(&[(-2.6, -20.0), (-2.6, -28.0 - pop), (-1.8, -29.6 - pop), (-0.2, -29.8 - pop), (0.8, -28.6 - pop)], 1.6, hex(0xfbf7f2));
+        ink.details(true);
+        ink.line(-2.6, -23.0, -2.6, -24.6 - pop * 0.5, 1.6, hex(BERRY));
+        ink.line(-1.8, -29.6 - pop, -0.2, -29.8 - pop, 1.6, hex(BERRY));
+        ink.details(false);
+    }
     ink.circle(2.8, -24.6 - pop * 0.6, 2.6, hex(0x2d6fd0));
     chunky_star(ink, 0.6, -28.0 - pop * 0.3, 2.6, 1.6, hex(0xf5c842));
     // the sack: a fat bottom, a gathered neck tied with gold
@@ -2081,10 +2343,14 @@ fn grinch(ink: &mut Ink, p: &Pose) {
     // skinny arms; standing, he rubs his hands together
     let rub = (p.t * 6.0).sin() * (1.0 - p.moving) * every(p.t, 7.0, 2.0, p.seed);
     ink.line(-3.0, -20.0, 1.6, -15.6, 1.4, green);
-    ink.line(3.0, -20.0, 3.6 + rub, -15.4, 1.4, green);
+    if p.act.arm <= 0.0 {
+        ink.line(3.0, -20.0, 3.6 + rub, -15.4, 1.4, green);
+    }
     ink.ell(0.0, -14.0, 6.6, 7.0, green);
     ink.ell(0.4, -20.0, 3.6, 3.0, green);
-    ink.circle(2.4 + rub * 0.5, -15.2, 1.2, green);
+    if p.act.arm <= 0.0 {
+        ink.circle(2.4 + rub * 0.5, -15.2, 1.2, green);
+    }
     ink.details(true);
     for k in 0..6 {
         let a = k as f32 * 1.1;
@@ -2100,6 +2366,8 @@ fn grinch(ink: &mut Ink, p: &Pose) {
     }
     // the head: a sly grin, yellow eyes, a floppy Santa hat
     let (cx, cy) = (1.2, -26.6);
+    ink.save();
+    p.act.nod(ink, cx, cy);
     ink.ell(cx, cy, 5.4, 4.4, green);
     ink.ell(cx + 3.6, cy + 0.6, 2.4, 2.2, green);
     let grin = 0.5 + 0.5 * every(p.t, 6.0, 2.5, p.seed + 3) + (grow - 1.0) * 0.3;
@@ -2110,6 +2378,10 @@ fn grinch(ink: &mut Ink, p: &Pose) {
     }).collect();
     ink.path(&mouth, 0.55, hex(0x3b4a1a));
     for x in [-0.8f32, 2.6] {
+        if p.act.joy {
+            happy_eye(ink, cx + x, cy - 1.0, 1.2, hex(0x3b4a1a));
+            continue;
+        }
         ink.ell(cx + x, cy - 1.0, 1.3, 0.9, hex(0xf2e04a));
         if !p.blink {
             ink.circle(cx + x + 0.3 + p.look * 0.2, cy - 1.0, 0.45, hex(0xc0262d));
@@ -2122,4 +2394,6 @@ fn grinch(ink: &mut Ink, p: &Pose) {
     ink.line(cx + 1.4, cy - 9.0, cx + 6.6 + flop * 0.4, cy - 7.0 + flop * 0.3, 2.6, red);
     ink.circle(cx + 7.0 + flop * 0.5, cy - 6.2 + flop * 0.4, 1.6, hex(SNOW));
     ink.rect(cx - 5.4, cy - 3.8, 10.8, 2.6, 1.3, hex(SNOW));
+    ink.restore();
+    crate::decor::eating_arm(ink, Deco::Grinch, p, (3.0, -20.0), 8.0, 1.6, green, 1.3, green);
 }

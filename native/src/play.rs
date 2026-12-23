@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::decor::Mount;
+use crate::feast;
 
 /// Sitting wherever it was put, on the body of what it's on (`dx`, `dy`: where, in that
 /// body's own units; `to2` 1: it faces the other way to what it's on).
@@ -29,6 +30,10 @@ pub const HEAD: u8 = 20;
 /// mouth; and a snowman's other hand.
 pub const HAND: u8 = 21;
 pub const HAND2: u8 = 22;
+/// Being fed to it (never a mount: only where carried food would go).
+pub const FEED: u8 = 30;
+/// Where a bit of food was pulled off it, shrunk to fit: this plus which bit.
+pub const SLOT: u8 = 40;
 /// hanging from the string of lights (`dx`: where along it, a share of the width)
 pub const HANG: u8 = 12;
 /// sitting on the string of lights (a bird)
@@ -44,7 +49,14 @@ const ON_LIGHTS: u8 = 4;
 /// A saved mount this version understands (older builds had special spots: those
 /// things just come back down on the snow).
 pub fn restorable(m: &Mount) -> bool {
+    if slot(m.spot).is_some() {
+        return m.kind == ON_THING;
+    }
     m.kind <= ON_LIGHTS && matches!(m.spot, FREE | HEAD | HAND | HAND2 | HANG | SIT) && (m.kind == ON_LIGHTS) == matches!(m.spot, HANG | SIT)
+}
+
+fn slot(spot: u8) -> Option<u8> {
+    (SLOT..SLOT + 16).contains(&spot).then(|| spot - SLOT)
 }
 
 fn kind_of(t: Target) -> u8 {
@@ -62,7 +74,7 @@ fn id_of(t: Target) -> u32 {
     }
 }
 
-fn host_of(m: &Mount) -> Option<Target> {
+pub fn host_of(m: &Mount) -> Option<Target> {
     match m.kind {
         ON_THING => Some(Target::Thing(m.to)),
         ON_PET => Some(Target::Pet(m.to)),
@@ -248,13 +260,16 @@ fn fit(y: &Win, child: Target, host: Target, part: u8, sc: f32) -> f32 {
     let Target::Thing(id) = child else { return 1.0 };
     let Some(th) = y.things.iter().find(|t| t.id == id) else { return 1.0 };
     let u = th.unit(sc);
-    let (hw, h) = th.kind.size();
+    let (hw, h) = th.extent();
     let (cw, ch) = (hw * 2.0 * u, h * u);
     let host_h = rect(y, host, sc).map_or(ch, |r| r[3] - r[1]);
+    if let (Some(bit), Target::Thing(hid)) = (slot(part), host) {
+        return y.things.iter().find(|t| t.id == hid).and_then(|h| Some(feast::empty(h.kind, h.seed, h.taken, h.filled).into_iter().find(|p| p.bit == bit)?.scale(th.kind) * h.unit(sc) / u)).unwrap_or(1.0);
+    }
     match part {
         HEAD => {
             let head = match host {
-                Target::Thing(hid) => y.things.iter().find(|t| t.id == hid).map_or(6.0 * sc, |t| decor::head_r(t.kind) * 1.1 * t.unit(sc)),
+                Target::Thing(hid) => y.things.iter().find(|t| t.id == hid).map_or(6.0 * sc, |t| decor::head_r(t.kind) * 1.1 * t.head_unit(sc)),
                 Target::Pet(pid) => y.pets.iter().find(|p| p.id == pid).map_or(6.0 * sc, |p| if p.breed.is_dog() { 6.0 } else { 6.5 } * sc * p.size()),
                 Target::Man(mid) => y.men.iter().find(|m| m.id == mid).map_or(10.0 * sc, |m| m.r[2]),
                 Target::Gift(_) => 10.0 * sc,
@@ -293,7 +308,7 @@ fn part_at(y: &Win, host: Target, child: Target, f: (f32, f32), sc: f32) -> u8 {
     }
     let near = |reach: f32| part_frame(y, host, HEAD, sc).is_some_and(|h| (h.x - f.0).hypot(h.y - f.1) < reach);
     let on_head = match host {
-        Target::Thing(id) => y.things.iter().find(|t| t.id == id).is_some_and(|t| t.has_head() && near(11.0 * t.unit(sc))),
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id).is_some_and(|t| t.has_head() && near(11.0 * if t.kind == Deco::Partridge { 0.6 } else { 1.0 } * t.head_unit(sc))),
         Target::Pet(id) => y.pets.iter().find(|p| p.id == id).is_some_and(|p| near(10.0 * sc * p.size())),
         Target::Man(id) => y.men.iter().find(|m| m.id == id).is_some_and(|m| near(m.r[2] * 1.9)),
         Target::Gift(_) => false,
@@ -407,7 +422,11 @@ fn shown(y: &Win, t: Target) -> bool {
 
 /// Take a thing off whatever it sits on (it's been picked up).
 pub fn unmount(t: &mut Thing) {
-    if t.on.is_some() {
+    if let Some(m) = t.on {
+        if slot(m.spot).is_some() {
+            // out of the little place it was in: it grows back
+            t.grow_from(t.place.k);
+        }
         t.on = None;
         t.place.k = 1.0;
         t.place.rot = 0.0;
@@ -450,7 +469,9 @@ fn grip(y: &Win, t: Target, sc: f32) -> Option<((f32, f32), (f32, f32))> {
             let u = th.unit(sc);
             let f = facing(y, t);
             let (gx, gy) = thing_grip(th.kind);
-            ((f * gx * u, gy * u), (0.0, -th.kind.size().1 * u * 0.5))
+            // (by the top of whoever's grown out of the top of it)
+            let gy = if decor::perch(th.kind).is_some() { -th.extent().1 } else { gy };
+            ((f * gx * u, gy * u), (0.0, gy.min(-th.kind.size().1) * u * 0.5))
         }
         Target::Pet(id) => {
             let p = y.pets.iter().find(|p| p.id == id)?;
@@ -628,6 +649,100 @@ pub fn inside_tree(y: &Win, target: Target, point: (f32, f32), sc: f32, pad: f32
         })
 }
 
+/// The middle of a thing on screen.
+fn middle(t: &Thing, sc: f32) -> (f32, f32) {
+    (t.x, t.y - t.kind.size().1 * t.unit(sc) * 0.5)
+}
+
+/// Where on `host` a carried bit of food would go back to: the nearest place that's had
+/// its food pulled off and has nothing in it since (one that had just this, if there is
+/// one), and how far off that is, px.
+fn vacancy(y: &Win, host: Target, child: Target, sc: f32) -> Option<(feast::Part, (f32, f32), f32)> {
+    let (Target::Thing(hid), Target::Thing(cid)) = (host, child) else { return None };
+    let h = y.things.iter().find(|t| t.id == hid && t.taken != 0)?;
+    let food = y.things.iter().find(|t| t.id == cid).filter(|t| t.portion().is_some())?;
+    let at = middle(food, sc);
+    let fr = part_frame(y, host, FREE, sc)?;
+    feast::empty(h.kind, h.seed, h.taken, h.filled)
+        .into_iter()
+        .filter(|p| !y.things.iter().any(|t| t.id != cid && t.on.is_some_and(|m| m.kind == ON_THING && m.to == hid && m.spot == SLOT + p.bit)))
+        .map(|p| {
+            let s = fr.apply(p.x, p.y);
+            (p, s, (s.0 - at.0).hypot(s.1 - at.1))
+        })
+        .min_by(|a, b| (!a.0.is(food.kind, food.seed)).cmp(&!b.0.is(food.kind, food.seed)).then(a.2.total_cmp(&b.2)))
+}
+
+/// Who a carried bit of food would be fed to if let go of now (Alt held): whoever
+/// would eat it whose mouth is nearest, if it's held up to them.
+pub fn feed_candidate(y: &Win, t: Target, sc: f32) -> Option<Snap> {
+    let Target::Thing(id) = t else { return None };
+    let food = y.things.iter().find(|t| t.id == id)?;
+    food.portion()?;
+    let at = middle(food, sc);
+    let things = y.things.iter().filter(|o| o.id != id && o.would_eat(food.kind)).map(|o| Target::Thing(o.id));
+    let pets = y.pets.iter().filter(|p| p.would_eat()).map(|p| Target::Pet(p.id));
+    let men = y.men.iter().filter(|m| m.would_eat()).map(|m| Target::Man(m.id));
+    things
+        .chain(pets)
+        .chain(men)
+        .filter(|&h| shown(y, h) && !rides_on(y, h, t))
+        .filter_map(|h| {
+            let (mx, my) = mouth_of(y, h, sc)?;
+            let d = (mx - at.0).hypot(my - at.1);
+            let r = visible_bounds(y, h, rect(y, h, sc)?);
+            let pad = 8.0 * sc;
+            let over = at.0 > r[0] - pad && at.0 < r[2] + pad && at.1 > r[1] - pad && at.1 < r[3] + pad;
+            (over || d < 36.0 * sc).then_some((h, (mx, my), d))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(h, at, _)| Snap { to: id_of(h), kind: kind_of(h), spot: FEED, at })
+}
+
+/// Where someone's mouth is on screen.
+fn mouth_of(y: &Win, t: Target, sc: f32) -> Option<(f32, f32)> {
+    let at = match t {
+        Target::Thing(id) => y.things.iter().find(|t| t.id == id)?.mouth(sc, y.t)?,
+        Target::Pet(id) => {
+            let p = y.pets.iter().find(|p| p.id == id)?;
+            let (root, pose) = pet_root(y, p, sc);
+            let m = root.then(&feast::pet_mouth(p.breed, &pose).0);
+            (m.x, m.y)
+        }
+        Target::Man(id) => {
+            let m = y.men.iter().find(|m| m.id == id)?;
+            part_frame(y, t, HEAD, sc)?.apply(0.0, m.r[2] * 0.42)
+        }
+        Target::Gift(_) => return None,
+    };
+    Some(attachment_transform(y, t).map_or(at, |xf| xf.apply(at.0, at.1)))
+}
+
+/// Food put back where some was pulled off: once it has shrunk into place it's just
+/// part of the thing again (if it's what was there).
+fn settle_food(y: &mut Win, sc: f32) -> bool {
+    let done: Vec<(u32, u32, u8)> = y
+        .things
+        .iter()
+        .filter(|t| !t.held)
+        .filter_map(|t| {
+            let m = t.on?;
+            let bit = slot(m.spot)?;
+            let h = y.things.iter().find(|h| h.id == m.to)?;
+            let part = feast::empty(h.kind, h.seed, h.taken, h.filled).into_iter().find(|p| p.bit == bit)?;
+            let k = fit(y, Target::Thing(t.id), Target::Thing(h.id), m.spot, sc);
+            (part.is(t.kind, t.seed) && (t.place.k / k - 1.0).abs() < 0.04).then_some((t.id, h.id, bit))
+        })
+        .collect();
+    for &(id, host, bit) in &done {
+        y.things.retain(|t| t.id != id);
+        if let Some(h) = y.things.iter_mut().find(|h| h.id == host) {
+            h.taken &= !(1 << bit);
+        }
+    }
+    !done.is_empty()
+}
+
 /// Where carried `t` would go if let go of now, if anywhere: the string of lights if
 /// it's held up to it, else (only while `stack`ing: Ctrl held) whatever its feet are
 /// over, the top of a pile first. Not down at the foot of something, so things can
@@ -653,6 +768,25 @@ pub fn candidate(y: &Win, t: Target, sc: f32, stack: bool) -> Option<Snap> {
     }
     if !stack {
         return None;
+    }
+    // food, over something that's had some pulled off it: back in its place
+    let back = y
+        .things
+        .iter()
+        .map(|o| Target::Thing(o.id))
+        .filter(|&h| h != t && !held(y, h) && shown(y, h) && !rides_on(y, h, t))
+        .filter_map(|h| {
+            let (_, at, d) = vacancy(y, h, t, sc)?;
+            let Target::Thing(id) = t else { return None };
+            let m = middle(y.things.iter().find(|o| o.id == id)?, sc);
+            let r = visible_bounds(y, h, rect(y, h, sc)?);
+            let pad = 8.0 * sc;
+            let over = m.0 > r[0] - pad && m.0 < r[2] + pad && m.1 > r[1] - pad && m.1 < r[3] + pad;
+            (over || d < 24.0 * sc).then_some((h, at, d))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2));
+    if let Some((h, at, _)) = back {
+        return Some(Snap { to: id_of(h), kind: ON_THING, spot: SLOT, at });
     }
     let hosts = y
         .things
@@ -794,6 +928,15 @@ fn big_tree_branches_follow_resize_and_leave_corners_clear() {
     }
 }
 
+/// The colour of all that says food's about to be fed to someone (Alt), as against the
+/// gold of putting things on things (Ctrl).
+pub const FEED_PINK: u32 = 0xff7fb0;
+
+/// Would what's being carried be fed to someone if let go of now?
+pub fn feeding(y: &Win) -> bool {
+    y.play.snap.is_some_and(|s| s.spot == FEED)
+}
+
 /// What the thing being carried would go onto, to outline it.
 pub fn outlined(y: &Win) -> Option<Target> {
     let s = y.play.snap.or(y.play.demo_snap)?;
@@ -803,21 +946,42 @@ pub fn outlined(y: &Win) -> Option<Target> {
 /// Put `t` where `s` says: it stays just where it is on whatever it went on (or hangs
 /// from the lights), with a little sparkle, and whatever it went on reacts.
 pub fn attach(y: &mut Win, t: Target, s: Snap, rng: &mut Rng, pal: &[Rgba], sc: f32) {
+    // a carrot for a snowman without a nose
+    if let (Target::Thing(id), ON_MAN) = (t, s.kind) {
+        if y.things.iter().any(|t| t.id == id && t.kind == Deco::Carrot) {
+            if let Some(m) = y.men.iter_mut().find(|m| m.id == s.to && m.parts.nose > 1) {
+                m.parts.nose = snowman::Parts::random(m.parts.seed).nose;
+                m.pop.kick(-150.0 * sc);
+                m.wave_for = 1.4;
+                let head = m.head();
+                y.things.retain(|t| t.id != id);
+                sparkle(&mut y.bits, rng, head.0, head.1, 9, 10.0 * sc, pal, sc);
+                y.play.mark(Target::Man(s.to), Mark::Heart);
+                return;
+            }
+        }
+    }
     let mount = if s.kind == ON_LIGHTS {
         let w = y.play.size.0.max(1.0);
         Mount { to: 0, kind: ON_LIGHTS, spot: s.spot, dx: s.at.0 / w, dy: 0.0, to2: 0 }
     } else {
         let Some(host) = host_of(&Mount { to: s.to, kind: s.kind, spot: FREE, dx: 0.0, dy: 0.0, to2: 0 }) else { return };
         let Some(f) = feet(y, t) else { return };
-        let part = part_at(y, host, t, f, sc);
+        let empty = vacancy(y, host, t, sc).filter(|_| s.spot == SLOT).map(|v| v.0);
+        let part = empty.map_or_else(|| part_at(y, host, t, f, sc), |p| SLOT + p.bit);
         let Some(fr) = part_frame(y, host, part, sc) else { return };
         let (mut dx, mut dy) = inverse(&fr).apply(f.0, f.1);
+        if let (Some(p), Target::Thing(id)) = (empty, t) {
+            // its middle just where the old one's was
+            let Some(food) = y.things.iter().find(|t| t.id == id).map(|t| t.kind) else { return };
+            (dx, dy) = (p.x, p.y + food.size().1 * 0.5 * p.scale(food));
+        }
         // a hat goes on properly: on the crown, pulled down a little
         if part == HEAD && matches!(t, Target::Thing(id) if y.things.iter().any(|o| o.id == id && is_hat(o.kind))) {
             let r = head_size(y, host);
             (dx, dy) = (0.0, -r * 0.55);
         }
-        let turned = facing(y, t) * facing_and_turn(&fr).0 < 0.0;
+        let turned = empty.is_none() && facing(y, t) * facing_and_turn(&fr).0 < 0.0;
         Mount { to: s.to, kind: s.kind, spot: part, dx, dy, to2: turned as u32 }
     };
     match t {
@@ -899,12 +1063,31 @@ pub fn attach(y: &mut Win, t: Target, s: Snap, rng: &mut Rng, pal: &[Rgba], sc: 
     }
 }
 
+/// Note which things have food put where some was pulled off, and keep that food just
+/// there (a pile of gumdrops shifts about as it's picked from).
+fn keep_food_places(y: &mut Win) {
+    if !y.things.iter().any(|t| t.taken != 0) {
+        return;
+    }
+    let put: Vec<(u32, u32, u8, Deco)> = y.things.iter().filter(|t| !t.held).filter_map(|t| t.on.filter(|m| m.kind == ON_THING).and_then(|m| Some((t.id, m.to, slot(m.spot)?, t.kind)))).collect();
+    for h in y.things.iter_mut() {
+        h.filled = put.iter().filter(|p| p.1 == h.id).fold(0, |f, p| f | 1 << p.2) & h.taken;
+    }
+    for (id, host, bit, food) in put {
+        let Some(part) = y.things.iter().find(|h| h.id == host).and_then(|h| feast::empty(h.kind, h.seed, h.taken, h.filled).into_iter().find(|p| p.bit == bit)) else { continue };
+        if let Some(m) = y.things.iter_mut().find(|t| t.id == id).and_then(|t| t.on.as_mut()) {
+            (m.dx, m.dy) = (part.x, part.y + food.size().1 * 0.5 * part.scale(food));
+        }
+    }
+}
+
 /// Keep everything that sits on something (or hangs) where it belongs, piles from the
 /// bottom up; whatever has lost what it sat on drops to the snow.
 fn place_mounts(y: &mut Win, sc: f32, rng: &mut Rng) {
     // Avoid retracing every stack for bounds, poses and drawing when all
     // the decorations are at their normal size.
     y.play.scaling_attachments = y.things.iter().any(|t| t.branch_scale < 1.0);
+    keep_food_places(y);
     let mounted: Vec<(Target, Mount)> = y
         .things
         .iter()
@@ -946,6 +1129,14 @@ fn place_mounts(y: &mut Win, sc: f32, rng: &mut Rng) {
     }
     let gone: Vec<Target> = y.play.swings.iter().map(|s| s.on).filter(|&t| !mount_of(y, t).is_some_and(|m| m.kind == ON_LIGHTS && m.spot == HANG)).collect();
     y.play.swings.retain(|s| !gone.contains(&s.on));
+}
+
+/// A frame of just the stacking.
+#[cfg(test)]
+pub fn settle_for_test(y: &mut Win, rng: &mut Rng) {
+    y.play.dt = 0.03;
+    place_mounts(y, 1.0, rng);
+    settle_food(y, 1.0);
 }
 
 /// Put something at `at` (its feet), tipped `rot`, facing `turn` if that's given.
@@ -1129,6 +1320,12 @@ pub fn step(sh: &mut Shared, y: &mut Win, pile: &mut Pile, _puffs: &mut Vec<Puff
         stage_step(sh, y, pile, rng, c);
         *lively = true;
     }
+    if settle_food(y, c.sc) {
+        sh.save_due = true;
+        *lively = true;
+    }
+    // food shrinking into place, or on its way out of one
+    *lively |= y.things.iter().any(|t| t.on.is_some_and(|m| slot(m.spot).is_some()) && t.squash_moving());
     let mounted = y.things.iter().any(|t| t.on.is_some()) || y.men.iter().any(|m| m.on.is_some()) || y.pets.iter().any(|p| p.on.is_some()) || y.gifts.iter().any(|g| g.on.is_some());
     if mounted {
         place_mounts(y, c.sc, rng);
@@ -1299,6 +1496,16 @@ pub fn draw_front(ink: &mut Ink, gpu: &Gpu, y: &Win, c: &Ctx, _pal: &[Rgba]) {
     let carried = y.drag.as_ref().map(|d| d.target).or(p.demo.as_ref().map(|d| d.what));
     for s in snaps.iter().filter(|s| s.kind != ON_LIGHTS) {
         let (Some(child), Some(host)) = (carried, host_of(&Mount { to: s.to, kind: s.kind, spot: FREE, dx: 0.0, dy: 0.0, to2: 0 })) else { continue };
+        if s.spot == FEED || s.spot == SLOT {
+            // a mouth to feed, or the place it goes back in
+            let (at, r) = match vacancy(y, host, child, sc).filter(|_| s.spot == SLOT) {
+                Some((p, at, _)) => (at, p.r.max(2.5) * sc * decor::UNIT),
+                None => (mouth_of(y, host, sc).unwrap_or(s.at), 5.0 * sc),
+            };
+            let pulse = 0.5 + 0.5 * (y.t * 7.0).sin();
+            ink.glow(at.0, at.1, r * (3.4 + 0.6 * pulse), hex(if s.spot == FEED { FEED_PINK } else { 0xffd75e }), 0.6 + 0.3 * pulse);
+            continue;
+        }
         let Some(f) = feet(y, child) else { continue };
         let part = part_at(y, host, child, f, sc);
         if part == FREE {

@@ -180,6 +180,23 @@ pub fn all() -> impl Iterator<Item = &'static Item> {
     FIXED.iter().chain([&TREE, &MENORAH]).chain(EXTRA.iter().map(|(_, it)| it))
 }
 
+/// Bits of food pulled off bigger things: kept in the box like anything else, but in
+/// no present and not part of the collection.
+pub const PIECES: [Item; 7] = [
+    it("marshmallow", "Marshmallow", Find::Thing(Deco::Marshmallow)),
+    it("cookie", "Cookie", Find::Thing(Deco::Cookie)),
+    it("gumdrop", "Gumdrop", Find::Thing(Deco::Gumdrop)),
+    it("sweet", "Sweet", Find::Thing(Deco::Sweet)),
+    it("berry", "Berry", Find::Thing(Deco::Berry)),
+    it("carrot", "Carrot", Find::Thing(Deco::Carrot)),
+    it("milk", "Glass of milk", Find::Thing(Deco::Milk)),
+];
+
+/// The find that's this thing, bits of food included.
+pub fn thing(d: Deco) -> Option<&'static Item> {
+    all().chain(PIECES.iter()).find(|i| i.find == Find::Thing(d))
+}
+
 pub fn by_key(key: &str) -> Option<&'static Item> {
     all().chain(std::iter::once(&SNOWMAN)).find(|i| i.key == key)
 }
