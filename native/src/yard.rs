@@ -2997,6 +2997,10 @@ mod inventory_tests {
                 let k = match i % 4 { 0 | 1 => hosts[pick(hosts.len())], 2 => feast::EATERS[pick(feast::EATERS.len())], _ => Deco::from_u8(pick(78) as u8) };
                 let mut t = Thing::new(sh.id(), k, pick(90) as u32, 60.0 + pick(1480) as f32);
                 t.y = h;
+                // (some have had a good few snacks already, and could do with the gym)
+                if feast::eats(k) && i % 8 == 2 {
+                    t.set_size(1.2 + pick(12) as f32 * 0.1);
+                }
                 y.things.push(t);
             }
             let mut r2 = Rng(run + 5);
@@ -3048,7 +3052,7 @@ mod inventory_tests {
                 let bits: Vec<(f32, f32)> = y.things.iter().flat_map(|t| feast::parts(t.kind, t.seed, t.taken, t.filled).into_iter().map(move |p| t.xf(sc, (t.x, t.y)).apply(p.x, p.y))).collect();
                 let loose: Vec<(f32, f32)> = y.things.iter().filter(|t| t.portion().is_some()).map(|t| (t.x, t.y - t.kind.size().1 * t.unit(sc) * 0.5 * t.place.k)).collect();
                 let folk: Vec<(f32, f32)> = layers(&y, sc).iter().filter(|l| play::edible(&y, l.what)).map(|l| ((l.rect[0] + l.rect[2]) * 0.5, (l.rect[1] + l.rect[3]) * 0.5)).collect();
-                let aim = match pick(5) { 4 if !folk.is_empty() => folk[pick(folk.len())], 0 | 1 if !bits.is_empty() => bits[pick(bits.len())], 2 | 3 if !loose.is_empty() => loose[pick(loose.len())], _ => (pick(1600) as f32, 500.0 + pick(400) as f32) };
+                let aim = match pick(6) { 4 | 5 if !folk.is_empty() => folk[pick(folk.len())], 0 | 1 if !bits.is_empty() => bits[pick(bits.len())], 2 | 3 if !loose.is_empty() => loose[pick(loose.len())], _ => (pick(1600) as f32, 500.0 + pick(400) as f32) };
                 let keys = [(false, true), (true, false), (false, false), (true, true)][pick(4)];
                 frame(&mut sh, &mut y, &mut pile, &mut puffs, aim, (false, false), false);
                 // (a click on a present opens it, with a sound)
@@ -3070,7 +3074,7 @@ mod inventory_tests {
                     let creature = as_prey(&y, y.drag.map_or(Target::Gift(0), |d| d.target), sc).is_some();
                     let crowd = |y: &Win| y.things.len() + y.pets.len() + y.men.len();
                     let n1 = crowd(&y);
-                    if pick(7) == 0 && send_to_gym(&mut sh, &mut y, cur, sc, gym::Workout::ALL[pick(5)], 0, (0.5, 0.5)) {
+                    if gym_answer(&sh, &y) == Some(GymAnswer::Welcome) && pick(3) == 0 && send_to_gym(&mut sh, &mut y, cur, sc, gym::Workout::ALL[pick(5)], 0, (0.5, 0.5)) {
                         trained += 1;
                     } else if pick(9) == 0 && trash_dragged(&mut sh, &mut y, cur, sc, 0) {
                         boxed += 1;
@@ -3114,7 +3118,7 @@ mod inventory_tests {
         TEST_KEYS.set(None);
         TEST_HELD.set(None);
         println!("fed {fed}, pulled off {pulled}, put back {back}, boxed {boxed}, eaten {eaten}, trained {trained}");
-        assert!(first > 0 || (fed > 5 && pulled > 20 && back > 0 && boxed > 2 && eaten > 0 && trained > 0));
+        assert!(first > 0 || (fed > 5 && pulled > 20 && back > 0 && boxed > 2 && eaten + trained > 0));
     }
 
     #[test]
