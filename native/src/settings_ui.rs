@@ -228,6 +228,8 @@ struct SettingsApp {
 struct YardView {
     painter: Option<crate::album::Painter>,
     pics: std::collections::HashMap<String, egui::TextureHandle>,
+    /// what the Christmas clock read when `pics` were drawn
+    clock: crate::advent::Left,
     inventory: crate::yard::Inventory,
     held: Option<u32>,
     positions: std::collections::HashMap<u32, Vec2>,
@@ -252,6 +254,7 @@ impl YardView {
         Self {
             painter: None,
             pics: Default::default(),
+            clock: crate::advent::countdown(),
             inventory,
             held: None,
             positions: Default::default(),
@@ -1651,6 +1654,12 @@ impl SettingsApp {
         ));
         if view.read_at.elapsed() > Duration::from_millis(120) {
             view.read_at = Instant::now();
+            // the Christmas clock ticked over: its saved pictures are out of date
+            let clock = crate::advent::countdown();
+            if clock != view.clock {
+                view.clock = clock;
+                view.pics.clear();
+            }
             let st = yard_stamp();
             if st != view.stamp {
                 if let Some(inventory) = crate::yard::inventory() {

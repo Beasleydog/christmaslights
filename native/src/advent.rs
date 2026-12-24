@@ -227,10 +227,31 @@ pub fn today() -> (i32, u16, u16) {
     }
 }
 
-/// Count calendar days so Christmas Eve reads 1 all day.
-pub fn countdown() -> u32 {
+/// What the Christmas clock has left to count.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Left {
+    Days(u32),
+    /// Christmas Eve: hours to midnight, 24 down to 1
+    Hours(u32),
+    Christmas,
+}
+
+/// Whole calendar days until Christmas Eve, then the hours left of it. `HL_ADVENT_HOUR=n`
+/// pretends it's hour `n` (0..=23), as `HL_ADVENT_DAY` does the day.
+pub fn countdown() -> Left {
     let (year, month, day) = today();
-    remaining(year, month as u32, day as u32)
+    let hour = std::env::var("HL_ADVENT_HOUR").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    let hour = hour.unwrap_or_else(|| unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wHour as u32);
+    left(year, month as u32, day as u32, hour)
+}
+
+/// Part hours round up, so the last hour reads 1 right up to midnight.
+fn left(year: i32, month: u32, day: u32, hour: u32) -> Left {
+    match remaining(year, month, day) {
+        0 => Left::Christmas,
+        1 => Left::Hours(24 - hour.min(23)),
+        n => Left::Days(n),
+    }
 }
 
 fn remaining(year: i32, month: u32, day: u32) -> u32 {
@@ -245,6 +266,16 @@ fn countdown_rolls_over_at_local_midnight() {
     assert_eq!(remaining(2026, 12, 25), 0);
     assert_eq!(remaining(2026, 12, 26), 364);
     assert_eq!(remaining(2027, 12, 26), 365);
+}
+
+#[test]
+fn countdown_turns_to_hours_on_christmas_eve() {
+    assert_eq!(left(2026, 12, 23, 23), Left::Days(2));
+    assert_eq!(left(2026, 12, 24, 0), Left::Hours(24));
+    assert_eq!(left(2026, 12, 24, 12), Left::Hours(12));
+    assert_eq!(left(2026, 12, 24, 23), Left::Hours(1));
+    assert_eq!(left(2026, 12, 25, 0), Left::Christmas);
+    assert_eq!(left(2026, 12, 26, 0), Left::Days(364));
 }
 
 /// How many days of the calendar have come (1..=25). In December it's the date; from

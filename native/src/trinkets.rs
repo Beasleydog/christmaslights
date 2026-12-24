@@ -2033,9 +2033,16 @@ fn train(ink: &mut Ink, p: &Pose) {
     ink.glow(9.6, -8.6, 6.0, hex(0xffe08a), 0.5);
 }
 
-/// Ornament-sized alarm clock. On Christmas morning the number becomes a star.
+/// Ornament-sized alarm clock: red while it counts days, blue with a dark dial while it
+/// counts the hours of Christmas Eve. On Christmas morning the number becomes a star.
 fn countdown(ink: &mut Ink, p: &Pose) {
-    let days = crate::advent::countdown();
+    use crate::advent::Left;
+    let left = crate::advent::countdown();
+    let (body, dial, digits) = match left {
+        Left::Days(_) => (RED, 0xfff2d2, DARK),
+        Left::Hours(_) => (0x2f7fd6, 0x10264f, 0xffe08a),
+        Left::Christmas => (RED, 0x154736, DARK),
+    };
     let ring = if p.poked < 1.5 { (p.poked * 48.0).sin() * (-2.5 * p.poked).exp() } else { 0.0 };
     for side in [-1.0, 1.0] {
         ink.line(side * 4.0, -4.0, side * 5.5, -1.0, 1.8, hex(BRASS));
@@ -2048,29 +2055,29 @@ fn countdown(ink: &mut Ink, p: &Pose) {
         ink.details(false);
         ink.restore();
     }
-    ink.circle(0.0, -10.0, 9.0, hex(RED));
+    ink.circle(0.0, -10.0, 9.0, hex(body));
     ink.details(true);
-    ink.circle(0.0, -10.0, 7.25, hex(if days == 0 { 0x154736 } else { 0xfff2d2 }));
-    if days == 0 {
+    ink.circle(0.0, -10.0, 7.25, hex(dial));
+    if left == Left::Christmas {
         let pulse = 0.35 * (p.t * 3.0).sin();
         chunky_star(ink, 0.0, -9.8, 4.5 + pulse, 2.6, hex(BRASS));
         ink.circle(-0.8, -10.7, 0.9, hex(0xfff7af));
-    } else {
-        let n = if days >= 100 { 3 } else if days >= 10 { 2 } else { 1 };
+    } else if let Left::Days(count) | Left::Hours(count) = left {
+        let n = if count >= 100 { 3 } else if count >= 10 { 2 } else { 1 };
         let width = match n { 3 => 2.6, 2 => 3.9, _ => 5.0 };
         let height = match n { 3 => 6.0, 2 => 7.5, _ => 9.0 };
         let spacing = width + if n == 3 { 1.55 } else { 2.1 };
         for i in 0..n {
-            let digit = (days / 10u32.pow(i) % 10) as usize;
+            let digit = (count / 10u32.pow(i) % 10) as usize;
             let x = ((n - 1) as f32 * 0.5 - i as f32) * spacing;
-            clock_digit(ink, digit, x, width, height);
+            clock_digit(ink, digit, x, width, height, hex(digits));
         }
     }
     ink.details(false);
 }
 
 /// Rounded strokes on a 2 by 4 grid, anchored at the centre of the dial.
-fn clock_digit(ink: &mut Ink, digit: usize, x: f32, w: f32, h: f32) {
+fn clock_digit(ink: &mut Ink, digit: usize, x: f32, w: f32, h: f32, col: Rgba) {
     const PATHS: [&[u8]; 10] = [
         b"0004242000", b"011014", b"0020210424", b"00202212222404",
         b"0002222024", b"200002222404", b"200004242202", b"002014",
@@ -2080,7 +2087,7 @@ fn clock_digit(ink: &mut Ink, digit: usize, x: f32, w: f32, h: f32) {
     for pair in PATHS[digit].windows(4).step_by(2) {
         let (ax, ay) = point(pair[0], pair[1]);
         let (bx, by) = point(pair[2], pair[3]);
-        ink.line(ax, ay, bx, by, h * 0.18, hex(DARK));
+        ink.line(ax, ay, bx, by, h * 0.18, col);
     }
 }
 
